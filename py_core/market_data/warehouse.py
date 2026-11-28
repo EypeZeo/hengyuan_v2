@@ -118,6 +118,10 @@ class PartitionPublishResult:
     path: Path
     rows_written: int
     rows_skipped_duplicate: int
+    # Of rows_skipped_duplicate, how many carried DIFFERENT OHLCV values than the row already stored for that
+    # timestamp. The stored (first-written) row is kept either way; this only makes a difference visible, it
+    # does not change what is written.
+    rows_conflicting_duplicate: int = 0
 
 
 class WarehousePartialWriteError(WarehouseError):
@@ -493,6 +497,10 @@ class WriteReport:
     rows_written: int
     rows_skipped_duplicate: int
     partitions_touched: tuple[Path, ...]
+    # Of rows_skipped_duplicate, how many carried DIFFERENT OHLCV values than the row already stored for that
+    # timestamp. The stored (first-written) row is kept either way; this only makes a difference visible, it
+    # does not change what is written.
+    rows_conflicting_duplicate: int = 0
 
 
 def _decimal_to_finite_float(value: Decimal, field_name: str) -> float:
@@ -607,6 +615,31 @@ def _new_timestamp_count(old_table: pa.Table | None, new_table: pa.Table) -> int
     return sum(1 for t in new_ts if t not in old_ts)
 
 
+def _conflicting_duplicate_count(old_table: pa.Table | None, new_table: pa.Table) -> int:
+    """How many of new_table's rows share a timestamp with a row already in old_table but carry different OHLCV values.
+
+    These are the rows _merge_old_wins() discards in favour of the stored one. A closed bar the exchange later rewrote
+    shows up here; an identical re-fetch does not. Values are compared exactly: both sides went through the same
+    Decimal -> float64 conversion, so equal inputs give equal floats and any difference is a real difference.
+    """
+    if old_table is None:
+        return 0
+    value_columns = ("open", "high", "low", "close", "volume")
+    old_ts = pc.cast(old_table.column("event_time_utc"), pa.int64(), safe=True).to_pylist()
+    old_values = {name: old_table.column(name).to_pylist() for name in value_columns}
+    old_index = {ts: i for i, ts in enumerate(old_ts)}
+    new_ts = pc.cast(new_table.column("event_time_utc"), pa.int64(), safe=True).to_pylist()
+    new_values = {name: new_table.column(name).to_pylist() for name in value_columns}
+    conflicts = 0
+    for j, ts in enumerate(new_ts):
+        i = old_index.get(ts)
+        if i is None:
+            continue
+        if any(old_values[name][i] != new_values[name][j] for name in value_columns):
+            conflicts += 1
+    return conflicts
+
+
 def _fsync_directory(dir_path: Path) -> None:
     """POSIX only: fsync the parent directory so a rename/replace inside it survives a
     genuine power loss. A failure here is reported, not swallowed -- silently claiming
@@ -710,6 +743,7 @@ def write_records(root: Path, records: list[NormalizedOhlcvRecord]) -> WriteRepo
     published: list[PartitionPublishResult] = []
     total_written = 0
     total_skipped = 0
+    total_conflicting = 0
     try:
         for key in sorted_keys:
             market, symbol, timeframe, year, month = key
@@ -736,6 +770,7 @@ def write_records(root: Path, records: list[NormalizedOhlcvRecord]) -> WriteRepo
                 new_count = _new_timestamp_count(old_table, new_table)
                 incoming_count = new_table.num_rows
                 skipped = incoming_count - new_count
+                conflicting = _conflicting_duplicate_count(old_table, new_table) if skipped else 0
 
                 if new_count == 0:
                     published.append(
@@ -748,9 +783,11 @@ def write_records(root: Path, records: list[NormalizedOhlcvRecord]) -> WriteRepo
                             path=final_path,
                             rows_written=0,
                             rows_skipped_duplicate=skipped,
+                            rows_conflicting_duplicate=conflicting,
                         )
                     )
                     total_skipped += skipped
+                    total_conflicting += conflicting
                     continue
 
                 merged = new_table if old_table is None else _merge_old_wins(old_table, new_table)
@@ -773,10 +810,12 @@ def write_records(root: Path, records: list[NormalizedOhlcvRecord]) -> WriteRepo
                         path=final_path,
                         rows_written=new_count,
                         rows_skipped_duplicate=skipped,
+                        rows_conflicting_duplicate=conflicting,
                     )
                 )
                 total_written += new_count
                 total_skipped += skipped
+                total_conflicting += conflicting
     except PartitionLockBusyError as exc:
         if published:
             raise WarehousePartialWriteError(tuple(published), exc) from exc
@@ -790,6 +829,7 @@ def write_records(root: Path, records: list[NormalizedOhlcvRecord]) -> WriteRepo
         rows_written=total_written,
         rows_skipped_duplicate=total_skipped,
         partitions_touched=tuple(p.path for p in published if p.rows_written > 0),
+        rows_conflicting_duplicate=total_conflicting,
     )
 
 
