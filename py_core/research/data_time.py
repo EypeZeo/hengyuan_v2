@@ -158,9 +158,9 @@ def validate_data_time_info(info: DataTimeInfo) -> tuple[DataTimeIssue, ...]:
         issues.append(DataTimeIssue(DataTimeIssueCode.NEGATIVE_REVISION_ID, "revision_id must not be negative."))
 
     # 顺序比较只在两侧都是 UTC-aware 时进行：naive 混入已经按问题码报告，不能再让它把比较炸成 TypeError。
-    if aware["available_at_utc"] and aware["event_time_utc"] and info.available_at_utc < info.event_time_utc:
+    if aware["available_at_utc"] and aware["event_time_utc"] and info.available_at_utc is not None and info.available_at_utc < info.event_time_utc:
         issues.append(DataTimeIssue(DataTimeIssueCode.AVAILABLE_BEFORE_EVENT, "available_at must not precede event_time."))
-    if aware["received_at_utc"] and aware["event_time_utc"] and info.received_at_utc < info.event_time_utc:
+    if aware["received_at_utc"] and aware["event_time_utc"] and info.received_at_utc is not None and info.received_at_utc < info.event_time_utc:
         issues.append(DataTimeIssue(DataTimeIssueCode.RECEIPT_BEFORE_EVENT, "received_at must not precede event_time."))
 
     if info.quality is TimeInfoQuality.OBSERVED:

@@ -370,8 +370,8 @@ def export_risk_aware_backtest_artifacts(
         shutil.rmtree(tmp_dir, ignore_errors=True)
         raise FileExistsError(f"输出目录已存在，拒绝覆盖: {run_dir}") from None
 
-    for f in tmp_dir.iterdir():
-        f.rename(run_dir / f.name)
+    for produced in tmp_dir.iterdir():
+        produced.rename(run_dir / produced.name)
     tmp_dir.rmdir()
 
     # AUDIT PY-PUB-014: everything above is a per-file rename loop, so a crash or

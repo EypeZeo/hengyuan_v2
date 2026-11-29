@@ -719,8 +719,8 @@ def write_records(root: Path, records: list[NormalizedOhlcvRecord]) -> WriteRepo
 
     groups: dict[tuple[ManualMarket, CanonicalMarketSymbol, OhlcvTimeframe], list[NormalizedOhlcvRecord]] = {}
     for record in records:
-        key = (record.market, record.symbol, record.timeframe)
-        groups.setdefault(key, []).append(record)
+        group_key = (record.market, record.symbol, record.timeframe)
+        groups.setdefault(group_key, []).append(record)
 
     for group_records in groups.values():
         issues = tuple(issue for r in group_records for issue in validate_ohlcv_record(r))
@@ -999,7 +999,7 @@ def scan_gaps(
         ts_column = table.column("event_time_utc")
         month_first_ts = ts_column[0].as_py()
 
-        if prev_month_last_ts is not None and prev_month_last_ts + interval_td != month_first_ts:
+        if prev_month_last_ts is not None and prev_path is not None and prev_month_last_ts + interval_td != month_first_ts:
             total_issue_count += 1
             if len(issues) < max_issues:
                 # The missing bar(s) start right after the previous month's last bar;

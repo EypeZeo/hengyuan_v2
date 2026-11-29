@@ -576,8 +576,8 @@ def save_results(
         shutil.rmtree(tmp_dir, ignore_errors=True)
         raise FileExistsError(f"输出目录已存在，拒绝覆盖: {output_dir}") from None
 
-    for f in tmp_dir.iterdir():
-        f.rename(output_dir / f.name)
+    for produced in tmp_dir.iterdir():
+        produced.rename(output_dir / produced.name)
     tmp_dir.rmdir()
     # Audit PY-PUB-014: same per-file rename loop as artifact_export.py, so the same
     # partially-published window. The marker is written last and is what

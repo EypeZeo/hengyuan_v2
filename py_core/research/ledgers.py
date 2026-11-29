@@ -27,6 +27,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from decimal import Decimal
 from enum import StrEnum
+from typing import cast
 
 __all__ = [
     "AllInCnyAccount",
@@ -176,7 +177,7 @@ class TradingAssetAccount:
 
     def _apply_buy(self, working: dict[str, Decimal], event: LedgerEvent) -> None:
         self._debit(working, event.counter_asset or "", event.counter_quantity)  # type: ignore[arg-type]
-        received = event.asset_quantity  # type: ignore[arg-type]
+        received = cast(Decimal, event.asset_quantity)  # presence is validated when the event is built
         if event.fee_asset == event.asset:
             received = received - event.fee_quantity  # type: ignore[operator]
             self._credit(working, event.asset, received)
@@ -187,7 +188,7 @@ class TradingAssetAccount:
 
     def _apply_sell(self, working: dict[str, Decimal], event: LedgerEvent) -> None:
         self._debit(working, event.asset, event.asset_quantity)  # type: ignore[arg-type]
-        received = event.counter_quantity  # type: ignore[arg-type]
+        received = cast(Decimal, event.counter_quantity)  # presence is validated when the event is built
         if event.fee_asset == event.counter_asset:
             received = received - event.fee_quantity  # type: ignore[operator]
             self._credit(working, event.counter_asset or "", received)
@@ -289,7 +290,7 @@ class PerformanceAccount:
             if share > self._units:
                 raise LedgerError(f"withdrawal {event.quantity} exceeds the owned share {self._units} at NAV {nav}.")
             self._units -= share
-            self._valuation = self._valuation - event.quantity  # 现金离场：市值同步减少
+            self._valuation = cast(Decimal, self._valuation) - event.quantity  # 现金离场：市值同步减少（此处已有份额，市值必然存在）
             if self._units == 0:
                 self._valuation = None  # 生命周期结束：净值回到未定义
             self._withdrawals += event.quantity

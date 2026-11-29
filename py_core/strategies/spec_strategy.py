@@ -14,7 +14,7 @@ strategy, and a spec plugs directly into everything already built around the Str
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, cast
 
 import pandas as pd
 
@@ -41,7 +41,8 @@ class SpecStrategy(Strategy):
     def __init__(self, *, spec_path: str | None = None, parsed_spec: schema.StrategySpecDoc | None = None) -> None:
         if (spec_path is None) == (parsed_spec is None):
             raise ValueError("必须且只能传 spec_path 或 parsed_spec 二者之一")
-        self.spec = schema.load_spec(spec_path) if spec_path is not None else parsed_spec
+        # The exactly-one-of check above guarantees parsed_spec is set when spec_path is not; the cast only informs the type checker.
+        self.spec = schema.load_spec(spec_path) if spec_path is not None else cast(schema.StrategySpecDoc, parsed_spec)
 
     def generate_signals(self, df: pd.DataFrame) -> pd.Series[Any]:
         signal = evaluate_spec(self.spec, df)
