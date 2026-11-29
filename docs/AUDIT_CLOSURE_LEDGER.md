@@ -202,7 +202,7 @@ Code 与 Contract 两段永不可 `NA`。仓库至今没有任何真实或测试
 | **FI-033** | PRE_D3 | L0 | IMPLEMENTED | PASS | PASS | 2a7e383 |
 | **FI-034** | PRE_D3 | L1 | PARTIAL | NOT_RUN | BLOCKED | 6cb56bd |
 | **FI-035** | PRE_OWNER_LIVE | L1 与 L2 | NOT_TESTABLE_YET | NOT_RUN | BLOCKED | 6cb56bd |
-| **FI-036** | PRE_D3 | L0 | PARTIAL | NOT_RUN | BLOCKED | 6cb56bd |
+| **FI-036** | PRE_D3 | L0 | IMPLEMENTED | PASS | PASS | a9a20e4 |
 | **FI-037** | PRE_D3 | L0 | IMPLEMENTED | PASS | PASS | 8de0dad |
 | **FI-038** | PRE_D3 | L1 | PARTIAL | NOT_RUN | BLOCKED | 6cb56bd |
 | **FI-039** | PRE_D3 | L1 | NOT_TESTABLE_YET | NOT_RUN | BLOCKED | 6cb56bd |
@@ -230,11 +230,11 @@ Code 与 Contract 两段永不可 `NA`。仓库至今没有任何真实或测试
 
 | 门禁标签 | 适用用例 | IMPLEMENTED | PARTIAL | NOT_TESTABLE_YET | 门禁结果 |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| PRE_D3 | 38 | 4 | 25 | 9 | BLOCKED |
+| PRE_D3 | 38 | 5 | 24 | 9 | BLOCKED |
 | PRE_OWNER_LIVE | 16 | 0 | 5 | 11 | BLOCKED |
 | CANARY | 6 | 0 | 0 | 6 | BLOCKED |
 
-故障用例计数：NOT_TESTABLE_YET 26，PARTIAL 30，IMPLEMENTED 4，合计 60，其中门禁 PASS 4 条。
+故障用例计数：NOT_TESTABLE_YET 26，PARTIAL 29，IMPLEMENTED 5，合计 60，其中门禁 PASS 5 条。
 <!-- overview:end -->
 
 ## 3 复验发现（与蓝图原文不一致之处）
@@ -451,7 +451,7 @@ open: open:docs/HengYuan_v2_全自动量化实盘系统实施指南与TODOLIST.m
 refs: code:native/include/hengyuan/kill_switch.hpp#KillSwitch test:native/tests/test_kill_switch.cpp#OnlyOperatorResetClears
 seg.code: PRESENT code:native/include/hengyuan/durable_kill_switch.hpp#DurableKillSwitchStore -- 已接入持久状态恢复、限制发布与最终提交授权的排序
 seg.contract: PRESENT doc:docs/SPEC_INVARIANTS.md#KillSwitch bp:"任务 SAFE-04" -- 任务已定义持久锁存与线性化次序
-seg.fault: MISSING fi:FI-023=PARTIAL fi:FI-036=PARTIAL -- 子进程恢复与形式化检查已通过，目标主机重启与 CI 线程检测运行记录待补充
+seg.fault: MISSING fi:FI-023=PARTIAL fi:FI-036=IMPLEMENTED -- 子进程恢复与形式化检查已通过，FI-036 已有 CI 线程检测运行记录；FI-023 的目标主机重启保持锁定记录待补充
 seg.test: PRESENT test:native/tests/test_durable_kill_switch.cpp#RestrictiveWriteKeepsReadersAvailableAndBlocksNormalClaims -- 覆盖写入未返回时的读与授权、重置发布和恢复
 seg.runtime: MISSING -- 目标主机重启后的锁存验证待完成
 seg.budget: MISSING -- 持久确认进入风控路径的时延未测量
@@ -1324,13 +1324,12 @@ gate_tag: PRE_D3
 scope: 全部
 stage: 0
 level: L0
-status: PARTIAL
-result: NOT_RUN
-gate_result: BLOCKED
-baseline: 6cb56bd
-open: open:docs/HengYuan_v2_全自动量化实盘系统实施指南与TODOLIST.md#"CI 线程检测运行记录待补充"
-refs: test:native/tests/test_durable_kill_switch.cpp#SnapshotsRemainConsistentWhileTheSwitchEscalates test:native/tests/test_submit_readiness.cpp#KillPublishedDuringFinalCheckPreventsClaim code:formal/kill_switch.tla#ClaimMatchesPublication
-note: 并发读写、最终授权交错和形式化模型已通过本地验证。CI 线程检测运行记录待补充。
+status: IMPLEMENTED
+result: PASS
+gate_result: PASS
+baseline: a9a20e4
+refs: test:native/tests/test_durable_kill_switch.cpp#SnapshotsRemainConsistentWhileTheSwitchEscalates test:native/tests/test_submit_readiness.cpp#KillPublishedDuringFinalCheckPreventsClaim code:formal/kill_switch.tla#ClaimMatchesPublication run:"46150177240@a9a20e4e4/ci-native-sanitizers.yml[TSan: concurrency tests + negative control]"
+note: 主干 push 触发的 Sanitizer 运行（a9a20e4）里，TSan 作业以 halt_on_error=1 跑 ctest -L concurrency，239 项全部通过，其中 KillSwitchConcurrency.SnapshotsRemainConsistentWhileTheSwitchEscalates（四个读线程对 1000 次 trigger 加一次 latch）零数据竞争，同一作业的两个负控仍然被 TSan 报出竞争，所以这个“零竞争”不是检测失效。发布与授权的先后由 SubmitReadyToken.KillPublishedDuringFinalCheckPreventsClaim（单线程确定性交错，不带 concurrency 标签，TSan 不会增加信息）与 formal/kill_switch.tla 的 ClaimMatchesPublication 覆盖。压力量级不大（四读线程、千次升级），不是长时间 soak；本条不代表 P2-004 的主机重启验证已完成。
 ```
 
 ```ledger
