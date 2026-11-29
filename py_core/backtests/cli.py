@@ -10,12 +10,17 @@
         --signals path/to/signals.csv \\
         --initial-capital 100000 \\
         --fee-bps 10 \\
-        --slippage-bps 5
+        --slippage-bps 5 \\
+        --fee-source research_assumption
 
     python -m research.backtests.cli run \\
         --ohlcv path/to/ohlcv.csv \\
         --strategy py_core.strategies.sma_crossover:SmaCrossoverStrategy \\
-        --strategy-params '{"fast_window": 5, "slow_window": 20}'
+        --strategy-params '{"fast_window": 5, "slow_window": 20}' \\
+        --fee-source research_assumption
+
+登记实验台账时 --fee-source 必填（account_measured / public_schedule / research_assumption），
+缺省拒绝；不登记请加 --no-experiment-registry。
 
 OHLCV CSV 格式（必须包含以下列，timestamp 为 UTC ISO 8601）：
     timestamp_utc,open,high,low,close,volume
@@ -94,6 +99,20 @@ NON_AUTH_NOTICE = (
 DEFAULT_EXPERIMENT_REGISTRY = ".var/research/experiments.jsonl"
 
 
+# 费率来源类别（研究执行计划 4.1/4.2）：回测登记必须说明手续费数字从哪来，
+# 否则以后看不出一个结果用的是账户实测费率还是随手填的数字。
+FEE_SOURCES = ("account_measured", "public_schedule", "research_assumption")
+
+
+def fee_source_error(args: argparse.Namespace) -> str | None:
+    """登记启用时必须给出 ``--fee-source``；缺省不静默填成“研究假设”，而是在回测之前拒绝。"""
+    if getattr(args, "no_experiment_registry", False):
+        return None
+    if getattr(args, "fee_source", None) in FEE_SOURCES:
+        return None
+    return f"实验登记需要 --fee-source（{' / '.join(FEE_SOURCES)}）：必须说明手续费数字的来源；不登记请加 --no-experiment-registry"
+
+
 def register_backtest_trial(
     args: argparse.Namespace,
     *,
@@ -118,6 +137,9 @@ def register_backtest_trial(
     """
     if not records:
         raise ValueError("no OHLCV records to register")
+    fee_source = getattr(args, "fee_source", None)
+    if fee_source not in FEE_SOURCES:
+        raise ValueError(f"--fee-source must be one of {FEE_SOURCES}, got {fee_source!r}")
     trial_id = getattr(args, "trial_id", None) or run_id
     family = getattr(args, "experiment_family", None)
     if not family:
@@ -164,7 +186,7 @@ def register_backtest_trial(
         data_start_utc=data_start,
         data_end_utc=data_end,
         code_version=code_version,
-        cost_model=f"fee_{args.fee_bps:g}bps_slippage_{args.slippage_bps:g}bps",
+        cost_model=f"fee_{args.fee_bps:g}bps_slippage_{args.slippage_bps:g}bps_source_{fee_source}",
         eval_start_utc=data_start,
         eval_end_utc=data_end,
         causal_check=causal_check,
@@ -577,6 +599,11 @@ def cmd_run_risk_aware(args: argparse.Namespace) -> int:
         print("[ERROR] 必须且只能提供 --strategy 或 --signals 之一", file=sys.stderr)
         return 1
 
+    fee_error = fee_source_error(args)
+    if fee_error is not None:
+        print(f"[ERROR] {fee_error}", file=sys.stderr)
+        return 1
+
     # 独立保留数据（盲测库）纪律的事前检查：与 run 子命令同一合同。
     blind_hash: str | None = None
     if getattr(args, "blind_set_id", None):
@@ -760,6 +787,11 @@ def cmd_run(args: argparse.Namespace) -> int:
         print("[ERROR] 必须且只能提供 --strategy 或 --signals 之一", file=sys.stderr)
         return 1
 
+    fee_error = fee_source_error(args)
+    if fee_error is not None:
+        print(f"[ERROR] {fee_error}", file=sys.stderr)
+        return 1
+
     # 独立保留数据（盲测库）纪律的事前检查：污染或已用掉的集合在回测发生之前拒绝。
     blind_hash: str | None = None
     if getattr(args, "blind_set_id", None):
@@ -940,6 +972,12 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument("--fee-bps", type=float, default=10.0, help="手续费 bps（默认 10）")
     run_parser.add_argument("--slippage-bps", type=float, default=5.0, help="滑点 bps（默认 5）")
     run_parser.add_argument(
+        "--fee-source",
+        choices=FEE_SOURCES,
+        default=None,
+        help="手续费来源类别（登记启用时必填，无默认）：account_measured 账户实测 / public_schedule 公开费率 / research_assumption 研究假设",
+    )
+    run_parser.add_argument(
         "--risk-free-rate", type=float, default=0.0, help="年化无风险利率（默认 0.0）"
     )
     run_parser.add_argument(
@@ -1022,6 +1060,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     rra_parser.add_argument("--fee-bps", type=float, default=10.0, help="手续费 bps（默认 10）")
     rra_parser.add_argument("--slippage-bps", type=float, default=5.0, help="滑点 bps（默认 5）")
+    rra_parser.add_argument(
+        "--fee-source",
+        choices=FEE_SOURCES,
+        default=None,
+        help="手续费来源类别（登记启用时必填，无默认）：account_measured 账户实测 / public_schedule 公开费率 / research_assumption 研究假设",
+    )
     rra_parser.add_argument(
         "--risk-fraction",
         type=float,

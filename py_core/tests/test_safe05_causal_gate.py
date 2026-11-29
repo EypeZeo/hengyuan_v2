@@ -497,7 +497,7 @@ def test_cli_run_refuses_a_peeking_strategy(
     csv = tmp_path / "ohlcv.csv"
     _write_ohlcv_csv(csv, _records())
     args = build_parser().parse_args(
-        ["run", "--ohlcv", str(csv), "--strategy", _PEEK, "--allow-external-strategy", "--run-id", "peek"]
+        ["run", "--ohlcv", str(csv), "--strategy", _PEEK, "--allow-external-strategy", "--run-id", "peek", "--fee-source", "research_assumption"]
     )
     assert cmd_run(args) == 1
     assert "因果核验失败" in capsys.readouterr().err
@@ -521,6 +521,8 @@ def test_cli_run_records_the_prefix_differential_evidence(
             '{"fast_window": 5, "slow_window": 20}',
             "--run-id",
             "honest",
+            "--fee-source",
+            "research_assumption",
         ]
     )
     assert cmd_run(args) == 0
@@ -542,6 +544,8 @@ def test_cli_run_records_the_prefix_differential_evidence(
             "4",
             "--run-id",
             "honest4",
+            "--fee-source",
+            "research_assumption",
         ]
     )
     assert cmd_run(args) == 0
@@ -558,7 +562,7 @@ def test_cli_run_labels_a_precomputed_signals_file_index_only(
     signals_csv = tmp_path / "signals.csv"
     _write_signals_csv(signals_csv, _honest().generate_signals(records_to_dataframe(records)))
     args = build_parser().parse_args(
-        ["run", "--ohlcv", str(csv), "--signals", str(signals_csv), "--run-id", "file"]
+        ["run", "--ohlcv", str(csv), "--signals", str(signals_csv), "--run-id", "file", "--fee-source", "research_assumption"]
     )
     assert cmd_run(args) == 0
     out = capsys.readouterr().out
@@ -584,6 +588,8 @@ def test_cli_run_risk_aware_refuses_a_peeking_strategy(
             "--allow-external-strategy",
             "--run-id",
             "peek-ra",
+            "--fee-source",
+            "research_assumption",
         ]
     )
     assert cmd_run_risk_aware(args) == 1

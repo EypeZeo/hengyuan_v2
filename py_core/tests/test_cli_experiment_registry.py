@@ -59,6 +59,8 @@ def base_args(*, ohlcv: Path, signals: Path, registry: Path, trial_id: str) -> l
         str(signals),
         "--run-id",
         trial_id,
+        "--fee-source",
+        "research_assumption",
         "--experiment-registry",
         str(registry),
         "--trial-id",
@@ -93,7 +95,7 @@ def test_run_with_signals_registers_an_index_only_trial(tmp_path: Any, monkeypat
     assert record.random_seed is None
     assert record.recorded_by == "backtests.cli"
     assert record.code_version == "signals_csv"
-    assert record.cost_model == "fee_10bps_slippage_5bps"
+    assert record.cost_model == "fee_10bps_slippage_5bps_source_research_assumption"
     params = dict(record.parameters)
     assert params["market"] == "crypto_spot" and params["symbol"] == "BTC/USDT" and params["timeframe"] == "1d"
     assert not is_admission_eligible(record)
@@ -115,6 +117,8 @@ def test_run_with_strategy_registers_a_prefix_differential_trial(tmp_path: Any, 
         '{"fast_window": 3, "slow_window": 5}',
         "--run-id",
         "t-strat",
+        "--fee-source",
+        "research_assumption",
         "--experiment-registry",
         str(registry_path),
         "--trial-id",
@@ -202,6 +206,8 @@ def test_run_risk_aware_registers_the_same_way(tmp_path: Any, monkeypatch: pytes
         str(signals),
         "--run-id",
         "t-risk",
+        "--fee-source",
+        "research_assumption",
         "--experiment-registry",
         str(registry_path),
         "--trial-id",
@@ -232,6 +238,8 @@ def blind_args(*, ohlcv: Path, signals: Path, registry: Path, access_log: Path, 
         str(ohlcv),
         "--signals",
         str(signals),
+        "--fee-source",
+        "research_assumption",
         "--experiment-registry",
         str(registry),
         "--blind-set-access-log",
@@ -319,6 +327,8 @@ def test_a_missing_manifest_is_a_parameter_error(tmp_path: Any, monkeypatch: pyt
         str(ohlcv),
         "--signals",
         str(signals),
+        "--fee-source",
+        "research_assumption",
         "--experiment-registry",
         str(registry_path),
         "--blind-set-access-log",
@@ -329,4 +339,76 @@ def test_a_missing_manifest_is_a_parameter_error(tmp_path: Any, monkeypatch: pyt
         "t-nomanifest",
     ]
     assert cmd_run(build_parser().parse_args(argv)) == 1
+    assert not registry_path.exists()
+
+
+# ---------------------------------------------------------------------------
+# 费率来源类别（研究执行计划 4.2 缺口 2）：登记启用时必须说明手续费来源，缺省拒绝
+# ---------------------------------------------------------------------------
+
+
+def _no_fee_source_argv(*, command: str, ohlcv: Path, signals: Path, registry: Path, run_id: str) -> list[str]:
+    return [
+        command,
+        "--ohlcv",
+        str(ohlcv),
+        "--signals",
+        str(signals),
+        "--run-id",
+        run_id,
+        "--experiment-registry",
+        str(registry),
+        "--trial-id",
+        run_id,
+    ]
+
+
+@pytest.mark.parametrize(
+    ("command", "runner"), [("run", cmd_run), ("run-risk-aware", cmd_run_risk_aware)]
+)
+def test_missing_fee_source_is_refused_before_anything_is_written(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch, capsys: Any, command: str, runner: Any
+) -> None:
+    ohlcv, signals, registry_path = tmp_path / "ohlcv.csv", tmp_path / "signals.csv", tmp_path / "experiments.jsonl"
+    write_ohlcv_csv(ohlcv)
+    write_signals_csv(signals)
+    monkeypatch.chdir(tmp_path)
+
+    argv = _no_fee_source_argv(command=command, ohlcv=ohlcv, signals=signals, registry=registry_path, run_id="t-nofee")
+    assert runner(build_parser().parse_args(argv)) == 1
+    assert "--fee-source" in capsys.readouterr().err
+    assert not registry_path.exists()
+    assert not (tmp_path / ".var" / "backtests" / "t-nofee").exists()
+
+
+@pytest.mark.parametrize("source", ["account_measured", "public_schedule", "research_assumption"])
+def test_each_fee_source_class_is_recorded_in_the_cost_model(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    ohlcv, signals, registry_path = tmp_path / "ohlcv.csv", tmp_path / "signals.csv", tmp_path / "experiments.jsonl"
+    write_ohlcv_csv(ohlcv)
+    write_signals_csv(signals)
+    monkeypatch.chdir(tmp_path)
+
+    argv = _no_fee_source_argv(command="run", ohlcv=ohlcv, signals=signals, registry=registry_path, run_id="t-src")
+    argv += ["--fee-source", source, "--fee-bps", "7.5"]
+    assert cmd_run(build_parser().parse_args(argv)) == 0
+    (record,) = ExperimentRegistry(registry_path).all_records()
+    assert record.cost_model == f"fee_7.5bps_slippage_5bps_source_{source}"
+
+
+def test_unknown_fee_source_is_rejected_by_the_parser() -> None:
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(["run", "--ohlcv", "x.csv", "--signals", "s.csv", "--fee-source", "guess"])
+
+
+def test_fee_source_is_not_required_when_registration_is_off(tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    ohlcv, signals, registry_path = tmp_path / "ohlcv.csv", tmp_path / "signals.csv", tmp_path / "experiments.jsonl"
+    write_ohlcv_csv(ohlcv)
+    write_signals_csv(signals)
+    monkeypatch.chdir(tmp_path)
+
+    argv = _no_fee_source_argv(command="run", ohlcv=ohlcv, signals=signals, registry=registry_path, run_id="t-off")
+    argv.append("--no-experiment-registry")
+    assert cmd_run(build_parser().parse_args(argv)) == 0
     assert not registry_path.exists()
