@@ -293,6 +293,13 @@ def cmd_backfill(args: argparse.Namespace) -> int:
         f"[INFO] 写入 {report.write_report.rows_written} 条，跳过 "
         f"{report.write_report.rows_skipped_duplicate} 条重复"
     )
+    if report.write_report.rows_conflicting_duplicate:
+        print(
+            f"[WARNING] 其中 {report.write_report.rows_conflicting_duplicate} 条与已存数据的时间戳相同但 OHLCV 数值不同"
+            "（交易所可能改写了已收盘 K 线）。仓库保留先写入的版本，没有覆盖；需要新版本时请另行登记，"
+            "不要假定已存数据已更新。",
+            file=sys.stderr,
+        )
     print(f"[INFO] is_contiguous: {report.is_contiguous}")
     if not report.is_contiguous:
         print(

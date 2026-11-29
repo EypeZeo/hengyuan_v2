@@ -514,3 +514,43 @@ def test_cmd_verify_truncates_at_max_issues(tmp_path: Path, capsys: Any) -> None
     assert rc == 1
     err = capsys.readouterr().err
     assert "未列出" in err
+
+
+def _backfill_report_with_conflicts(conflicting: int) -> Any:
+    from py_core.market_data.warehouse_backfill import BackfillReport
+
+    return BackfillReport(
+        already_current=False,
+        fetched_records=3,
+        fetch_coverage_end_utc=_BASE_DT + timedelta(days=3),
+        write_report=wh.WriteReport(
+            rows_written=0,
+            rows_skipped_duplicate=3,
+            partitions_touched=(),
+            rows_conflicting_duplicate=conflicting,
+        ),
+        resumed_from=_BASE_DT,
+        is_contiguous=True,
+    )
+
+
+def test_cmd_backfill_warns_on_conflicting_duplicates(tmp_path: Path, capsys: Any) -> None:
+    with mock.patch(
+        "py_core.market_data.cli.run_backfill", return_value=_backfill_report_with_conflicts(2)
+    ):
+        rc = cmd_backfill(_wh_args(tmp_path, "backfill", end="2024-01-10"))
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert "[WARNING] 其中 2 条" in captured.err
+    assert "没有覆盖" in captured.err
+
+
+def test_cmd_backfill_silent_when_duplicates_are_identical(tmp_path: Path, capsys: Any) -> None:
+    with mock.patch(
+        "py_core.market_data.cli.run_backfill", return_value=_backfill_report_with_conflicts(0)
+    ):
+        rc = cmd_backfill(_wh_args(tmp_path, "backfill", end="2024-01-10"))
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert "跳过 3 条重复" in captured.out
+    assert "OHLCV 数值不同" not in captured.err
