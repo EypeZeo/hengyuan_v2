@@ -130,7 +130,7 @@ Code 与 Contract 两段永不可 `NA`。仓库至今没有任何真实或测试
 | **P2-006** | MEDIUM | lib | DEFERRED | 鲁棒性优化 | DEFERRED | code, contract, fault, test, runtime, budget |
 | **P2-007** | MEDIUM | build | CLOSED | CI 增强 | CLEARED | — |
 | **P2-008** | MEDIUM | lib | CLOSED | 平台安全测试 | CLEARED | — |
-| **P2-009** | MEDIUM | build | REMEDIATING | 全项目研发准入 | BLOCKED | code, test, runtime |
+| **P2-009** | MEDIUM | build | REMEDIATING | 全项目研发准入 | BLOCKED | code, test |
 | **P3-001** | LOW | lib | DEFERRED | 日志健壮性 | DEFERRED | code, contract, fault, test, runtime, budget |
 | **P3-002** | LOW | build | DEFERRED | 供应链安全 | DEFERRED | code, contract, test, runtime |
 | **SUPP-001** | MEDIUM | build | CLOSED | 无（蓝图 4.3 不登记阻塞门禁） | CLEARED | — |
@@ -554,7 +554,7 @@ seg.code: MISSING code:.github/workflows/ci-native.yml#"windows-msvc" code:.gith
 seg.contract: PRESENT doc:docs/REQUIRED_CHECKS_RUNBOOK.md#gate bp:"任务 REM-0.1" -- 必需检查与 gate 汇总的契约见 runbook；REM-0.1 定义了覆盖矩阵
 seg.fault: NA -- 构建与 CI 配置缺陷，没有运行期故障路径；Sanitizer 作业内的两个负控另行证明检测有效
 seg.test: MISSING -- MSVC 构建测试作业已在主分支上成功运行（见 seg.runtime），但它不在 native: gate 内，也不是必需检查；Sanitizer 不是每次提交触发
-seg.runtime: MISSING run:37586509738@e75316caf/ci-native.yml run:"45400328252@82f435174/ci-native.yml[native: windows-msvc]" run:"37258555091@d401ed78e/ci-native-sanitizers.yml[ASan+UBSan: full suite]" -- 已有真实成功的 CI Native、Windows 与 Sanitizer run（见引用）；Sanitizer 合入后触发的第一次主干运行尚待登记
+seg.runtime: PRESENT run:37586509738@e75316caf/ci-native.yml run:"45400328252@82f435174/ci-native.yml[native: windows-msvc]" run:"37258555091@d401ed78e/ci-native-sanitizers.yml[ASan+UBSan: full suite]" run:"46150177240@a9a20e4e4/ci-native-sanitizers.yml[ASan+UBSan: full suite]" -- 已有真实成功的 CI Native、Windows 与 Sanitizer run（见引用）；合入 master 后由 push 自动触发的第一次 Sanitizer 主干运行（a9a20e4）三个作业（ARM64、TSan、ASan+UBSan）均 success
 seg.budget: PRESENT run:"37258555091@d401ed78e/ci-native-sanitizers.yml[ASan+UBSan: full suite]" -- 实测：ASan+UBSan 28.5 分钟（上限 90）、TSan 1.0 分钟（上限 25，只构建并发目标）、ARM64 1.4 分钟；每次提交触发的预算前提尚待评估
 closure: REM-0.1 新增 Windows 与 MSVC 必需作业，Sanitizer 在预算前提下改为每次提交触发
 ```
