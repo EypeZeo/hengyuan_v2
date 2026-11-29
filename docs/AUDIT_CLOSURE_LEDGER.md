@@ -451,9 +451,9 @@ open: open:docs/HengYuan_v2_全自动量化实盘系统实施指南与TODOLIST.m
 refs: code:native/include/hengyuan/kill_switch.hpp#KillSwitch test:native/tests/test_kill_switch.cpp#OnlyOperatorResetClears
 seg.code: PRESENT code:native/include/hengyuan/durable_kill_switch.hpp#DurableKillSwitchStore -- 已接入持久状态恢复、限制发布与最终提交授权的排序
 seg.contract: PRESENT doc:docs/SPEC_INVARIANTS.md#KillSwitch bp:"任务 SAFE-04" -- 任务已定义持久锁存与线性化次序
-seg.fault: MISSING fi:FI-023=PARTIAL fi:FI-036=IMPLEMENTED -- 子进程恢复与形式化检查已通过，FI-036 已有 CI 线程检测运行记录；FI-023 的目标主机重启保持锁定记录待补充
+seg.fault: MISSING fi:FI-023=PARTIAL fi:FI-036=IMPLEMENTED -- 子进程恢复与形式化检查已通过，FI-036 已有 CI 线程检测运行记录；FI-023 的验证机重启记录已有（见演练记录），目标主机的重启保持锁定记录待补充
 seg.test: PRESENT test:native/tests/test_durable_kill_switch.cpp#RestrictiveWriteKeepsReadersAvailableAndBlocksNormalClaims -- 覆盖写入未返回时的读与授权、重置发布和恢复
-seg.runtime: MISSING -- 目标主机重启后的锁存验证待完成
+seg.runtime: MISSING doc:docs/drills/2026-11-29-safe-04-host-restart.md#"不能证明什么" -- 验证机（2 核，非目标主机）上一次真实主机重启后，锁存保持已验证；目标主机重启后的锁存验证待完成
 seg.budget: MISSING -- 持久确认进入风控路径的时延未测量
 closure: SAFE-04 完成；FI-036 的线程检测压力日志与 FI-023 的重启保持锁定日志取得
 ```
@@ -1128,9 +1128,9 @@ status: PARTIAL
 result: NOT_RUN
 gate_result: BLOCKED
 baseline: 6cb56bd
-open: nofile:docs/drills/*safe-04*
-refs: test:native/tests/test_durable_kill_switch.cpp#NonNormalStateAndRevisionSurviveRestartWithoutAutomaticReset test:native/tests/test_durable_kill_switch.cpp#PreviouslyPersistedNormalStateIsLatchedOnDefaultRestart test:native/CMakeLists.txt#KillSwitchProcessRecovery
-note: 已验证限制写入前后异常退出时的新进程恢复，以及 Spot Testnet 上绑定当前存储和修订号的签名重置。目标主机的进程与主机重启验证待完成。
+open: open:docs/HengYuan_v2_全自动量化实盘系统实施指南与TODOLIST.md#"目标主机的进程与主机重启验证待完成"
+refs: doc:docs/drills/2026-11-29-safe-04-host-restart.md#"不能证明什么" test:native/tests/test_durable_kill_switch.cpp#NonNormalStateAndRevisionSurviveRestartWithoutAutomaticReset test:native/tests/test_durable_kill_switch.cpp#PreviouslyPersistedNormalStateIsLatchedOnDefaultRestart test:native/CMakeLists.txt#KillSwitchProcessRecovery
+note: 已验证限制写入前后异常退出时的新进程恢复，以及 Spot Testnet 上绑定当前存储和修订号的签名重置；2026-11-29 在远程 Linux 验证机（2 核）上完成一次真实主机重启，重启后全新进程仍恢复到限制状态并拒绝最终授权（记录见 docs/drills/2026-11-29-safe-04-host-restart.md，该记录写明它不是目标主机、不区分 fsync）。目标主机的进程与主机重启验证待完成。
 ```
 
 ```ledger
@@ -1160,8 +1160,8 @@ status: NOT_TESTABLE_YET
 result: NOT_RUN
 gate_result: BLOCKED
 baseline: 6cb56bd
-open: nofile:docs/drills/*
-note: L4 演练尚未开始，没有演练日志。
+open: nofile:docs/drills/*l4*
+note: L4 演练尚未开始，没有 L4 演练日志（docs/drills/ 下目前只有 SAFE-04 的 L1 主机重启记录，文件名不含 l4）。
 ```
 
 ```ledger
@@ -1175,8 +1175,8 @@ status: NOT_TESTABLE_YET
 result: NOT_RUN
 gate_result: BLOCKED
 baseline: 6cb56bd
-open: nofile:docs/drills/*
-note: L4 演练尚未开始，没有演练日志。
+open: nofile:docs/drills/*l4*
+note: L4 演练尚未开始，没有 L4 演练日志（docs/drills/ 下目前只有 SAFE-04 的 L1 主机重启记录，文件名不含 l4）。
 ```
 
 ```ledger
@@ -1190,8 +1190,8 @@ status: NOT_TESTABLE_YET
 result: NOT_RUN
 gate_result: BLOCKED
 baseline: 6cb56bd
-open: nofile:docs/drills/*
-note: L4 演练尚未开始，没有演练日志。
+open: nofile:docs/drills/*l4*
+note: L4 演练尚未开始，没有 L4 演练日志（docs/drills/ 下目前只有 SAFE-04 的 L1 主机重启记录，文件名不含 l4）。
 ```
 
 ```ledger
@@ -1205,8 +1205,8 @@ status: NOT_TESTABLE_YET
 result: NOT_RUN
 gate_result: BLOCKED
 baseline: 6cb56bd
-open: nofile:docs/drills/*
-note: L4 演练尚未开始，没有演练日志。
+open: nofile:docs/drills/*l4*
+note: L4 演练尚未开始，没有 L4 演练日志（docs/drills/ 下目前只有 SAFE-04 的 L1 主机重启记录，文件名不含 l4）。
 ```
 
 ```ledger
