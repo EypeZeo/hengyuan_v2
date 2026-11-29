@@ -200,7 +200,7 @@ c_{\mathrm{fixed}}=\frac{FX}{V}.
 **实现与本节的差距（2026-11-28 核对代码，未修复前不得声称已满足）**：
 
 - 修订：`market_data/warehouse.py` 的 `_merge_old_wins` 对同一时间戳只保留先写入的那一行，这符合“同一条 K 线保存收到时的版本”。PR #315 起，回补写入会把被跳过的重复行拆成“内容相同”和“内容不同”两类：`WriteReport.rows_conflicting_duplicate` 记录后者，`cmd_backfill` 在其非零时向 stderr 告警。仍未做的部分：仓库没有 `revision_id`，内容不同的新版本依然不会被应用，也不会按行留下记录；所以交易所事后改写已收盘 K 线时，系统只做到“看得见”，没做到“可登记、可选用”。
-- 费率来源：`backtests/cli.py` 登记的 `cost_model` 只写 `fee_*bps_slippage_*bps` 的数值，不写费率来源类别。上文 4.1 要求区分账户实测、公开费率和研究假设，所以 `cost_model` 需要带来源类别，否则以后看不出一个回测用的是实测费率还是随手填的数字。
+- 费率来源：PR #317 起，`backtests/cli.py` 登记的 `cost_model` 带来源类别（`account_measured` / `public_schedule` / `research_assumption`），`run` 与 `run-risk-aware` 在登记启用时必须给 `--fee-source`，缺省在回测之前拒绝。仍未做的部分：类别只是调用者的声明，代码不校验它与数值是否相符（例如声称账户实测却填了默认的 10 bps）；台账里 #317 之前的记录没有来源类别，按字符串比较 `cost_model` 时要把两种形式都算进去。
 
 ### 4.3 实验登记与保留数据
 
