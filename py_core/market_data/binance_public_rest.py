@@ -31,6 +31,7 @@ import urllib.request
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
+from typing import cast
 
 from py_core.manual_ohlcv import (
     CanonicalMarketSymbol,
@@ -415,7 +416,8 @@ def fetch_binance_ohlcv(
             if close_time_ms >= retrieval_cutoff_ms:
                 dropped_unclosed_bar_count += 1
                 continue
-            record = _kline_row_to_record(row, open_time_ms, market, canonical_symbol, timeframe)
+            # row's shape was checked by _validate_kline_row_shape() above; the cast only informs the type checker
+            record = _kline_row_to_record(cast(list[object], row), open_time_ms, market, canonical_symbol, timeframe)
             records.append(record)
             last_accumulated_open_time_ms = open_time_ms
 

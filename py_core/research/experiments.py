@@ -215,9 +215,9 @@ def validate_experiment_record(record: ExperimentRecord) -> tuple[ExperimentIssu
         "eval_end_utc": record.eval_end_utc,
         "observed_at_utc": record.observed_at_utc,
     }
-    for field, value in datetimes.items():
-        if value is not None and not _is_utc(value):
-            issues.append(ExperimentIssue(ExperimentIssueCode.NOT_TIMEZONE_AWARE_UTC, f"{field} must be timezone-aware UTC."))
+    for dt_name, dt_value in datetimes.items():
+        if dt_value is not None and not _is_utc(dt_value):
+            issues.append(ExperimentIssue(ExperimentIssueCode.NOT_TIMEZONE_AWARE_UTC, f"{dt_name} must be timezone-aware UTC."))
 
     for field, value in (("trial_id", record.trial_id), ("family_id", record.family_id)):
         if issue := _identifier_issue(field, value):
@@ -243,24 +243,27 @@ def validate_experiment_record(record: ExperimentRecord) -> tuple[ExperimentIssu
     if len(names) != len(set(names)):
         issues.append(ExperimentIssue(ExperimentIssueCode.DUPLICATE_PARAMETER_NAME, "parameter names must be unique."))
 
-    aware = {field: value is not None and _is_utc(value) for field, value in datetimes.items()}
+    aware = {name: value is not None and _is_utc(value) for name, value in datetimes.items()}
+    # The aware[...] flags already imply "not None"; the locals only let the type checker see it.
+    train_start, train_end = record.train_start_utc, record.train_end_utc
     if record.eval_start_utc is None or record.eval_end_utc is None:
         issues.append(ExperimentIssue(ExperimentIssueCode.EVALUATION_WINDOW_REQUIRED, "an evaluation window is required."))
-    if aware["train_start_utc"] and aware["train_end_utc"] and not record.train_start_utc < record.train_end_utc:
+    if train_start is not None and train_end is not None and aware["train_start_utc"] and aware["train_end_utc"] and not train_start < train_end:
         issues.append(ExperimentIssue(ExperimentIssueCode.WINDOW_NOT_ORDERED, "train window must satisfy start < end."))
     if aware["eval_start_utc"] and aware["eval_end_utc"] and not record.eval_start_utc < record.eval_end_utc:
         issues.append(ExperimentIssue(ExperimentIssueCode.WINDOW_NOT_ORDERED, "evaluation window must satisfy start < end."))
     if (
-        aware["train_end_utc"]
+        train_end is not None
+        and aware["train_end_utc"]
         and aware["eval_start_utc"]
-        and record.train_end_utc > record.eval_start_utc
+        and train_end > record.eval_start_utc
     ):
         issues.append(ExperimentIssue(ExperimentIssueCode.TRAIN_EVAL_OVERLAP, "the evaluation window must not overlap the training window."))
     if aware["data_start_utc"] and aware["data_end_utc"] and not record.data_start_utc < record.data_end_utc:
         issues.append(ExperimentIssue(ExperimentIssueCode.DATA_WINDOW_NOT_ORDERED, "the data range must satisfy start < end."))
     if aware["data_start_utc"] and aware["data_end_utc"]:
-        window_starts = [value for value, is_aware in ((record.train_start_utc, aware["train_start_utc"]), (record.eval_start_utc, aware["eval_start_utc"])) if is_aware]
-        window_ends = [value for value, is_aware in ((record.train_end_utc, aware["train_end_utc"]), (record.eval_end_utc, aware["eval_end_utc"])) if is_aware]
+        window_starts = [value for value, is_aware in ((record.train_start_utc, aware["train_start_utc"]), (record.eval_start_utc, aware["eval_start_utc"])) if is_aware and value is not None]
+        window_ends = [value for value, is_aware in ((record.train_end_utc, aware["train_end_utc"]), (record.eval_end_utc, aware["eval_end_utc"])) if is_aware and value is not None]
         if window_starts and record.data_start_utc > min(window_starts):
             issues.append(ExperimentIssue(ExperimentIssueCode.DATA_DOES_NOT_COVER_WINDOWS, "data_start_utc must not start after the earliest window."))
         if window_ends and record.data_end_utc < max(window_ends):

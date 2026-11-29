@@ -166,7 +166,7 @@ def _target_for_each_open(bars: tuple[ComparisonBar, ...], trend_bars: int | Non
         return (False,) * len(bars), CausalCheck.INDEX_ONLY
     frame = pd.DataFrame(
         {"close": [float(bar.close_price) for bar in bars]},
-        index=pd.DatetimeIndex(bar.open_time_utc for bar in bars),
+        index=pd.DatetimeIndex([bar.open_time_utc for bar in bars]),
     )
     signal, positions = check_signal_prefixes(TrendFollowingStrategy(trend_bars=trend_bars), frame)
     causal = CausalCheck.PREFIX_DIFFERENTIAL if positions else CausalCheck.INDEX_ONLY

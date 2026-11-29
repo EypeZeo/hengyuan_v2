@@ -123,6 +123,13 @@ jobs:
           pip install ruff
           ruff check .
 
+      # Type gate: every library module under py_core/ (tests/ and tools/ are not checked yet). mypy and
+      # pandas-stubs come from the hashed requirements.txt, so a new release cannot add findings on its own.
+      # Configuration lives in py_core/pyproject.toml [tool.mypy]; tests/test_mypy_gate_config.py pins it.
+      - name: Type check
+        working-directory: py_core
+        run: python -m mypy
+
   # Always runs and is the only check of this workflow meant to be a required status check: it passes only if
   # the path decision succeeded and every guarded job ended exactly as that decision calls for (success when
   # run=true, skipped when run=false). Any other combination, including a failed or cancelled `changes` job,
