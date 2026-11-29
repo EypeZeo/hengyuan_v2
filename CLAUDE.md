@@ -205,8 +205,12 @@ unchanged.
   activity, direct or indirect (trading, settlement, ...). On `tokyo-build` never run ctest,
   test binaries, harnesses or sanitizer runs; never connect to any exchange or market-data/chain
   endpoint (testnet and public data included); never fetch or store market/backtest data; never
-  place API keys, key files or credential configs there. Verification *execution* runs on
-  `tokyo-vps` (or local WSL2, which is not Tencent Cloud).
+  place API keys, key files or credential configs there. Run verification on
+  `tokyo-vps` or local WSL2.
+- **Configure every build directory on `tokyo-build`** with
+  `-DCMAKE_GTEST_DISCOVER_TESTS_DISCOVERY_MODE=PRE_TEST` before compiling. This defers
+  GoogleTest executable discovery to CTest. Pass `-DHY_BUILD_TESTS=OFF` when test binaries
+  are unnecessary.
 - **Fixed tree**: `~/repos/hengyuan_v2` (not a git repo) with persistent build dirs
   (`native/build-linux-{none,asan,tsan}`); never a per-task directory (it discards FetchContent
   and ccache). Sync = `git archive HEAD` → one scp → temp dir, strip CR → `rsync -rc --delete

@@ -561,7 +561,7 @@ v2.8.0 起，六段证据同时是**全部任务的完成定义**（不只用于
 | **P2-001** | MEDIUM | CLOSED | 私有 REST 客户端与传输策略 | 传输策略未接线（端点校验函数非测试调用点为零）；白名单计数超限可致越界读取（策略校验无任何上界检查） | 安全债务-通信边界 | 故障用例 037 白名单边界与接线单测 | REST 通信门禁 |
 | **P2-002** | MEDIUM | CLOSED | 私有 REST 客户端账户查询 | 凭据为空时发生解引用。**它是唯一缺少空凭据守卫的公开 REST 方法**，兄弟方法均有守卫 | 安全债务-通信边界 | 空指针安全用例 | REST 通信门禁 |
 | **P2-004** | MEDIUM | REMEDIATING | 熔断开关 | 已实现持久锁存与最终授权的发布顺序。子进程恢复、形式化检查和 Spot Testnet 签名重置已通过，仍需验证真实交易服务及目标主机重启 | 安全债务-熔断 | 故障用例 036 线程检测压力日志 | 实盘发单风控 |
-| **P2-009** | MEDIUM | REMEDIATING | CI Native workflow | CI 缺少机械强制的多平台与 Sanitizer 门禁。**本仓库不存在任何 MSVC 作业，故“MSVC 构建因测试发现失败”无事实基础**；测试发现超时长设在构建脚本而非 workflow 内 | 门禁可用性修复、必需 CI 恢复 | GitHub Actions 绿标运行日志 | 全项目研发准入 |
+| **P2-009** | MEDIUM | REMEDIATING | CI Native workflow | `native: windows-msvc` 已在主分支运行通过，尚未纳入 `native: gate` 或必需检查。Sanitizer 在相关改动合入主分支后运行，保留每周和手动触发 | 门禁可用性修复、必需 CI 恢复 | GitHub Actions 绿标运行日志 | 全项目研发准入 |
 
 #### 4.2.2 P1 与 HIGH 级
 
@@ -1375,7 +1375,7 @@ graph TD
 - [ ] **任务 REM-0.1 恢复 CI 绿基线与门禁强化**（对应 P2-009）`[TODO: P0]`
   - **前置**：任务 GATE-00（已于 2026-10-07 完成）；其后本项的“绿标”结论可作为运行证据，但仍须满足 `4.1.2` 的六段证据链。
   - **测试发现超时**：已由构建脚本中的 `CMAKE_GTEST_DISCOVER_TESTS_DISCOVERY_TIMEOUT 120` 处理；该设置**不在** CI Native workflow 内。
-  - **覆盖矩阵**：① 新增 Windows 与 MSVC 构建测试作业，并以稳定检查名列为必需检查——平台约束已于 2026-10-07 解除（规则集 `master-gate` 生效，见 `2.2.3`）。作业 `native: windows-msvc` 已新增（REM-0.1，PR #306，2026-11-23）：`windows-latest` + MSVC，Release，`/W4 /WX`，OpenSSL 与 Boost 头文件取运行器自带 vcpkg，并单独运行两个联接测试且拒绝被跳过；它已在主分支合并提交 `82f4351` 上成功运行（CI Native run 45400328252，约 38 分钟，其中 ctest 约 3 分钟，其余是冷编译）；**它仍不在 `gate` 汇总内，也不是必需检查**——配套 `gate` 汇总并加入规则集的必需检查（`docs/REQUIRED_CHECKS_RUNBOOK.md` 第 8 节）仍待它在主分支上稳定通过之后由 Owner 决定；在该作业存在前，提交者签署的本地零警告构建日志仅作过渡期人工证据；② 将 Sanitizer 通道（至少内存与未定义行为检测）改为每次提交触发，**但须先满足时长与预算前提**（2026-11-28 Owner 决定：改为合入 master 且改动 `native/**` 之后自动触发，不在 PR 上、不是必需检查，合并不等它；动并发或内存生命周期的改动合并前仍手动派发）——现有注释明确指出私有仓库每月 2000 分钟预算为真实约束；③ 使任何 PR 至少产生一个检查——**已落地（PR #137）**：不另设兜底 workflow，而是让四个 CI workflow 的 `pull_request` 触发不再带路径过滤，每个 PR 至少产生四个必需的 `gate` 检查（`2.2.2`）。**不得**指望合并守卫在零匹配时拒绝：该守卫对空检查汇总是有意放行；现已靠让汇总永不为空消除盲区。
+  - **覆盖矩阵**：① 新增 Windows 与 MSVC 构建测试作业，并以稳定检查名列为必需检查——平台约束已于 2026-10-07 解除（规则集 `master-gate` 生效，见 `2.2.3`）。作业 `native: windows-msvc` 已新增（REM-0.1，PR #306，2026-11-23）：`windows-latest` + MSVC，Release，`/W4 /WX`，OpenSSL 与 Boost 头文件取运行器自带 vcpkg，并单独运行两个联接测试且拒绝被跳过；它已在主分支合并提交 `82f4351` 上成功运行（CI Native run 45400328252，约 38 分钟，其中 ctest 约 3 分钟，其余是冷编译）；**它仍不在 `gate` 汇总内，也不是必需检查**——配套 `gate` 汇总并加入规则集的必需检查（`docs/REQUIRED_CHECKS_RUNBOOK.md` 第 8 节）仍待它在主分支上稳定通过之后由 Owner 决定；本地构建日志可补充记录对应提交的 MSVC 验证结果；② 将 Sanitizer 通道（至少内存与未定义行为检测）改为每次提交触发，**但须先满足时长与预算前提**（2026-11-28 Owner 决定：改为合入 master 且改动 `native/**` 之后自动触发，不在 PR 上、不是必需检查，合并不等它；动并发或内存生命周期的改动合并前仍手动派发）——现有注释明确指出私有仓库每月 2000 分钟预算为真实约束；③ 使任何 PR 至少产生一个检查——**已落地（PR #137）**：不另设兜底 workflow，而是让四个 CI workflow 的 `pull_request` 触发不再带路径过滤，每个 PR 至少产生四个必需的 `gate` 检查（`2.2.2`）。**不得**指望合并守卫在零匹配时拒绝：该守卫对空检查汇总是有意放行；现已靠让汇总永不为空消除盲区。
   - **预估**：2 至 4 日。
 
 - [x] **任务 GATE-01 缺陷关闭矩阵** `[DONE: 2026-10-09]`
@@ -2608,7 +2608,7 @@ $$
 - 枚举穷尽性：PR #308（合并提交 `fc5c44d`）在 `native/cmake/CompilerWarnings.cmake` 的 `hengyuan_set_warnings` 里对 GCC/Clang 加 `-Wswitch-enum`，对 MSVC 加 `/w44061 /w44062`（两者默认关闭，`/W4` 也不含），所有本仓目标一律适用，不再只是 `live_submit_orchestrator.hpp` 的 `SubmitOutcome` 处理 `switch`。给任何枚举新增成员，漏列该成员的 `switch` 现在都会编译失败；`default:` 仍然合法，仍是枚举范围之外取值（线上数据强转成 enum class）的运行时回退。
 - 改动面：19 处原先靠 `default:` 兜住的 `switch`（生产 14、测试 5）在 `default:` 前显式列出了漏掉的成员，行为不变。MSVC 用全量编译数据库对 188 个翻译单元重新扫描，改前生产 14 / 测试 5，改后 0 / 0；MSVC 与 GCC-14 各用“给 `OrderState` 临时加成员”的负向对照确认会编译失败，均已还原。
 - 有意保留的例外：`order_tracker.hpp` 的 `is_legal_query_target` 与 `operator_resolution_rules.hpp` 的 `check_order_resolvable` 两个 `switch` 用局部 pragma 关闭该检查，原因写在各自注释里——它们的 `default` 是失败即拒绝，新增状态天然被拒；且 `test_never_sent_guard.cpp` 钉住这两个活路径文件不得出现 `OrderState::NeverSent`。`order_lifecycle.hpp` 是状态机本体，补列保留，该守卫对它的计数由 6 改为 7。
-- P2-008 与 BKL-003 `PARTIAL` → `CLOSED`：`native: windows-msvc` 作业（REM-0.1，PR #306）已在主分支上成功运行，原语层与租约层的两个联接测试在 Windows 上真实执行并通过，防跳过步骤确认没有被 `GTEST_SKIP` 放过。控制面层仍没有单独的联接用例，台账 `seg.test` 已如实写明。P2-009 保持 `REMEDIATING`：该作业不在 `gate` 内，Sanitizer 仍是每周触发。
+- P2-008 与 BKL-003 `PARTIAL` → `CLOSED`：`native: windows-msvc` 作业（REM-0.1，PR #306）已在主分支上成功运行，原语层与租约层的两个联接测试在 Windows 上真实执行并通过，防跳过步骤确认没有被 `GTEST_SKIP` 放过。控制面层仍没有单独的联接用例，台账 `seg.test` 已如实写明。P2-009 保持 `REMEDIATING`：Windows 作业尚未纳入必需检查。Sanitizer 在相关改动合入主分支后运行，保留每周和手动触发。
 - 没有改：规则集与必需检查；任何实现授权；Sanitizer 触发方式。
 
 **2026-11-25 P2-007 关闭（状态补录）**：本条据此把 P2-007 与 BKL-002 置为 `CLOSED`；上文各条是当时的快照，保持原样。
