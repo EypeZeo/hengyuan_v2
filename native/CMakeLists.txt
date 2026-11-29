@@ -403,6 +403,17 @@ if(HY_BUILD_TESTS)
             "-DSCRATCH_ROOT=${CMAKE_CURRENT_BINARY_DIR}"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_kill_switch_process_recovery.cmake")
 
+    # Latency probe for the durable kill switch (audit P2-004, segment budget): a measuring tool run by hand on the
+    # target host. The ctest entry is only a smoke run (it checks the report is complete, never how large a number is).
+    add_executable(kill_switch_latency_probe tests/helpers/kill_switch_latency_probe.cpp)
+    target_link_libraries(kill_switch_latency_probe PRIVATE hengyuan_core)
+    hengyuan_set_warnings(kill_switch_latency_probe)
+    add_test(NAME KillSwitchLatencyProbeSmoke
+        COMMAND ${CMAKE_COMMAND}
+            "-DPROBE=$<TARGET_FILE:kill_switch_latency_probe>"
+            "-DSCRATCH_ROOT=${CMAKE_CURRENT_BINARY_DIR}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_kill_switch_latency_smoke.cmake")
+
     add_executable(test_risk_gate tests/test_risk_gate.cpp)
     target_link_libraries(test_risk_gate PRIVATE hengyuan_core GTest::gtest_main)
     hengyuan_set_warnings(test_risk_gate)
