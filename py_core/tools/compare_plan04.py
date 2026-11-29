@@ -10,6 +10,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from itertools import pairwise
 from pathlib import Path
+from typing import Any
 
 from py_core.research.experiments import (
     ExperimentRecord,
@@ -209,7 +210,7 @@ def main() -> int:
         registry.register(record)
 
     failed = any(record.status is ExperimentStatus.FAILED for record in records)
-    report = {
+    report: dict[str, Any] = {
         "protocol": protocol,
         "data": "historical" if market else "synthetic",
         "bars": len(bars),
