@@ -52,15 +52,14 @@ value is not an option — that enum is closed/spec-transcribed and CI-enforced 
 
 ## Live-readiness status
 
-Current operating state (2026-11-15, through PR #256): native orchestrator harnesses still
-use a mock submit port. The preflight harness assembles the real adapter without invoking it.
-The 2026-11-07 Testnet run covered reads, the signed private stream and reconciliation.
-On 2026-11-15 the operator completed the R6 synthetic-Prepared resolution drill. A separate
-visibility sampler submitted one Testnet LIMIT_MAKER order; this does not validate the
-native SubmitPort order path. No production credentials or production funds were used.
-S5/S6 final authorization and NeverSent callers are implemented. Scope approval, persistent
-kill state, cancellation, minimum accounting and production integration remain unfinished.
-See docs/NATIVE_EXIT_SAFETY_RUNBOOK.md for the recorded scope and remaining checks.
+Execution status reviewed through PR #324 (2026-11-29). Testnet verification covered
+authenticated reads, the private stream, reconciliation, the R6 synthetic-Prepared
+resolution drill, and a separate LIMIT_MAKER submission by the Python visibility sampler.
+The native preflight harness uses a mock submit port for its submit checks.
+The native code includes durable cancellation, a persistent kill switch, signed trade
+scopes, and account-period limits. Target-host recovery and production operation remain
+unverified. See [the exit safety runbook](NATIVE_EXIT_SAFETY_RUNBOOK.md) and [the audit ledger](AUDIT_CLOSURE_LEDGER.md)
+for the scope of each completed check and what remains open.
 
 The configured R6 read allowance remains 120 seconds; archived-order responses remain
 unmeasured. The first production order and the decision to use real money remain the owner's.
