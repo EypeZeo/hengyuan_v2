@@ -10,6 +10,7 @@ from collections.abc import Iterable, Sequence
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass
+from typing import Any
 
 import numpy as np
 
@@ -204,7 +205,7 @@ def _run(protocol: RankProtocol, *, smoke: bool, workers: int) -> dict:
         all(summary_within_tolerance(row["adjusted"]) for row in results)
         and primary["paired_primary_coverage"]["criterion"] == "within_tolerance"
     )
-    rank_metadata = {"baseline_rank_level": 0.95, "adjusted_rank_level": 0.965}
+    rank_metadata: dict[str, Any] = {"baseline_rank_level": 0.95, "adjusted_rank_level": 0.965}
     if protocol is _LENGTH_PROTOCOL:
         passed = passed and all(
             row["paired_long_false_positive"]["criterion"] == "within_tolerance"

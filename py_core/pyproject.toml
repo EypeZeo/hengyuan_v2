@@ -55,8 +55,8 @@ fail_under = 90
 show_missing = false
 skip_covered = true
 
-# Type gate. `mypy .` in ci-python.yml checks every library module; tests/ and tools/ are left out for now (tools/ holds
-# the experiment scripts and carries its own pre-existing findings, tests/ is checked by running it). The pyarrow stubs do
+# Type gate. `python -m mypy` in ci-python.yml checks every library module and the tools/ scripts; tests/ is left out for
+# now (it is checked by running it). The pyarrow stubs do
 # not exist, so only pyarrow is allowed to be untyped; every other missing import is an error, and a typed package that
 # loses its stubs fails loudly instead of turning into Any. Versions are pinned in requirements.txt (mypy and
 # pandas-stubs, whose major.minor must match the pinned pandas): a new mypy release can add findings without a code
@@ -64,7 +64,7 @@ skip_covered = true
 [tool.mypy]
 python_version = "3.13"
 files = ["."]
-exclude = ["^tests/", "^tools/", "^\\.venv/", "\\.egg-info/"]
+exclude = ["^tests/", "^\\.venv/", "\\.egg-info/"]
 warn_unused_configs = true
 warn_redundant_casts = true
 no_implicit_optional = true

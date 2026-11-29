@@ -19,6 +19,7 @@ from py_core.research.plan04_comparison import (
     EXPOSURE_MATCH_TOLERANCE,
     ExposureEvaluation,
     ExposureFit,
+    TrialOutcome,
     evaluate_exposure_allocations,
     fit_exposure_allocations,
 )
@@ -45,7 +46,7 @@ def _records(
     execution = {key: str(value) for key, value in asdict(evaluation.execution).items()}
     records = []
     for monthly, fit, evaluated in cases:
-        trials = [("baseline", evaluated.baseline, fit.execution.strategy_allocation)]
+        trials: list[tuple[str, TrialOutcome, Decimal | None]] = [("baseline", evaluated.baseline, fit.execution.strategy_allocation)]
         for pair in evaluated.pairs:
             trials.extend((
                 (pair.selection.candidate, pair.trend, None),

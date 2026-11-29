@@ -32,13 +32,14 @@ def _pin(name: str) -> str:
     raise AssertionError(f"{name} is not pinned with an exact version in requirements.txt")
 
 
-def test_the_whole_library_is_checked_and_only_tests_and_tools_are_left_out() -> None:
+def test_the_whole_library_and_the_tools_are_checked_and_only_tests_are_left_out() -> None:
     config = _mypy_config()
     assert config["files"] == ["."]
     omitted = set(config["exclude"])
-    assert {"^tests/", "^tools/"} <= omitted
-    # Anything beyond tests, the experiment scripts and environment noise would be library code leaving the gate.
-    assert omitted <= {"^tests/", "^tools/", r"^\.venv/", r"\.egg-info/"}
+    assert "^tests/" in omitted
+    # tools/ joined the gate once its findings were cleared; putting it back, or leaving anything else out beyond
+    # environment noise, would be code leaving the gate.
+    assert omitted <= {"^tests/", r"^\.venv/", r"\.egg-info/"}
 
 
 def test_missing_imports_are_errors_except_for_pyarrow() -> None:

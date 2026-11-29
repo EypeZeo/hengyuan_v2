@@ -123,7 +123,7 @@ jobs:
           pip install ruff
           ruff check .
 
-      # Type gate: every library module under py_core/ (tests/ and tools/ are not checked yet). mypy and
+      # Type gate: every library module and the tools/ scripts under py_core/ (tests/ is not checked). mypy and
       # pandas-stubs come from the hashed requirements.txt, so a new release cannot add findings on its own.
       # Configuration lives in py_core/pyproject.toml [tool.mypy]; tests/test_mypy_gate_config.py pins it.
       - name: Type check
