@@ -454,7 +454,7 @@ seg.contract: PRESENT doc:docs/SPEC_INVARIANTS.md#KillSwitch bp:"任务 SAFE-04"
 seg.fault: MISSING fi:FI-023=PARTIAL fi:FI-036=IMPLEMENTED -- 子进程恢复与形式化检查已通过，FI-036 已有 CI 线程检测运行记录；FI-023 的验证机重启记录已有（见演练记录），目标主机的重启保持锁定记录待补充
 seg.test: PRESENT test:native/tests/test_durable_kill_switch.cpp#RestrictiveWriteKeepsReadersAvailableAndBlocksNormalClaims -- 覆盖写入未返回时的读与授权、重置发布和恢复
 seg.runtime: MISSING doc:docs/drills/2026-11-29-safe-04-host-restart.md#"不能证明什么" -- 验证机（2 核，非目标主机）上一次真实主机重启后，锁存保持已验证；目标主机重启后的锁存验证待完成
-seg.budget: MISSING -- 持久确认进入风控路径的时延未测量
+seg.budget: MISSING code:native/tests/helpers/kill_switch_latency_probe.cpp#"write.trigger_us" -- 测量程序已有（kill_switch_latency_probe：真实同步落盘下 reset_persistent 与 trigger 的 p50/p95/p99/最大值，以及读线程在写入期间与空闲时读快照和最终授权的延迟分布），冒烟测试进 ctest；目标主机上的实测数据尚无，延迟预算的数字由 Owner 确定。2026-11-29 在 Windows 开发机上手动跑过一次作程序自检（写入 p50 约 3.4 ms），不是目标主机数据
 closure: SAFE-04 完成；FI-036 的线程检测压力日志与 FI-023 的重启保持锁定日志取得
 ```
 
