@@ -316,6 +316,8 @@ def test_frozen_trend_windows_run_through_offline_cli_and_register(
             "STR-TREND-01",
             "--trial-id",
             trial_id,
+            "--fee-source",
+            "research_assumption",
             "--experiment-registry",
             str(registry_path),
         ]
