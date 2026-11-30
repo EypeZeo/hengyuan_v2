@@ -323,6 +323,41 @@ public:
     [[nodiscard]] std::size_t event_count() const noexcept { return seen_count_; }
     [[nodiscard]] std::size_t order_count() const noexcept { return order_count_; }
 
+    // Read-only views for reconciliation. They expose what the projection already holds and change nothing.
+    struct AssetView {
+        std::string_view asset;
+        std::int64_t balance_ticks{0};  // kBalanceScale, net of posted fills and fees only
+    };
+    struct OrderView {
+        std::int64_t exchange_order_id{0};
+        std::uint32_t symbol_id{0};
+        std::string_view client_order_id;
+        std::int64_t cumulative_filled_qty_ticks{0};
+        std::int64_t cumulative_quote_qty_ticks{0};
+    };
+    [[nodiscard]] std::size_t asset_count() const noexcept {
+        return static_cast<std::size_t>(std::count_if(assets_.begin(), assets_.end(),
+            [](const AssetBalance& asset) { return asset.asset[0] != '\0'; }));
+    }
+    [[nodiscard]] bool asset_at(std::size_t index, AssetView& out) const noexcept {
+        std::size_t seen = 0;
+        for (const auto& asset : assets_) {
+            if (asset.asset[0] == '\0') continue;
+            if (seen++ == index) {
+                out = AssetView{std::string_view(asset.asset), asset.balance_ticks};
+                return true;
+            }
+        }
+        return false;
+    }
+    [[nodiscard]] bool order_at(std::size_t index, OrderView& out) const noexcept {
+        if (index >= order_count_) return false;
+        const auto& order = orders_[index];
+        out = OrderView{order.exchange_order_id, order.symbol_id, order.client_order_id.view(),
+                        order.cumulative_filled_qty_ticks, order.cumulative_quote_qty_ticks};
+        return true;
+    }
+
     [[nodiscard]] std::uint64_t state_hash() const noexcept {
         std::uint64_t h = 14'695'981'039'466'960'37ULL;
         h = ledger_hash_u64(h, seen_count_);
