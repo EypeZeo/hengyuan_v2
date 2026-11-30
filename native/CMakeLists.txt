@@ -414,6 +414,11 @@ if(HY_BUILD_TESTS)
             "-DSCRATCH_ROOT=${CMAKE_CURRENT_BINARY_DIR}"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_kill_switch_latency_smoke.cmake")
 
+    add_executable(test_spot_ledger_projection tests/test_spot_ledger_projection.cpp)
+    target_link_libraries(test_spot_ledger_projection PRIVATE hengyuan_core GTest::gtest_main)
+    hengyuan_set_warnings(test_spot_ledger_projection)
+    gtest_discover_tests(test_spot_ledger_projection)
+
     add_executable(test_risk_gate tests/test_risk_gate.cpp)
     target_link_libraries(test_risk_gate PRIVATE hengyuan_core GTest::gtest_main)
     hengyuan_set_warnings(test_risk_gate)
