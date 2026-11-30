@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -328,15 +329,15 @@ public:
         for (std::size_t i = 0; i < seen_count_; ++i) h = ledger_hash_u64(h, hash_canonical_execution(seen_[i]));
         h = ledger_hash_u64(h, order_count_);
         for (const auto& order : orders_) {
-            h = ledger_hash_u64(h, order.exchange_order_id);
+            h = ledger_hash_u64(h, std::bit_cast<std::uint64_t>(order.exchange_order_id));
             h = ledger_hash_u64(h, order.symbol_id);
             h = ledger_hash_bytes(h, order.client_order_id.id, sizeof(order.client_order_id.id));
-            h = ledger_hash_u64(h, order.cumulative_filled_qty_ticks);
-            h = ledger_hash_u64(h, order.cumulative_quote_qty_ticks);
+            h = ledger_hash_u64(h, std::bit_cast<std::uint64_t>(order.cumulative_filled_qty_ticks));
+            h = ledger_hash_u64(h, std::bit_cast<std::uint64_t>(order.cumulative_quote_qty_ticks));
         }
         for (const auto& asset : assets_) {
             h = ledger_hash_bytes(h, asset.asset, sizeof(asset.asset));
-            h = ledger_hash_u64(h, asset.balance_ticks);
+            h = ledger_hash_u64(h, std::bit_cast<std::uint64_t>(asset.balance_ticks));
         }
         return h;
     }
