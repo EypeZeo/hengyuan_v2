@@ -339,6 +339,10 @@ public:
         return static_cast<std::size_t>(std::count_if(assets_.begin(), assets_.end(),
             [](const AssetBalance& asset) { return asset.asset[0] != '\0'; }));
     }
+    // The execution already posted under this key, or null. Lets a feed recognise a redelivery.
+    [[nodiscard]] const CanonicalSpotExecution* find_execution(const SpotPostingKey& key) const noexcept {
+        return find_seen(key);
+    }
     [[nodiscard]] bool asset_at(std::size_t index, AssetView& out) const noexcept {
         std::size_t seen = 0;
         for (const auto& asset : assets_) {
