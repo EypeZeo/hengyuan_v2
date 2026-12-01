@@ -37,6 +37,11 @@ inline constexpr std::size_t kSpotLedgerTipSize = 8 + 1 + 8 + 8 + kMacLen + 4 + 
 inline constexpr char kSpotLedgerFrameMagic[] = "HYLEDG01";
 inline constexpr char kSpotLedgerWalTipMagic[] = "HYLWAL01";
 inline constexpr char kSpotLedgerCheckpointMagic[] = "HYLCHK01";
+inline constexpr char kSpotLedgerOpeningMagic[] = "HYLOPN01";
+inline constexpr std::size_t kSpotLedgerOpeningSlotSize = kLedgerAssetNameLen + sizeof(std::int64_t);
+// magic, version, environment, can_trade, asset count, account, store uuid (2), time, slots, key id, MAC
+inline constexpr std::size_t kSpotLedgerOpeningSize = 8 + 1 + 1 + 1 + 1 + 8 + 8 + 8 + 8 +
+                                                      kMaxAssets * kSpotLedgerOpeningSlotSize + 4 + kMacLen;
 
 struct DurableSpotLedgerConfig {
     std::string audit_log_path;
@@ -57,6 +62,15 @@ enum class LedgerAppendResult : std::uint8_t {
     CapacityExceeded,
     Corrupt,
 };
+enum class OpeningRecordResult : std::uint8_t {
+    Recorded,
+    AlreadyRecorded,  // an opening snapshot exists; it is never replaced
+    LedgerNotEmpty,   // a fill is already posted: a baseline taken now would not be an opening one
+    NotReady,
+    InvalidSnapshot,
+    WriteFailed,
+};
+enum class OpeningReadResult : std::uint8_t { Ok, Missing, Corrupt };
 enum class LedgerCrashPoint : std::uint8_t {
     None,
     BeforeWalAppend,
@@ -73,7 +87,9 @@ public:
           wal_(config_.audit_log_path + ".ledger.wal", config_.audit_log_path + ".ledger.lock",
                config_.audit_log_path + ".ledger.tip"),
           checkpoint_(config_.audit_log_path + ".ledger.projection", config_.audit_log_path + ".ledger.projection.lock",
-                      config_.audit_log_path + ".ledger.checkpoint") {}
+                      config_.audit_log_path + ".ledger.checkpoint"),
+          opening_(config_.audit_log_path + ".ledger.opening.log", config_.audit_log_path + ".ledger.opening.lock",
+                   config_.audit_log_path + ".ledger.opening") {}
 
     DurableSpotLedgerStore(const DurableSpotLedgerStore&) = delete;
     DurableSpotLedgerStore& operator=(const DurableSpotLedgerStore&) = delete;
@@ -86,6 +102,7 @@ public:
     static std::string wal_path(const std::string& audit_path) { return audit_path + ".ledger.wal"; }
     static std::string wal_tip_path(const std::string& audit_path) { return audit_path + ".ledger.tip"; }
     static std::string checkpoint_path(const std::string& audit_path) { return audit_path + ".ledger.checkpoint"; }
+    static std::string opening_path(const std::string& audit_path) { return audit_path + ".ledger.opening"; }
 
     [[nodiscard]] bool recover() noexcept {
         if (!valid_config()) return fail_recovery(DurableLedgerStatus::Corrupt);
@@ -96,6 +113,16 @@ public:
         if (exists(wal_tip_path(config_.audit_log_path) + ".tmp") ||
             exists(checkpoint_path(config_.audit_log_path) + ".tmp")) {
             return fail_recovery(DurableLedgerStatus::Corrupt);
+        }
+        // The opening snapshot is evidence of where the ledger started. A leftover temporary (a write that
+        // never completed), an opening file without a ledger (the WAL was removed), or one that does not
+        // verify all fail closed; none is ever overwritten.
+        if (exists(opening_path(config_.audit_log_path) + ".tmp")) return fail_recovery(DurableLedgerStatus::Corrupt);
+        if (exists(opening_path(config_.audit_log_path))) {
+            OpeningRecord ignored{};
+            if (!wal_existed || read_opening(ignored) != OpeningReadResult::Ok) {
+                return fail_recovery(DurableLedgerStatus::Corrupt);
+            }
         }
         if (!wal_existed && !wal_tip_existed && !checkpoint_existed) {
             projection_ = SpotLedgerProjection{};
@@ -237,7 +264,128 @@ public:
         return write_checkpoint();
     }
 
+    // Records the authoritative account snapshot taken while the ledger is still empty. It is written at
+    // most once, atomically, and never replaced; the reconciler compares later balances against it.
+    [[nodiscard]] OpeningRecordResult record_opening_snapshot(const AccountSnapshot& snapshot) noexcept {
+        if (status_ != DurableLedgerStatus::Ready) return OpeningRecordResult::NotReady;
+        if (wal_sequence_ != 0) return OpeningRecordResult::LedgerNotEmpty;
+        if (exists(opening_path(config_.audit_log_path))) return OpeningRecordResult::AlreadyRecorded;
+        std::array<std::byte, kSpotLedgerOpeningSize> bytes{};
+        if (!encode_opening(snapshot, bytes)) return OpeningRecordResult::InvalidSnapshot;
+        return opening_.write_tip_anchor(bytes) ? OpeningRecordResult::Recorded : OpeningRecordResult::WriteFailed;
+    }
+
+    // Reads the recorded opening snapshot back. `out` is assigned only on Ok.
+    [[nodiscard]] OpeningReadResult opening_snapshot(AccountSnapshot& out) noexcept {
+        OpeningRecord record{};
+        const auto result = read_opening(record);
+        if (result != OpeningReadResult::Ok) return result;
+        AccountSnapshotBuilder builder;
+        builder.set_can_trade(record.can_trade);
+        for (std::size_t i = 0; i < record.count; ++i) {
+            if (builder.add_asset(std::string_view(record.names[i].data()), record.totals[i]) !=
+                AccountSnapshotError::None) {
+                return OpeningReadResult::Corrupt;
+            }
+        }
+        AccountSnapshot built{};
+        if (builder.build(record.timestamp_ms, built) != AccountSnapshotError::None) return OpeningReadResult::Corrupt;
+        out = built;
+        return OpeningReadResult::Ok;
+    }
+
 private:
+    struct OpeningRecord {
+        bool can_trade{false};
+        std::int64_t timestamp_ms{0};
+        std::uint8_t count{0};
+        std::array<std::array<char, kLedgerAssetNameLen>, kMaxAssets> names{};
+        std::array<std::int64_t, kMaxAssets> totals{};
+    };
+
+    [[nodiscard]] bool encode_opening(const AccountSnapshot& snapshot,
+                                      std::array<std::byte, kSpotLedgerOpeningSize>& out) const noexcept {
+        if (snapshot.timestamp_ms() <= 0 || snapshot.asset_count() > kMaxAssets) return false;
+        auto* p = out.data();
+        write_magic(p, kSpotLedgerOpeningMagic);
+        detail::write_u8(p, 1);
+        detail::write_u8(p, static_cast<std::uint8_t>(config_.environment));
+        detail::write_u8(p, snapshot.can_trade() ? 1 : 0);
+        detail::write_u8(p, static_cast<std::uint8_t>(snapshot.asset_count()));
+        detail::write_u64_le(p, config_.account_uid);
+        detail::write_u64_le(p, config_.store_uuid_lo);
+        detail::write_u64_le(p, config_.store_uuid_hi);
+        detail::write_i64_le(p, snapshot.timestamp_ms());
+        std::size_t slot = 0;
+        for (const auto& balance : snapshot.assets()) {
+            std::int64_t total = 0;
+            const auto name = balance.asset_name();
+            if (!balance.total(total) || name.empty() || name.size() >= kLedgerAssetNameLen) return false;
+            char padded[kLedgerAssetNameLen]{};
+            std::memcpy(padded, name.data(), name.size());
+            detail::write_bytes(p, padded, sizeof(padded));
+            detail::write_i64_le(p, total);
+            ++slot;
+        }
+        for (; slot < kMaxAssets; ++slot) {
+            const char padded[kLedgerAssetNameLen]{};
+            detail::write_bytes(p, padded, sizeof(padded));
+            detail::write_i64_le(p, 0);
+        }
+        detail::write_u32_le(p, config_.key_id);
+        const auto mac = mac_for(std::span<const std::byte>(out.data(), out.size() - kMacLen));
+        detail::write_bytes(p, mac.data(), mac.size());
+        return p == out.data() + out.size();
+    }
+
+    [[nodiscard]] OpeningReadResult read_opening(OpeningRecord& record) noexcept {
+        if (!exists(opening_path(config_.audit_log_path))) return OpeningReadResult::Missing;
+        std::vector<std::byte> raw;
+        if (!opening_.read_tip_anchor(raw) || raw.size() != kSpotLedgerOpeningSize) return OpeningReadResult::Corrupt;
+        const auto* p = raw.data();
+        if (std::memcmp(p, kSpotLedgerOpeningMagic, sizeof(kSpotLedgerOpeningMagic) - 1) != 0) {
+            return OpeningReadResult::Corrupt;
+        }
+        p += sizeof(kSpotLedgerOpeningMagic) - 1;
+        OpeningRecord candidate{};
+        const auto version = detail::read_u8(p);
+        const auto environment = detail::read_u8(p);
+        const auto can_trade = detail::read_u8(p);
+        candidate.count = detail::read_u8(p);
+        const auto account = detail::read_u64_le(p);
+        const auto uuid_lo = detail::read_u64_le(p);
+        const auto uuid_hi = detail::read_u64_le(p);
+        candidate.timestamp_ms = detail::read_i64_le(p);
+        if (version != 1 || environment != static_cast<std::uint8_t>(config_.environment) || can_trade > 1 ||
+            candidate.count > kMaxAssets || account != config_.account_uid || uuid_lo != config_.store_uuid_lo ||
+            uuid_hi != config_.store_uuid_hi || candidate.timestamp_ms <= 0) {
+            return OpeningReadResult::Corrupt;
+        }
+        candidate.can_trade = can_trade == 1;
+        for (std::size_t i = 0; i < kMaxAssets; ++i) {
+            detail::read_bytes(p, candidate.names[i].data(), kLedgerAssetNameLen);
+            candidate.totals[i] = detail::read_i64_le(p);
+            const auto& name = candidate.names[i];
+            std::size_t length = 0;
+            while (length < name.size() && name[length] != '\0') ++length;
+            if (i < candidate.count) {
+                if (length == 0 || length == name.size() || candidate.totals[i] < 0) return OpeningReadResult::Corrupt;
+            } else if (length != 0 || candidate.totals[i] != 0) {
+                return OpeningReadResult::Corrupt;
+            }
+            for (std::size_t k = length; k < name.size(); ++k) {
+                if (name[k] != '\0') return OpeningReadResult::Corrupt;
+            }
+        }
+        if (detail::read_u32_le(p) != config_.key_id) return OpeningReadResult::Corrupt;
+        const auto expected = mac_for(std::span<const std::byte>(raw.data(), raw.size() - kMacLen));
+        std::array<std::byte, kMacLen> stored{};
+        detail::read_bytes(p, stored.data(), stored.size());
+        if (!crypto::constant_time_equal(expected, stored)) return OpeningReadResult::Corrupt;
+        record = candidate;
+        return OpeningReadResult::Ok;
+    }
+
     struct Tip {
         std::uint64_t sequence{0};
         std::uint64_t state_hash{0};
@@ -439,6 +587,7 @@ private:
     KeyRing& keys_;
     DurableLogStore wal_;
     DurableLogStore checkpoint_;
+    DurableLogStore opening_;  // only its tip-anchor file is used (atomic replace); the log and lock are never opened
     SpotLedgerProjection projection_{};
     std::uint64_t wal_sequence_{0};
     std::uint64_t projected_sequence_{0};
