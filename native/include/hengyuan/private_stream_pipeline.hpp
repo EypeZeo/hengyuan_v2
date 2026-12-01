@@ -124,6 +124,7 @@ struct PipelineParts {
     QueryPort query_port{};
     AccountFetchPort account_port{};
     PipelineRulesLookup rules{};
+    const UserDataFillTap* user_data_tap{nullptr};  // LEDGER-01: optional per-report observer, forwarded into the hot context; must outlive the pipeline
 };
 
 // The hot thread's counters; read them on that thread. (The reconcile half has its own single counter, reconcile_ticks(), on its own cache line: two threads never
@@ -365,6 +366,7 @@ private:
         context_.reconcile_durable = &hot_.reconcile_publisher;
         context_.user_data_events = &parts_.user_data_events;
         context_.user_data_durable = &hot_.user_data_publisher;
+        context_.user_data_tap = parts_.user_data_tap;
         context_.late_fill = &hot_.late_fill;
         context_.intent_orphan_budget = &hot_.intent_orphan_budget;
         context_.readiness = &hot_.readiness;

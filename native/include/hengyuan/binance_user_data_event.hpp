@@ -166,6 +166,13 @@ static_assert(std::is_trivially_copyable_v<UserDataWsEvent>,
 
 using UserDataWsEventRing = SpscRing<UserDataWsEvent, 64>;
 
+// A non-owning, per-event observer of execution reports (LEDGER-01). Function pointer plus context, like the other ports: no virtual call, no allocation, and
+// `on_report` must not throw. It runs on the thread that calls drain_user_data_events(), so whatever it does is on that thread's latency.
+struct UserDataFillTap {
+    void (*on_report)(void* self, const UserDataWsEvent& ev) noexcept{nullptr};
+    void* self{nullptr};
+};
+
 // --- Private-stream migration M4 (docs/PRIVATE_STREAM_MIGRATION_DESIGN.md 6): the durable-first publication of execution reports ---------------------
 
 // What the stream said about one order, held until it is durable. One per order: a newer word about the same order replaces it, so a burst of reports for
@@ -476,7 +483,8 @@ inline void drain_user_data_events(const InFlightRegistry& in_flight, AuditRingS
                                     OrderFillContext* fill_context = nullptr,
                                     ReconnectBarrier* barrier = nullptr,
                                     LateFillAlarm* late_fill = nullptr,
-                                    UserDataDurablePublisher* durable = nullptr) noexcept {
+                                    UserDataDurablePublisher* durable = nullptr,
+                                    const UserDataFillTap* tap = nullptr) noexcept {
     const UserDataFlushEnv flush_env{audit, position_truth, fill_context, barrier};
     if (durable != nullptr && durable->blocked()) {
         // An observation was taken from the ring in an earlier call and is not durable yet: it goes first, and nothing is popped behind it.
@@ -485,6 +493,10 @@ inline void drain_user_data_events(const InFlightRegistry& in_flight, AuditRingS
     }
     UserDataWsEvent ev{};
     while (events.try_pop(ev)) {
+        // LEDGER-01: the accounting tap sees every execution report, before the generation barrier, the in-flight filter and the durable-first
+        // merge (which keeps only the newest report per order and so loses individual trade ids and commissions). A fill is a fact whichever
+        // connection delivered it and whether or not the order is still in flight; the tap's own dedup decides what is new. A null tap changes nothing.
+        if (tap != nullptr && tap->on_report != nullptr && ev.kind == UserDataEventKind::ExecutionReport) tap->on_report(tap->self, ev);
         if (late_fill != nullptr && ev.kind == UserDataEventKind::ExecutionReport && late_fill->watches(ev.coid.view()) &&
             !in_flight.is_in_flight(ev.coid.view())) {
             late_fill->on_execution_report(

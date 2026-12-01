@@ -89,6 +89,7 @@
 #include <hengyuan/depth_manager.hpp>
 #include <hengyuan/env_loader.hpp>
 #include <hengyuan/durable_kill_switch.hpp>
+#include <hengyuan/spot_ledger_feeder.hpp>
 #include <hengyuan/feed_validity_gate.hpp>
 #include <hengyuan/holding_state_tracker.hpp>
 #include <hengyuan/live_submit_orchestrator.hpp>
@@ -302,9 +303,34 @@ void remove_durable_audit_files(const std::string& base_path) {
                                ".keyrotations.tip", ".keyrotations.tip.tmp", ".storeid", ".storeid.lock",
                                ".storeid.tip", ".storeid.tip.tmp", ".binding", ".binding.lock", ".binding.tip",
                                ".binding.tip.tmp", ".kill-switch", ".kill-switch.lock", ".kill-switch.tip",
-                               ".kill-switch.tip.tmp"}) {
+                               ".kill-switch.tip.tmp", ".ledger.wal", ".ledger.lock", ".ledger.tip", ".ledger.tip.tmp",
+                               ".ledger.projection", ".ledger.projection.lock", ".ledger.checkpoint", ".ledger.checkpoint.tmp",
+                               ".ledger.opening", ".ledger.opening.tmp", ".ledger.opening.log", ".ledger.opening.lock"}) {
         std::remove((base_path + suffix).c_str());
     }
+}
+
+// The opt-in spot ledger (HY_SPOT_LEDGER=1): a durable LEDGER-01 store beside the audit log, fed from every execution report. Off by default.
+bool spot_ledger_requested() noexcept {
+#if defined(_WIN32)
+    char* value = nullptr;
+    std::size_t length = 0;
+    if (_dupenv_s(&value, &length, "HY_SPOT_LEDGER") != 0 || value == nullptr) return false;
+    const bool on = std::string_view(value) == "1";
+    std::free(value);
+    return on;
+#else
+    const char* value = std::getenv("HY_SPOT_LEDGER");
+    return value != nullptr && std::string_view(value) == "1";
+#endif
+}
+
+void print_spot_ledger_report(const SpotLedgerFeeder& feeder, const DurableSpotLedgerStore& store) {
+    const SpotLedgerFeederStats& s = feeder.stats();
+    std::printf("spot_ledger: trades_seen=%" PRIu64 " posted=%" PRIu64 " already_applied=%" PRIu64 " not_converted=%" PRIu64 " rejected=%" PRIu64
+                " unconfirmed=%" PRIu64 " | wal_sequence=%" PRIu64 " events=%zu state_hash=%016" PRIx64 " clean=%s healthy=%s\n",
+                s.trades_seen, s.posted, s.already_applied, s.not_converted, s.rejected, s.unconfirmed, store.wal_sequence(),
+                store.projection().event_count(), store.projection().state_hash(), feeder.clean() ? "yes" : "no", feeder.healthy() ? "yes" : "no");
 }
 
 // Removes the scratch store's files when main() is left by any road, the early returns included. It is declared
@@ -1184,6 +1210,28 @@ int main(int argc, char* argv[]) {
     if (!kill_store_ready) std::fputs("Kill-switch state is unavailable; remaining Latched.\n", stderr);
     auto authority = cancel_only ? cancel_control::load_authority(durable_audit_path, *durable_audit_sink) : nullptr;
 
+    // --- Opt-in spot ledger (LEDGER-01). Declared after the scratch cleanup, so the store is closed before its files are removed. -----------------
+    std::vector<SpotSymbolIdentity> spot_ledger_symbols;
+    std::optional<DurableSpotLedgerStore> spot_ledger_store;
+    std::optional<SpotLedgerFeeder> spot_ledger_feeder;
+    UserDataFillTap spot_ledger_tap{};
+    if (spot_ledger_requested()) {
+        SpotSymbolIdentity btcusdt{};
+        if (!make_spot_symbol_identity(0, "BTCUSDT", "BTC", "USDT", btcusdt)) return 1;
+        spot_ledger_symbols.push_back(btcusdt);
+        spot_ledger_store.emplace(
+            DurableSpotLedgerConfig{durable_audit_path, environment, exchange_uid, durable_audit_sink->store_uuid_lo(),
+                                    durable_audit_sink->store_uuid_hi(), persistent_options ? persistent_options->store.audit_key_id : 1},
+            *store.keys);
+        if (!spot_ledger_store->recover()) {
+            std::fputs("FATAL: the spot ledger store could not be recovered; it was not overwritten.\n", stderr);
+            return 1;
+        }
+        spot_ledger_feeder.emplace(*spot_ledger_store, fill_context, spot_ledger_symbols);
+        spot_ledger_tap = spot_ledger_feeder->tap();
+        std::printf("Spot ledger: on (wal_sequence=%" PRIu64 ")\n", spot_ledger_store->wal_sequence());
+    }
+
     std::optional<TradeScopeExecution> scope_execution;
     std::optional<ScopeTradingRuntime> scope_runtime;
     std::optional<OwnerResetRequestFiles> scope_reset_files;
@@ -1235,6 +1283,7 @@ int main(int argc, char* argv[]) {
     parts.query_port = QueryPort{&query_order_adapter, &client};
     parts.account_port = account_fetcher.port();
     parts.rules = PipelineRulesLookup{&registry_rules_for, &registry};
+    if (spot_ledger_feeder) parts.user_data_tap = &spot_ledger_tap;
 
     PipelineConfig pipeline_cfg;
     pipeline_cfg.submit_authority = submit_authority;
@@ -1657,6 +1706,7 @@ int main(int argc, char* argv[]) {
     }
 
     print_private_stream_report(*private_pipeline, ws_factory, account_fetcher, kill_switch, watch, probes);
+    if (spot_ledger_feeder) print_spot_ledger_report(*spot_ledger_feeder, *spot_ledger_store);
 
     private_pipeline.reset();    // it points at the store: let go of it first
     scope_runtime.reset();
