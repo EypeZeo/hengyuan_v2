@@ -174,7 +174,7 @@ Code 与 Contract 两段永不可 `NA`。仓库至今没有任何真实或测试
 | **FI-005** | PRE_D3 | L1 | PARTIAL | NOT_RUN | BLOCKED | 6cb56bd |
 | **FI-006** | PRE_D3 | L1 | PARTIAL | NOT_RUN | BLOCKED | 6cb56bd |
 | **FI-007** | PRE_D3 | L1 | PARTIAL | NOT_RUN | BLOCKED | 6cb56bd |
-| **FI-008** | PRE_D3 | L1 | PARTIAL | NOT_RUN | BLOCKED | 6cb56bd |
+| **FI-008** | PRE_D3 | L1 | PARTIAL | NOT_RUN | BLOCKED | 35d6319 |
 | **FI-009** | PRE_D3 | L1 | PARTIAL | NOT_RUN | BLOCKED | ca6ac64 |
 | **FI-010** | PRE_OWNER_LIVE | L1 | PARTIAL | NOT_RUN | BLOCKED | 6cb56bd |
 | **FI-011** | PRE_OWNER_LIVE | L2 | PARTIAL | NOT_RUN | BLOCKED | ca6ac64 |
@@ -201,7 +201,7 @@ Code 与 Contract 两段永不可 `NA`。仓库至今没有任何真实或测试
 | **FI-032** | PRE_D3 | L0 | IMPLEMENTED | PASS | PASS | 8c616a4 |
 | **FI-033** | PRE_D3 | L0 | IMPLEMENTED | PASS | PASS | 2a7e383 |
 | **FI-034** | PRE_D3 | L1 | PARTIAL | NOT_RUN | BLOCKED | 6cb56bd |
-| **FI-035** | PRE_OWNER_LIVE | L1 与 L2 | NOT_TESTABLE_YET | NOT_RUN | BLOCKED | 6cb56bd |
+| **FI-035** | PRE_OWNER_LIVE | L1 与 L2 | PARTIAL | NOT_RUN | BLOCKED | 35d6319 |
 | **FI-036** | PRE_D3 | L0 | IMPLEMENTED | PASS | PASS | a9a20e4 |
 | **FI-037** | PRE_D3 | L0 | IMPLEMENTED | PASS | PASS | 8de0dad |
 | **FI-038** | PRE_D3 | L1 | PARTIAL | NOT_RUN | BLOCKED | 6cb56bd |
@@ -231,10 +231,10 @@ Code 与 Contract 两段永不可 `NA`。仓库至今没有任何真实或测试
 | 门禁标签 | 适用用例 | IMPLEMENTED | PARTIAL | NOT_TESTABLE_YET | 门禁结果 |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | PRE_D3 | 38 | 5 | 24 | 9 | BLOCKED |
-| PRE_OWNER_LIVE | 16 | 0 | 5 | 11 | BLOCKED |
+| PRE_OWNER_LIVE | 16 | 0 | 6 | 10 | BLOCKED |
 | CANARY | 6 | 0 | 0 | 6 | BLOCKED |
 
-故障用例计数：NOT_TESTABLE_YET 26，PARTIAL 29，IMPLEMENTED 5，合计 60，其中门禁 PASS 5 条。
+故障用例计数：NOT_TESTABLE_YET 25，PARTIAL 30，IMPLEMENTED 5，合计 60，其中门禁 PASS 5 条。
 <!-- overview:end -->
 
 ## 3 复验发现（与蓝图原文不一致之处）
@@ -891,10 +891,10 @@ level: L1
 status: PARTIAL
 result: NOT_RUN
 gate_result: BLOCKED
-baseline: 6cb56bd
+baseline: 35d6319
 open: absent:native/tests/test_ws_loopback_sessions.cpp#executionReport
-refs: test:native/tests/test_binance_user_data_event.cpp#DuplicateFillEventDoesNotDoubleApply test:native/tests/test_order_fill_context.cpp#DedupSafetyWorkedNumericScenario
-note: 复验改判（NOT_TESTABLE_YET → PARTIAL）：去重由累计成交差分承担（OrderFillContext），重复成交事件不会重复累计的单测已存在；还没有让真实会话重复投递同一事件的回环测试，也没有“去重轨迹”产物。
+refs: test:native/tests/test_binance_user_data_event.cpp#DuplicateFillEventDoesNotDoubleApply test:native/tests/test_order_fill_context.cpp#DedupSafetyWorkedNumericScenario test:native/tests/test_spot_ledger_projection.cpp#DuplicateAndConflictingEventsNeverReachTheWalTwice test:native/tests/test_spot_ledger_projection.cpp#SameTradeIdWithDifferentContentIsAConflictNotASecondFill
+note: 复验改判（NOT_TESTABLE_YET → PARTIAL）：去重由累计成交差分承担（OrderFillContext），重复成交事件不会重复累计的单测已存在；还没有让真实会话重复投递同一事件的回环测试，也没有“去重轨迹”产物。LEDGER-01（PR #326）在账务一侧增加了第二道去重：成交号加累计成交差分，重复事件返回已应用且不进 WAL，同一成交号内容不同按冲突拒绝；但账务投影目前没有调用方，用户数据流事件到规范成交的转换还没有，所以这道去重没有接到真实事件上。
 ```
 
 ```ledger
@@ -1309,12 +1309,13 @@ gate_tag: PRE_OWNER_LIVE
 scope: 现货
 stage: 1A 与 5
 level: L1 与 L2
-status: NOT_TESTABLE_YET
+status: PARTIAL
 result: NOT_RUN
 gate_result: BLOCKED
-baseline: 6cb56bd
+baseline: 35d6319
 open: absent:native/include/hengyuan/*.hpp#fee_rate absent:native/include/hengyuan/*.hpp#fee_estimate
-note: 私网流迁移 M1 起，新的 WS API 编解码（WsApiCodec）读出成交回报里的佣金、佣金资产和成交号，并随 UserDataWsEvent 携带；但没有任何代码消费它们——没有费用账务、没有费率预估、没有余额耗尽的告警。
+refs: test:native/tests/test_spot_ledger_projection.cpp#CommissionUsesTheReportedAssetNotAFeeRateAssumption
+note: 私网流迁移 M1 起，新的 WS API 编解码（WsApiCodec）读出成交回报里的佣金、佣金资产和成交号，并随 UserDataWsEvent 携带；但没有任何生产代码消费它们。复验改判（NOT_TESTABLE_YET → PARTIAL）：LEDGER-01（PR #326）的账务投影只以成交回报里的实际佣金和佣金资产入账，不取费率预估，由直接断言这一点的单测覆盖（费用记在回报所报资产上，不是假定的 BNB）。仍缺：余额耗尽的告警、费率预估的更新、用户数据流事件到规范成交的转换（所以账务投影还没有调用方）。
 ```
 
 ```ledger
