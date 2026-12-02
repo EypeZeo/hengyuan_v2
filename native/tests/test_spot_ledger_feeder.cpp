@@ -1,0 +1,197 @@
+// SPDX-License-Identifier: proprietary
+#include <gtest/gtest.h>
+#include <hengyuan/spot_ledger_feeder.hpp>
+
+#include <atomic>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <memory>
+#include <string>
+#include <vector>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
+
+namespace hy {
+class DurableSpotLedgerTestHooks {
+public:
+    static void crash_at(LedgerCrashPoint point) noexcept {
+        DurableSpotLedgerStore::test_crash_point_.store(point, std::memory_order_relaxed);
+    }
+};
+}  // namespace hy
+
+namespace {
+
+constexpr std::int64_t kOne = 100'000'000;
+
+std::uint64_t process_id() {
+#ifdef _WIN32
+    return GetCurrentProcessId();
+#else
+    return static_cast<std::uint64_t>(::getpid());
+#endif
+}
+
+template <std::size_t N>
+void put(char (&dst)[N], std::string_view text) {
+    std::memset(dst, 0, N);
+    std::memcpy(dst, text.data(), text.size());
+}
+
+hy::ClientOrderId coid(std::uint32_t seq = 1) { return hy::make_client_order_id(1'700'000'000'000, seq, 0); }
+
+// One fill of 1.000 BTCUSDT at 100.00; `fills_so_far` sets the cumulative figures of fill number trade_id.
+hy::UserDataWsEvent trade(std::int64_t trade_id, std::uint32_t seq = 1, std::int64_t order_id = 9001) {
+    hy::UserDataWsEvent ev{};
+    ev.kind = hy::UserDataEventKind::ExecutionReport;
+    ev.exec_type = hy::ExecutionType::Trade;
+    ev.event_time_ms = 1'700'000'000'000 + trade_id;
+    ev.exchange_order_id = order_id;
+    ev.trade_id = trade_id;
+    ev.coid = coid(seq);
+    ev.side = hy::OrderSide::Buy;
+    ev.side_known = true;
+    ev.order_status_known = true;
+    ev.order_status = hy::OrderState::PartialFill;
+    put(ev.last_qty_raw, "1.000");
+    put(ev.cumulative_filled_qty_raw, std::to_string(trade_id) + ".000");
+    put(ev.cumulative_quote_qty_raw, std::to_string(trade_id * 100) + ".0000");
+    put(ev.last_price_raw, "100.00");
+    put(ev.commission_raw, "0.00000100");
+    put(ev.commission_asset, "BNB");
+    return ev;
+}
+
+class SpotLedgerFeederTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        static std::atomic<std::uint64_t> sequence{0};
+        directory_ = std::filesystem::temp_directory_path() /
+                     ("hy-spot-feeder-" + std::to_string(process_id()) + "-" + std::to_string(++sequence));
+        std::filesystem::create_directories(directory_);
+        std::array<std::byte, hy::kKekSize> kek{};
+        for (std::size_t i = 0; i < kek.size(); ++i) kek[i] = static_cast<std::byte>(0x20 + i);
+        keys_ = std::make_unique<hy::KeyRing>(kek);
+        std::array<std::byte, hy::kKeyBlockSize> key{};
+        for (std::size_t i = 0; i < key.size(); ++i) key[i] = static_cast<std::byte>(0x41 + i);
+        hy::WrappedKeyRecord wrapped{};
+        ASSERT_EQ(keys_->add_key(1, key, wrapped), hy::KeyRingAddStatus::Ok);
+        store_ = std::make_unique<hy::DurableSpotLedgerStore>(
+            hy::DurableSpotLedgerConfig{(directory_ / "audit.log").string(), hy::StoreEnvironment::Testnet, 42, 11, 31, 1},
+            *keys_);
+        ASSERT_TRUE(store_->recover());
+        symbols_.resize(1);
+        ASSERT_TRUE(hy::make_spot_symbol_identity(0, "BTCUSDT", "BTC", "USDT", symbols_[0]));
+        ASSERT_TRUE(live_.track(coid().view(), 0, hy::OrderSide::Buy, 2, 3, 4));
+        feeder_ = std::make_unique<hy::SpotLedgerFeeder>(*store_, live_, symbols_);
+    }
+    void TearDown() override {
+        feeder_.reset();
+        store_.reset();
+        keys_.reset();
+        std::error_code ec;
+        std::filesystem::remove_all(directory_, ec);
+    }
+
+    // Push the events through a real ring and the real drain, with the tap and nothing else.
+    void drain(const std::vector<hy::UserDataWsEvent>& events, const hy::UserDataFillTap* tap) {
+        hy::UserDataWsEventRing ring;
+        for (const auto& ev : events) ASSERT_TRUE(ring.try_push(ev));
+        hy::drain_user_data_events(in_flight_, nullptr, ring, 1'000, nullptr, &live_, nullptr, nullptr, nullptr, tap);
+    }
+
+    std::filesystem::path directory_;
+    std::unique_ptr<hy::KeyRing> keys_;
+    std::unique_ptr<hy::DurableSpotLedgerStore> store_;
+    std::vector<hy::SpotSymbolIdentity> symbols_;
+    hy::InFlightRegistry in_flight_;  // empty: every order here is "no longer in flight"
+    hy::OrderFillContext live_;
+    std::unique_ptr<hy::SpotLedgerFeeder> feeder_;
+};
+
+TEST_F(SpotLedgerFeederTest, EveryFillOfABurstIsPostedEvenThoughNoOrderIsInFlight) {
+    const auto tap = feeder_->tap();
+    drain({trade(1), trade(2), trade(3)}, &tap);
+    EXPECT_EQ(feeder_->stats().trades_seen, 3u);
+    EXPECT_EQ(feeder_->stats().posted, 3u);
+    EXPECT_TRUE(feeder_->clean());
+    EXPECT_TRUE(feeder_->healthy());
+    EXPECT_EQ(store_->wal_sequence(), 3u);
+    EXPECT_EQ(store_->projection().balance_of("BTC"), 3 * kOne);
+    EXPECT_EQ(store_->projection().balance_of("USDT"), -300 * kOne);
+    EXPECT_EQ(store_->projection().balance_of("BNB"), -300);
+}
+
+TEST_F(SpotLedgerFeederTest, WithoutATapTheDrainDoesNotTouchTheLedger) {
+    drain({trade(1), trade(2)}, nullptr);
+    EXPECT_EQ(store_->wal_sequence(), 0u);
+    EXPECT_EQ(feeder_->stats().trades_seen, 0u);
+}
+
+TEST_F(SpotLedgerFeederTest, AFillAfterTheOrderLeftTheLiveTableIsStillPosted) {
+    const auto tap = feeder_->tap();
+    drain({trade(1)}, &tap);  // the feeder copies the order's context on this first report
+    live_.remove(coid().view());
+    ASSERT_EQ(live_.find(coid().view()), nullptr);
+    drain({trade(2)}, &tap);
+    EXPECT_EQ(feeder_->stats().posted, 2u);
+    EXPECT_TRUE(feeder_->clean());
+    EXPECT_EQ(store_->projection().balance_of("BTC"), 2 * kOne);
+}
+
+TEST_F(SpotLedgerFeederTest, AnOrderTheFeederNeverSawBeforeItLeftIsCountedNotGuessed) {
+    const auto tap = feeder_->tap();
+    live_.remove(coid().view());
+    drain({trade(1)}, &tap);
+    EXPECT_EQ(feeder_->stats().posted, 0u);
+    EXPECT_EQ(feeder_->stats().not_converted, 1u);
+    EXPECT_EQ(feeder_->stats().last_conversion_failure, hy::SpotFeedResult::UnknownOrder);
+    EXPECT_FALSE(feeder_->clean());
+    EXPECT_TRUE(feeder_->healthy());  // nothing was lost on the ledger side; the fill is simply unposted
+    EXPECT_EQ(store_->wal_sequence(), 0u);
+}
+
+TEST_F(SpotLedgerFeederTest, RedeliveryIsRecognisedAndAGapIsRefusedAndCounted) {
+    const auto tap = feeder_->tap();
+    drain({trade(1), trade(1)}, &tap);
+    EXPECT_EQ(feeder_->stats().posted, 1u);
+    EXPECT_EQ(feeder_->stats().already_applied, 1u);
+    EXPECT_TRUE(feeder_->clean());
+
+    drain({trade(3)}, &tap);  // trade 2 never arrived
+    EXPECT_EQ(feeder_->stats().rejected, 1u);
+    EXPECT_EQ(feeder_->stats().last_append_failure, hy::LedgerAppendResult::Rejected);
+    EXPECT_FALSE(feeder_->clean());
+    EXPECT_EQ(store_->wal_sequence(), 1u);
+}
+
+TEST_F(SpotLedgerFeederTest, ReportsThatAreNotTradesAreIgnoredAndAnUnconfirmedAppendIsNotHealthy) {
+    const auto tap = feeder_->tap();
+    auto account_position = trade(1);
+    account_position.kind = hy::UserDataEventKind::OutboundAccountPosition;
+    auto cancelled = trade(1);
+    cancelled.exec_type = hy::ExecutionType::Canceled;
+    cancelled.trade_id = -1;
+    drain({account_position, cancelled}, &tap);
+    EXPECT_EQ(feeder_->stats().trades_seen, 0u);
+    EXPECT_EQ(store_->wal_sequence(), 0u);
+
+    hy::DurableSpotLedgerTestHooks::crash_at(hy::LedgerCrashPoint::AfterWalAppendBeforeTip);
+    drain({trade(1)}, &tap);
+    EXPECT_EQ(feeder_->stats().unconfirmed, 1u);
+    EXPECT_FALSE(feeder_->healthy());
+    EXPECT_FALSE(feeder_->clean());
+}
+
+}  // namespace

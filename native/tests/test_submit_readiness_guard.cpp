@@ -260,20 +260,23 @@ struct DrainPin {
     const char* barrier_arg;    // the exact text of the seventh argument; "" for a call that passes none
     const char* late_fill_arg;  // the exact text of the eighth argument (D5 slice R4); "" for a call that passes none
     const char* durable_arg;    // the exact text of the ninth argument (private-stream migration M4); "" for a call that passes none
+    const char* tap_arg;        // the exact text of the tenth argument (LEDGER-01, optional by design: unset is the drain as before); "" for none
     const char* why;
 };
 
+constexpr std::size_t kTapArgCount = 10;
 constexpr std::size_t kDurableArgCount = 9;
 constexpr std::size_t kLateFillArgCount = 8;
 constexpr std::size_t kBarrierArgCount = 7;
 
 // Every production call of drain_user_data_events(), and what kind it is.
 const DrainPin kUserDataDrains[] = {
-    {"include/hengyuan/live_submit_orchestrator.hpp", 1, kDurableArgCount, "ctx.readiness != nullptr ? &ctx.readiness->barrier() : nullptr",
-     "ctx.late_fill", "ctx.user_data_durable",
+    {"include/hengyuan/live_submit_orchestrator.hpp", 1, kTapArgCount, "ctx.readiness != nullptr ? &ctx.readiness->barrier() : nullptr",
+     "ctx.late_fill", "ctx.user_data_durable", "ctx.user_data_tap",
      "orchestrate_submit(): the barrier of the readiness Gate 2b consults (no readiness: no barrier, and Gate 2b refuses anyway), the late-fill "
      "alarm of the context (unset: the drain ignores a report about a written-off order, as before R4), and the durable publisher of the context "
-     "(unset: the memory-first drain, acceptable only where no durable sink exists; a process that has one wires it -- M4)"},
+     "(unset: the memory-first drain, acceptable only where no durable sink exists; a process that has one wires it -- M4), and the optional "
+     "accounting tap of the context (unset: nothing observes the reports; LEDGER-01)"},
 };
 
 }  // namespace
@@ -522,6 +525,10 @@ TEST(SubmitReadinessGuard, EveryProductionUserDataDrainIsPinnedWithItsBarrierArg
                 problems.push_back(f.rel + ": the eighth argument is `" + args[kLateFillArgCount - 1] + "`, expected `" + pin->late_fill_arg +
                                    "` -- anything else (an explicit nullptr above all) is a drain with no late-fill alarm in disguise");
             }
+            if (pin->args >= kTapArgCount && args[kTapArgCount - 1] != pin->tap_arg) {
+                problems.push_back(f.rel + ": the tenth argument is `" + args[kTapArgCount - 1] + "`, expected `" + pin->tap_arg +
+                                   "` -- the accounting tap must come from the context, never a literal");
+            }
             if (pin->args >= kDurableArgCount && args[kDurableArgCount - 1] != pin->durable_arg) {
                 problems.push_back(f.rel + ": the ninth argument is `" + args[kDurableArgCount - 1] + "`, expected `" + pin->durable_arg +
                                    "` -- anything else (an explicit nullptr above all) is a memory-first drain in disguise: a report would reach "
@@ -544,9 +551,10 @@ TEST(SubmitReadinessGuard, EveryProductionUserDataDrainIsPinnedWithItsBarrierArg
 // and needs a conversation, not a row.
 namespace {
 
-// A row of kUserDataDrains is complete when its call passes all nine arguments and the row names the barrier, the late-fill alarm and the durable publisher.
+// A row of kUserDataDrains is complete when its call passes at least the nine arguments of the safety set and the row names the barrier, the late-fill alarm and
+// the durable publisher. (The tenth, the accounting tap, is optional by design and pinned separately.)
 bool drain_row_is_complete(const DrainPin& p) {
-    return p.args == kDurableArgCount && !std::string_view(p.barrier_arg).empty() && !std::string_view(p.late_fill_arg).empty() &&
+    return p.args >= kDurableArgCount && !std::string_view(p.barrier_arg).empty() && !std::string_view(p.late_fill_arg).empty() &&
            !std::string_view(p.durable_arg).empty();
 }
 
@@ -564,12 +572,12 @@ TEST(SubmitReadinessGuard, NoUserDataDrainWithoutABarrierAnAlarmAndADurablePubli
 
 TEST(SubmitReadinessGuard, ARowThatLeavesOutAnArgumentIsNotComplete) {
     // The negative control of the test above: rows with known answers.
-    EXPECT_TRUE(drain_row_is_complete({"f", 1, kDurableArgCount, "b", "l", "d", "why"}));
-    EXPECT_FALSE(drain_row_is_complete({"f", 1, kLateFillArgCount, "b", "l", "d", "why"})) << "eight arguments: no durable publisher in the call";
-    EXPECT_FALSE(drain_row_is_complete({"f", 1, kBarrierArgCount, "b", "", "", "why"})) << "seven arguments: no alarm and no publisher in the call";
-    EXPECT_FALSE(drain_row_is_complete({"f", 1, kDurableArgCount, "", "l", "d", "why"})) << "the row names no barrier";
-    EXPECT_FALSE(drain_row_is_complete({"f", 1, kDurableArgCount, "b", "", "d", "why"})) << "the row names no alarm";
-    EXPECT_FALSE(drain_row_is_complete({"f", 1, kDurableArgCount, "b", "l", "", "why"})) << "the row names no publisher";
+    EXPECT_TRUE(drain_row_is_complete({"f", 1, kDurableArgCount, "b", "l", "d", "", "why"}));
+    EXPECT_FALSE(drain_row_is_complete({"f", 1, kLateFillArgCount, "b", "l", "d", "", "why"})) << "eight arguments: no durable publisher in the call";
+    EXPECT_FALSE(drain_row_is_complete({"f", 1, kBarrierArgCount, "b", "", "", "", "why"})) << "seven arguments: no alarm and no publisher in the call";
+    EXPECT_FALSE(drain_row_is_complete({"f", 1, kDurableArgCount, "", "l", "d", "", "why"})) << "the row names no barrier";
+    EXPECT_FALSE(drain_row_is_complete({"f", 1, kDurableArgCount, "b", "", "d", "", "why"})) << "the row names no alarm";
+    EXPECT_FALSE(drain_row_is_complete({"f", 1, kDurableArgCount, "b", "l", "", "", "why"})) << "the row names no publisher";
 }
 
 TEST(SubmitReadinessGuard, TheOrchestratorOrdersGate2bAfterTheKillSwitchAndBeforeTheEvidence) {

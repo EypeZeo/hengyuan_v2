@@ -375,6 +375,10 @@ struct OrchestratorContext {
     // as durable_audit and reconcile_durable: one order's frames must not be split across two logs.
     UserDataDurablePublisher* user_data_durable{nullptr};
 
+    // LEDGER-01: an optional, non-owning per-report observer (the spot ledger feeder). Unset, the drain behaves exactly as before. It runs on the draining
+    // thread before any filter, so what it does is on this thread's latency; it must outlive every call.
+    const UserDataFillTap* user_data_tap{nullptr};
+
     // D5 slice R4 (late_fill_alarm.hpp): the alarm for an execution report about an order an operator wrote off, built from the recovered store's
     // recovered_operator_resolved() list. Nullable, and unset means the drain above ignores such a report as it always did -- so a process that
     // recovered a non-empty list must wire it (nothing does yet: no process runs the live drain loop, M5; test_submit_readiness_guard.cpp pins
@@ -556,7 +560,7 @@ inline void drain_hot_inputs(OrchestratorContext& ctx) noexcept {
         drain_user_data_events(*ctx.in_flight, ctx.audit, *ctx.user_data_events, ctx.now_ms,
                                 ctx.position_truth, ctx.fill_context,
                                 ctx.readiness != nullptr ? &ctx.readiness->barrier() : nullptr,
-                                ctx.late_fill, ctx.user_data_durable);
+                                ctx.late_fill, ctx.user_data_durable, ctx.user_data_tap);
     }
 }
 

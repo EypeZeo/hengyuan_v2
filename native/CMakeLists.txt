@@ -434,6 +434,11 @@ if(HY_BUILD_TESTS)
     hengyuan_set_warnings(test_spot_ledger_opening)
     gtest_discover_tests(test_spot_ledger_opening)
 
+    add_executable(test_spot_ledger_feeder tests/test_spot_ledger_feeder.cpp)
+    target_link_libraries(test_spot_ledger_feeder PRIVATE hengyuan_core GTest::gtest_main)
+    hengyuan_set_warnings(test_spot_ledger_feeder)
+    gtest_discover_tests(test_spot_ledger_feeder)
+
     add_executable(test_risk_gate tests/test_risk_gate.cpp)
     target_link_libraries(test_risk_gate PRIVATE hengyuan_core GTest::gtest_main)
     hengyuan_set_warnings(test_risk_gate)
