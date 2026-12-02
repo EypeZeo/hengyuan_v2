@@ -62,6 +62,21 @@ struct OrderFillContextEntry {
     std::int64_t exchange_order_id{0};     // zero until a frame or recovery establishes it
 };
 
+// Optional observer of the registration point, before an immediate fill can make the order leave
+// this table. LEDGER-01 uses it to retain the immutable conversion metadata; unset, track() behaves
+// exactly as before. The observer is non-owning, runs synchronously on the hot thread and must
+// outlive every track() call for which it is installed.
+struct OrderFillTrackTap {
+    using Callback = void (*)(void*, std::string_view, const OrderFillContextEntry&) noexcept;
+    void* context{nullptr};
+    Callback callback{nullptr};
+
+    [[nodiscard]] bool is_valid() const noexcept { return context != nullptr && callback != nullptr; }
+    void call(std::string_view coid, const OrderFillContextEntry& entry) const noexcept {
+        if (is_valid()) callback(context, coid, entry);
+    }
+};
+
 // Fixed-capacity (kMaxInFlight, same as InFlightRegistry), zero-heap. Linear find/insert, same
 // bounded-scan idiom used throughout this codebase (durable_audit_sink.hpp's
 // observed_key_ids_/note_observed_key_id, position_truth.hpp's find_or_insert).
@@ -100,8 +115,13 @@ public:
         }
         s.last_applied_cumulative_qty_ticks = 0;
         ++count_;
+        track_tap_.call(coid, s.ctx);
         return true;
     }
+
+    // Installs the optional registration observer. A default value detaches it. This is wiring,
+    // not order state: it does not alter the table or any fill baseline.
+    void set_track_tap(OrderFillTrackTap tap = {}) noexcept { track_tap_ = tap; }
 
     // M4: the shadow of an order recovery handed back (shadow_of_recovered()). Overwrites whatever the entry held. False (nothing changed) for an
     // untracked coid.
@@ -201,6 +221,7 @@ private:
 
     std::array<Slot, kMaxInFlight> slots_{};
     std::size_t count_{0};
+    OrderFillTrackTap track_tap_{};
 };
 
 }  // namespace hy
