@@ -160,6 +160,8 @@ inline void recon_check_asset(LedgerReconciliationReport& report, const LedgerRe
                 break;
             }
         }
+        // An order closed out in an earlier ledger epoch had all its fills posted; the ledger keeps only its fence, not its figures.
+        if (!posted && record.exchange_order_id != 0 && in.ledger.is_fenced(record.exchange_order_id)) posted = true;
         if (!posted) {
             detail::recon_add(report, LedgerDiscrepancyKind::OrderUnknownToLedger, record.client_order_id.view(),
                               record.filled_qty_ticks, 0);

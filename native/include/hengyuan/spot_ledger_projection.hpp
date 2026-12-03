@@ -17,6 +17,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <span>
 #include <string_view>
 #include <vector>
 
@@ -26,6 +27,8 @@ inline constexpr std::size_t kLedgerAssetNameLen = 16;
 inline constexpr std::size_t kLedgerMaxAssets = 8;
 inline constexpr std::size_t kLedgerMaxOrders = kMaxInFlight;
 inline constexpr std::size_t kLedgerMaxEvents = 4096;
+// Retired-order fences a projection may carry across epochs (see ProjectionSeed). An epoch that would need more is refused, never truncated.
+inline constexpr std::size_t kLedgerMaxFences = 256;
 
 enum class LedgerTree : std::uint8_t { Trade = 1, NonTrade = 2 };
 
@@ -96,6 +99,7 @@ enum class LedgerApplyResult : std::uint8_t {
     CumulativeGap,
     CapacityExceeded,
     ArithmeticOverflow,
+    RetiredOrder,  // the order was closed out in an earlier epoch; nothing more may be posted under it
 };
 
 inline bool valid_ledger_asset(std::string_view asset) noexcept {
@@ -235,6 +239,7 @@ public:
             if (*previous == event) return LedgerApplyResult::AlreadyApplied;
             return LedgerApplyResult::DuplicateConflict;
         }
+        if (is_fenced(event.exchange_order_id)) return LedgerApplyResult::RetiredOrder;
         if (seen_count_ >= kLedgerMaxEvents ||
             (order_count_ >= orders_.size() && find_order(event.exchange_order_id) == nullptr)) {
             return LedgerApplyResult::CapacityExceeded;
@@ -362,6 +367,100 @@ public:
         return true;
     }
 
+    // --- Epoch carry-forward -------------------------------------------------------------------------------------------
+    // A projection is bounded (orders, events, assets). To keep running past those bounds a store closes an epoch and starts
+    // the next one from the ledger's OWN state, never from an exchange snapshot: the balances posted so far, the progress of
+    // the orders that are still live, and a fence for every order that is not. A fence makes any later report under that
+    // exchange order id a refusal (RetiredOrder), so a redelivered first fill of a closed order cannot be posted a second time.
+    struct AssetBalance {
+        char asset[kLedgerAssetNameLen]{};
+        std::int64_t balance_ticks{0};
+    };
+    struct OrderProgress {
+        std::int64_t exchange_order_id{0};
+        std::uint32_t symbol_id{0};
+        ClientOrderId client_order_id{};
+        std::int64_t cumulative_filled_qty_ticks{0};
+        std::int64_t cumulative_quote_qty_ticks{0};
+    };
+    struct ProjectionSeed {
+        std::array<AssetBalance, kLedgerMaxAssets> assets{};
+        std::size_t order_count{0};
+        std::array<OrderProgress, kLedgerMaxOrders> orders{};
+        std::size_t fence_count{0};
+        std::array<std::int64_t, kLedgerMaxFences> fences{};
+    };
+
+    [[nodiscard]] std::size_t fence_count() const noexcept { return fence_count_; }
+    [[nodiscard]] bool is_fenced(std::int64_t exchange_order_id) const noexcept {
+        for (std::size_t i = 0; i < fence_count_; ++i) {
+            if (fences_[i] == exchange_order_id) return true;
+        }
+        return false;
+    }
+
+    // The state the next epoch starts from. `live_order_ids` are the exchange order ids that may still receive fills; they keep
+    // their progress. Every other order of this epoch is fenced, on top of the fences already carried. False (nothing written to
+    // `out`) when the fences would not fit: the epoch is not rotated, never truncated.
+    [[nodiscard]] bool export_seed(std::span<const std::int64_t> live_order_ids, ProjectionSeed& out) const noexcept {
+        ProjectionSeed seed{};
+        seed.assets = assets_;
+        for (std::size_t i = 0; i < fence_count_; ++i) seed.fences[seed.fence_count++] = fences_[i];
+        for (std::size_t i = 0; i < order_count_; ++i) {
+            const auto& order = orders_[i];
+            if (std::find(live_order_ids.begin(), live_order_ids.end(), order.exchange_order_id) != live_order_ids.end()) {
+                seed.orders[seed.order_count++] = order;
+                continue;
+            }
+            if (seed.fence_count >= kLedgerMaxFences) return false;
+            seed.fences[seed.fence_count++] = order.exchange_order_id;
+        }
+        out = seed;
+        return true;
+    }
+
+    // Starts an EMPTY projection from a seed. False (nothing changed) when this projection is not empty or the seed is not well formed:
+    // an asset name that is not valid or repeats, an order or fence id that repeats or is not positive, a fence that is also a live order.
+    [[nodiscard]] bool load_seed(const ProjectionSeed& seed) noexcept {
+        if (seen_count_ != 0 || order_count_ != 0 || fence_count_ != 0 || asset_count() != 0) return false;
+        if (seed.order_count > kLedgerMaxOrders || seed.fence_count > kLedgerMaxFences) return false;
+        for (std::size_t i = 0; i < seed.assets.size(); ++i) {
+            const auto& a = seed.assets[i];
+            if (a.asset[0] == '\0') {
+                if (a.balance_ticks != 0 || !std::all_of(std::begin(a.asset), std::end(a.asset), [](char c) { return c == '\0'; })) return false;
+                continue;
+            }
+            if (!valid_ledger_fixed_asset(a.asset)) return false;
+            for (std::size_t j = 0; j < i; ++j) {
+                if (std::memcmp(seed.assets[j].asset, a.asset, sizeof(a.asset)) == 0) return false;
+            }
+        }
+        for (std::size_t i = 0; i < seed.order_count; ++i) {
+            const auto& o = seed.orders[i];
+            if (o.exchange_order_id <= 0 || !valid_ledger_coid(o.client_order_id) || o.cumulative_filled_qty_ticks < 0 ||
+                o.cumulative_quote_qty_ticks < 0) return false;
+            for (std::size_t j = 0; j < i; ++j) {
+                if (seed.orders[j].exchange_order_id == o.exchange_order_id) return false;
+            }
+        }
+        for (std::size_t i = 0; i < seed.fence_count; ++i) {
+            const auto id = seed.fences[i];
+            if (id <= 0) return false;
+            for (std::size_t j = 0; j < i; ++j) {
+                if (seed.fences[j] == id) return false;
+            }
+            for (std::size_t j = 0; j < seed.order_count; ++j) {
+                if (seed.orders[j].exchange_order_id == id) return false;
+            }
+        }
+        assets_ = seed.assets;
+        order_count_ = seed.order_count;
+        for (std::size_t i = 0; i < seed.order_count; ++i) orders_[i] = seed.orders[i];
+        fence_count_ = seed.fence_count;
+        for (std::size_t i = 0; i < seed.fence_count; ++i) fences_[i] = seed.fences[i];
+        return true;
+    }
+
     [[nodiscard]] std::uint64_t state_hash() const noexcept {
         std::uint64_t h = 14'695'981'039'466'960'37ULL;
         h = ledger_hash_u64(h, seen_count_);
@@ -378,22 +477,12 @@ public:
             h = ledger_hash_bytes(h, asset.asset, sizeof(asset.asset));
             h = ledger_hash_u64(h, std::bit_cast<std::uint64_t>(asset.balance_ticks));
         }
+        h = ledger_hash_u64(h, fence_count_);
+        for (std::size_t i = 0; i < fence_count_; ++i) h = ledger_hash_u64(h, std::bit_cast<std::uint64_t>(fences_[i]));
         return h;
     }
 
 private:
-    struct AssetBalance {
-        char asset[kLedgerAssetNameLen]{};
-        std::int64_t balance_ticks{0};
-    };
-    struct OrderProgress {
-        std::int64_t exchange_order_id{0};
-        std::uint32_t symbol_id{0};
-        ClientOrderId client_order_id{};
-        std::int64_t cumulative_filled_qty_ticks{0};
-        std::int64_t cumulative_quote_qty_ticks{0};
-    };
-
     [[nodiscard]] const CanonicalSpotExecution* find_seen(const SpotPostingKey& key) const noexcept {
         for (std::size_t i = 0; i < seen_count_; ++i) {
             if (posting_key_of(seen_[i]) == key) return &seen_[i];
@@ -451,6 +540,8 @@ private:
     std::array<OrderProgress, kLedgerMaxOrders> orders_{};
     std::size_t order_count_{0};
     std::array<AssetBalance, kLedgerMaxAssets> assets_{};
+    std::array<std::int64_t, kLedgerMaxFences> fences_{};
+    std::size_t fence_count_{0};
 };
 
 }  // namespace hy
