@@ -325,12 +325,77 @@ bool spot_ledger_requested() noexcept {
 #endif
 }
 
-void print_spot_ledger_report(const SpotLedgerFeeder& feeder, const DurableSpotLedgerStore& store) {
+void print_spot_ledger_snapshot(const char* label, const AccountSnapshot& snapshot) {
+    std::printf("spot_ledger_%s: timestamp=%" PRId64 " assets=%u\n", label, snapshot.timestamp_ms(),
+                static_cast<unsigned>(snapshot.asset_count()));
+    for (const auto& balance : snapshot.assets()) {
+        std::int64_t total = 0;
+        if (balance.total(total)) {
+            const auto name = balance.asset_name();
+            std::printf("spot_ledger_%s_asset: %.*s total_ticks=%" PRId64 "\n", label,
+                        static_cast<int>(name.size()), name.data(), total);
+        }
+    }
+}
+
+void print_spot_ledger_report(const SpotLedgerFeeder& feeder, DurableSpotLedgerStore& store, bool opening_ready,
+                              const AccountSnapshot& current, bool testnet_details) {
     const SpotLedgerFeederStats& s = feeder.stats();
     std::printf("spot_ledger: trades_seen=%" PRIu64 " posted=%" PRIu64 " already_applied=%" PRIu64 " not_converted=%" PRIu64 " rejected=%" PRIu64
-                " unconfirmed=%" PRIu64 " | wal_sequence=%" PRIu64 " events=%zu state_hash=%016" PRIx64 " clean=%s healthy=%s\n",
-                s.trades_seen, s.posted, s.already_applied, s.not_converted, s.rejected, s.unconfirmed, store.wal_sequence(),
-                store.projection().event_count(), store.projection().state_hash(), feeder.clean() ? "yes" : "no", feeder.healthy() ? "yes" : "no");
+                " unconfirmed=%" PRIu64 " context_dropped=%" PRIu64 " | wal_sequence=%" PRIu64 " events=%zu state_hash=%016" PRIx64 " opening=%s clean=%s healthy=%s\n",
+                s.trades_seen, s.posted, s.already_applied, s.not_converted, s.rejected, s.unconfirmed, s.context_dropped, store.wal_sequence(),
+                store.projection().event_count(), store.projection().state_hash(), opening_ready ? "ready" : "missing",
+                feeder.clean() ? "yes" : "no", feeder.healthy() ? "yes" : "no");
+    if (!testnet_details) return;
+    SpotLedgerProjection::OrderView order{};
+    for (std::size_t i = 0; store.projection().order_at(i, order); ++i) {
+        std::printf("spot_ledger_order: coid=%.*s exchange_order_id=%" PRId64 " filled_qty_ticks=%" PRId64
+                    " cumulative_quote_ticks=%" PRId64 "\n",
+                    static_cast<int>(order.client_order_id.size()), order.client_order_id.data(), order.exchange_order_id,
+                    order.cumulative_filled_qty_ticks, order.cumulative_quote_qty_ticks);
+    }
+    SpotLedgerProjection::AssetView asset{};
+    for (std::size_t i = 0; store.projection().asset_at(i, asset); ++i) {
+        std::printf("spot_ledger_asset: %.*s delta_ticks=%" PRId64 "\n", static_cast<int>(asset.asset.size()),
+                    asset.asset.data(), asset.balance_ticks);
+    }
+    AccountSnapshot opening{};
+    if (store.opening_snapshot(opening) == OpeningReadResult::Ok) print_spot_ledger_snapshot("opening", opening);
+    print_spot_ledger_snapshot("current", current);
+}
+
+bool restore_spot_ledger_opening(DurableSpotLedgerStore& store, bool& ready) {
+    AccountSnapshot opening{};
+    const auto result = store.opening_snapshot(opening);
+    if (result == OpeningReadResult::Ok) {
+        ready = true;
+        std::printf("Spot ledger opening: recovered (assets=%u)\n", static_cast<unsigned>(opening.asset_count()));
+        return true;
+    }
+    if (result == OpeningReadResult::Corrupt || store.wal_sequence() != 0) {
+        std::fputs("FATAL: the spot ledger has no valid opening snapshot; refusing to continue.\n", stderr);
+        return false;
+    }
+    std::puts("Spot ledger opening: pending the first authoritative account snapshot");
+    return true;
+}
+
+bool record_spot_ledger_opening(DurableSpotLedgerStore& store, const AccountSnapshot* current, bool& ready) {
+    if (ready) return true;
+    if (store.wal_sequence() != 0) {
+        std::fputs("FATAL: a fill reached an empty-baseline spot ledger before its opening snapshot.\n", stderr);
+        return false;
+    }
+    if (current == nullptr) return true;  // keep waiting; scope order submission remains blocked
+    const auto result = store.record_opening_snapshot(*current);
+    if (result != OpeningRecordResult::Recorded && result != OpeningRecordResult::AlreadyRecorded) {
+        std::fprintf(stderr, "FATAL: could not record the spot ledger opening snapshot (result=%d).\n", static_cast<int>(result));
+        return false;
+    }
+    ready = true;
+    std::printf("Spot ledger opening: %s (assets=%u)\n", result == OpeningRecordResult::Recorded ? "recorded" : "recovered",
+                static_cast<unsigned>(current->asset_count()));
+    return true;
 }
 
 // Removes the scratch store's files when main() is left by any road, the early returns included. It is declared
@@ -1215,6 +1280,7 @@ int main(int argc, char* argv[]) {
     std::optional<DurableSpotLedgerStore> spot_ledger_store;
     std::optional<SpotLedgerFeeder> spot_ledger_feeder;
     UserDataFillTap spot_ledger_tap{};
+    bool spot_ledger_opening_ready = false;
     if (spot_ledger_requested()) {
         SpotSymbolIdentity btcusdt{};
         if (!make_spot_symbol_identity(0, "BTCUSDT", "BTC", "USDT", btcusdt)) return 1;
@@ -1229,7 +1295,9 @@ int main(int argc, char* argv[]) {
         }
         spot_ledger_feeder.emplace(*spot_ledger_store, fill_context, spot_ledger_symbols);
         spot_ledger_tap = spot_ledger_feeder->tap();
+        fill_context.set_track_tap(spot_ledger_feeder->track_tap());
         std::printf("Spot ledger: on (wal_sequence=%" PRIu64 ")\n", spot_ledger_store->wal_sequence());
+        if (!restore_spot_ledger_opening(*spot_ledger_store, spot_ledger_opening_ready)) return 1;
     }
 
     std::optional<TradeScopeExecution> scope_execution;
@@ -1526,6 +1594,13 @@ int main(int argc, char* argv[]) {
         // drains the rings. Then the reconcile half: the periodic account fetch, and poll_once() with the sweep.
         const std::int64_t wall_now_ms = reconcile_wall_now_ms();
         private_pipeline->hot_tick(steady_ms, wall_now_ms);
+        if (spot_ledger_store && !record_spot_ledger_opening(
+                                    *spot_ledger_store,
+                                    private_pipeline->holder().has_snapshot() ? &private_pipeline->holder().view() : nullptr,
+                                    spot_ledger_opening_ready)) {
+            exit_code = 2;
+            break;
+        }
         private_pipeline->reconcile_tick(reconcile_now, wall_now_ms);
         watch.poll(*private_pipeline, now_ms);
 
@@ -1616,8 +1691,8 @@ int main(int argc, char* argv[]) {
                     break;
                 }
                 const auto book = pipeline->depth_manager().book().top_of_book();
-                if (book && feed.validity == SupervisedFeedInvalidReason::None &&
-                    pipeline->depth_manager().state() == DepthState::Tracking &&
+                if (book && (!spot_ledger_store || spot_ledger_opening_ready) &&
+                    feed.validity == SupervisedFeedInvalidReason::None && pipeline->depth_manager().state() == DepthState::Tracking &&
                     private_pipeline->recovery().state() == RunState::Ready &&
                     private_pipeline->readiness().barrier().state() == BarrierState::Reconciled) {
                     const auto clock = issue_clock_ready_token(client.clock_publisher(), fetch_clock_pair());
@@ -1665,6 +1740,7 @@ int main(int argc, char* argv[]) {
     // it was stopping is drained (and made durable, or refused) before the report. No reconcile pass: it would start a REST
     // round trip nobody waits for.
     private_pipeline->hot_tick(PrivateSession::steady_now_ms(), reconcile_wall_now_ms());
+    fill_context.set_track_tap();
 
     std::printf("\n=== Stats ===\n");
     std::printf("Loop ticks: %" PRIu64 "  preflight probes: %" PRIu64
@@ -1706,7 +1782,10 @@ int main(int argc, char* argv[]) {
     }
 
     print_private_stream_report(*private_pipeline, ws_factory, account_fetcher, kill_switch, watch, probes);
-    if (spot_ledger_feeder) print_spot_ledger_report(*spot_ledger_feeder, *spot_ledger_store);
+    if (spot_ledger_feeder) {
+        print_spot_ledger_report(*spot_ledger_feeder, *spot_ledger_store, spot_ledger_opening_ready,
+                                 private_pipeline->holder().view(), environment == StoreEnvironment::Testnet);
+    }
 
     private_pipeline.reset();    // it points at the store: let go of it first
     scope_runtime.reset();

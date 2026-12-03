@@ -150,6 +150,37 @@ TEST_F(SpotLedgerFeederTest, AFillAfterTheOrderLeftTheLiveTableIsStillPosted) {
     EXPECT_EQ(store_->projection().balance_of("BTC"), 2 * kOne);
 }
 
+TEST_F(SpotLedgerFeederTest, RegistrationRetainsAnImmediatelyFilledOrderAfterItLeavesTheLiveTable) {
+    live_.set_track_tap(feeder_->track_tap());
+    ASSERT_TRUE(live_.track(coid(2).view(), 0, hy::OrderSide::Buy, 2, 3, 4, 1000, "BTCUSDT"));
+    live_.remove(coid(2).view());  // the REST response was already FILLED before the first WS report
+    ASSERT_EQ(live_.find(coid(2).view()), nullptr);
+
+    const auto tap = feeder_->tap();
+    drain({trade(1, 2)}, &tap);
+    EXPECT_EQ(feeder_->stats().trades_seen, 1u);
+    EXPECT_EQ(feeder_->stats().posted, 1u);
+    EXPECT_EQ(feeder_->stats().not_converted, 0u);
+    EXPECT_TRUE(feeder_->clean());
+    EXPECT_EQ(store_->wal_sequence(), 1u);
+    EXPECT_EQ(store_->projection().balance_of("BTC"), kOne);
+    EXPECT_EQ(store_->projection().balance_of("USDT"), -100 * kOne);
+}
+
+TEST_F(SpotLedgerFeederTest, ARetainedOrderIsNotADropButAFullTableIsCountedAndNotClean) {
+    live_.set_track_tap(feeder_->track_tap());
+    for (std::uint32_t seq = 100; seq < 100 + hy::kMaxInFlight; ++seq) {
+        ASSERT_TRUE(live_.track(coid(seq).view(), 0, hy::OrderSide::Buy, 2, 3, 4));
+        live_.remove(coid(seq).view());  // make room in the live table; the feeder keeps its copy
+    }
+    EXPECT_EQ(feeder_->stats().context_dropped, 0u);
+    EXPECT_TRUE(feeder_->clean());
+    ASSERT_TRUE(live_.track(coid(999).view(), 0, hy::OrderSide::Buy, 2, 3, 4));
+    EXPECT_EQ(feeder_->stats().context_dropped, 1u);
+    EXPECT_FALSE(feeder_->clean());
+    EXPECT_TRUE(feeder_->healthy());
+}
+
 TEST_F(SpotLedgerFeederTest, AnOrderTheFeederNeverSawBeforeItLeftIsCountedNotGuessed) {
     const auto tap = feeder_->tap();
     live_.remove(coid().view());

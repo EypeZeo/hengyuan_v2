@@ -4,8 +4,9 @@
 // It plugs into drain_user_data_events() as a UserDataFillTap and so sees every execution report before
 // any filter. Three facts shape it:
 //   * the order context (scales, side, symbol id) lives in the live OrderFillContext only while the order
-//     is in flight, but a fill can arrive after that. The feeder therefore copies an order's context into
-//     its own table the first time it sees a report for the order, and keeps it;
+//     is in flight, but a fill can arrive after that -- and a REST response can be FILLED before the first
+//     WS report. The feeder therefore observes OrderFillContext registration and keeps its own copy; the
+//     report-time lookup is only a fallback for an order that predates the observer;
 //   * every counter that is not "posted" or "already applied" is an anomaly the operator must be able to
 //     see: a report that could not be converted, one the projection refused, one whose append was not
 //     confirmed. Nothing is retried or guessed;
@@ -33,6 +34,7 @@ struct SpotLedgerFeederStats {
     std::uint64_t not_converted{0};      // refused by the conversion (unknown order or symbol, bad number, ...)
     std::uint64_t rejected{0};           // converted, but the projection refused it (gap, conflict, capacity of orders)
     std::uint64_t unconfirmed{0};        // the append was not confirmed durable
+    std::uint64_t context_dropped{0};    // an order's context could not be retained (the feeder's table is full): its later fills cannot be converted
     SpotFeedResult last_conversion_failure{SpotFeedResult::Converted};
     LedgerAppendResult last_append_failure{LedgerAppendResult::Applied};
 };
@@ -49,11 +51,15 @@ public:
     SpotLedgerFeeder& operator=(SpotLedgerFeeder&&) = delete;
 
     [[nodiscard]] UserDataFillTap tap() noexcept { return UserDataFillTap{&SpotLedgerFeeder::trampoline, this}; }
+    // Install on the live OrderFillContext before startup recovery or any submission. In particular,
+    // a REST response may already be FILLED before the first WS execution report is drained; waiting
+    // for that report to copy the live entry would then be too late.
+    [[nodiscard]] OrderFillTrackTap track_tap() noexcept { return OrderFillTrackTap{this, &SpotLedgerFeeder::track_trampoline}; }
 
     [[nodiscard]] const SpotLedgerFeederStats& stats() const noexcept { return stats_; }
     // Every fill seen so far is either posted or a recognised redelivery.
     [[nodiscard]] bool clean() const noexcept {
-        return stats_.not_converted == 0 && stats_.rejected == 0 && stats_.unconfirmed == 0;
+        return stats_.not_converted == 0 && stats_.rejected == 0 && stats_.unconfirmed == 0 && stats_.context_dropped == 0;
     }
     // The store can still take appends.
     [[nodiscard]] bool healthy() const noexcept {
@@ -63,10 +69,7 @@ public:
     void on_report(const UserDataWsEvent& ev) noexcept {
         if (ev.kind != UserDataEventKind::ExecutionReport) return;
         if (cache_.find(ev.coid.view()) == nullptr) {
-            if (const auto* live = live_.find(ev.coid.view()); live != nullptr) {
-                (void)cache_.track(ev.coid.view(), live->symbol_id, live->side, live->price_scale, live->qty_scale,
-                                   live->quote_scale, live->intended_qty_ticks, std::string_view(live->cancel_symbol));
-            }
+            if (const auto* live = live_.find(ev.coid.view()); live != nullptr) retain(ev.coid.view(), *live);
         }
         if (ev.exec_type != ExecutionType::Trade || ev.trade_id < 0) return;
         ++stats_.trades_seen;
@@ -94,6 +97,18 @@ public:
     }
 
 private:
+    void retain(std::string_view coid, const OrderFillContextEntry& order) noexcept {
+        // The table holds kMaxInFlight orders and never evicts: a run that registers more orders than that loses the context of the rest. That is counted,
+        // never silent, and makes clean() false; an order already retained is not a drop.
+        const bool kept = cache_.track(coid, order.symbol_id, order.side, order.price_scale, order.qty_scale,
+                                       order.quote_scale, order.intended_qty_ticks, std::string_view(order.cancel_symbol));
+        if (!kept && cache_.find(coid) == nullptr) ++stats_.context_dropped;
+    }
+
+    static void track_trampoline(void* self, std::string_view coid, const OrderFillContextEntry& order) noexcept {
+        static_cast<SpotLedgerFeeder*>(self)->retain(coid, order);
+    }
+
     static void trampoline(void* self, const UserDataWsEvent& ev) noexcept {
         static_cast<SpotLedgerFeeder*>(self)->on_report(ev);
     }
