@@ -893,8 +893,8 @@ result: NOT_RUN
 gate_result: BLOCKED
 baseline: 35d6319
 open: absent:native/tests/test_ws_loopback_sessions.cpp#executionReport
-refs: test:native/tests/test_binance_user_data_event.cpp#DuplicateFillEventDoesNotDoubleApply test:native/tests/test_order_fill_context.cpp#DedupSafetyWorkedNumericScenario test:native/tests/test_spot_ledger_projection.cpp#DuplicateAndConflictingEventsNeverReachTheWalTwice test:native/tests/test_spot_ledger_projection.cpp#SameTradeIdWithDifferentContentIsAConflictNotASecondFill
-note: 复验改判（NOT_TESTABLE_YET → PARTIAL）：去重由累计成交差分承担（OrderFillContext），重复成交事件不会重复累计的单测已存在；还没有让真实会话重复投递同一事件的回环测试，也没有“去重轨迹”产物。LEDGER-01（PR #326）在账务一侧增加了第二道去重：成交号加累计成交差分，重复事件返回已应用且不进 WAL，同一成交号内容不同按冲突拒绝；但账务投影目前没有调用方，用户数据流事件到规范成交的转换还没有，所以这道去重没有接到真实事件上。
+refs: test:native/tests/test_binance_user_data_event.cpp#DuplicateFillEventDoesNotDoubleApply test:native/tests/test_order_fill_context.cpp#DedupSafetyWorkedNumericScenario test:native/tests/test_spot_ledger_projection.cpp#DuplicateAndConflictingEventsNeverReachTheWalTwice test:native/tests/test_spot_ledger_projection.cpp#SameTradeIdWithDifferentContentIsAConflictNotASecondFill test:native/tests/test_spot_ledger_feeder.cpp#RedeliveryIsRecognisedAndAGapIsRefusedAndCounted
+note: 复验改判（NOT_TESTABLE_YET → PARTIAL）：去重由累计成交差分承担（OrderFillContext），重复成交事件不会重复累计的单测已存在；还没有让真实会话重复投递同一事件的回环测试，也没有“去重轨迹”产物。LEDGER-01（PR #326）在账务一侧增加了第二道去重：成交号加累计成交差分，重复事件返回已应用且不进 WAL，同一成交号内容不同按冲突拒绝；这道去重现在接到了用户数据流事件上：转换与观察者（PR #329、#331、#332）让每条成交报告逐笔进入账务，喂入器的单测用真实的环与排空覆盖重复投递和缺口；但只接了预检线束且默认关闭，没有对真实或 Testnet 回报跑过，所以仍是 PARTIAL。
 ```
 
 ```ledger
@@ -1314,8 +1314,8 @@ result: NOT_RUN
 gate_result: BLOCKED
 baseline: 35d6319
 open: absent:native/include/hengyuan/*.hpp#fee_rate absent:native/include/hengyuan/*.hpp#fee_estimate
-refs: test:native/tests/test_spot_ledger_projection.cpp#CommissionUsesTheReportedAssetNotAFeeRateAssumption
-note: 私网流迁移 M1 起，新的 WS API 编解码（WsApiCodec）读出成交回报里的佣金、佣金资产和成交号，并随 UserDataWsEvent 携带；但没有任何生产代码消费它们。复验改判（NOT_TESTABLE_YET → PARTIAL）：LEDGER-01（PR #326）的账务投影只以成交回报里的实际佣金和佣金资产入账，不取费率预估，由直接断言这一点的单测覆盖（费用记在回报所报资产上，不是假定的 BNB）。仍缺：余额耗尽的告警、费率预估的更新、用户数据流事件到规范成交的转换（所以账务投影还没有调用方）。
+refs: test:native/tests/test_spot_ledger_projection.cpp#CommissionUsesTheReportedAssetNotAFeeRateAssumption test:native/tests/test_spot_ledger_feeder.cpp#EveryFillOfABurstIsPostedEvenThoughNoOrderIsInFlight
+note: 私网流迁移 M1 起，新的 WS API 编解码（WsApiCodec）读出成交回报里的佣金、佣金资产和成交号，并随 UserDataWsEvent 携带；但没有任何生产代码消费它们。复验改判（NOT_TESTABLE_YET → PARTIAL）：LEDGER-01（PR #326）的账务投影只以成交回报里的实际佣金和佣金资产入账，不取费率预估，由直接断言这一点的单测覆盖（费用记在回报所报资产上，不是假定的 BNB）。用户数据流事件到规范成交的转换与进程接线已完成（PR #329、#331、#332），成交报告的佣金经喂入器进入账务；但只接了预检线束且默认关闭。仍缺：余额耗尽的告警、费率预估的更新、对真实或 Testnet 回报的运行证据。
 ```
 
 ```ledger
