@@ -20,6 +20,7 @@
 #include <hengyuan/binance_ws_api_codec.hpp>
 #include <hengyuan/binance_ws_api_session_factory.hpp>
 #include <hengyuan/private_stream_pipeline.hpp>
+#include <hengyuan/spot_ledger_feeder.hpp>
 #include <hengyuan/spot_rate_limit_budget.hpp>
 #include <hengyuan/transport_policy.hpp>
 
@@ -180,6 +181,7 @@ protected:
         parts.query_port = hy::QueryPort{&query_nothing, nullptr};
         parts.account_port = hy::AccountFetchPort{&fetch_ok, &account_calls_};
         parts.rules = hy::PipelineRulesLookup{&rules_for_test, nullptr};
+        parts.user_data_tap = &ledger_tap_;  // empty unless a test installs the spot ledger feeder
         hy::PipelineConfig config;
         config.feed = fast_policy();
         pipe_ = std::make_unique<Pipeline>(parts, config, [this](std::uint64_t generation) { return (*factory_)(generation); });
@@ -194,7 +196,9 @@ protected:
         sink_.reset();
         std::error_code ec;
         for (const char* suffix : {"", ".lock", ".tip", ".tip.tmp", ".keyrotations", ".keyrotations.lock", ".keyrotations.tip", ".keyrotations.tip.tmp", ".storeid",
-                                   ".storeid.lock", ".storeid.tip", ".storeid.tip.tmp", ".binding", ".binding.lock", ".binding.tip", ".binding.tip.tmp"}) {
+                                   ".storeid.lock", ".storeid.tip", ".storeid.tip.tmp", ".binding", ".binding.lock", ".binding.tip", ".binding.tip.tmp", ".ledger.wal", ".ledger.lock", ".ledger.tip", ".ledger.tip.tmp",
+                                   ".ledger.projection", ".ledger.projection.lock", ".ledger.checkpoint", ".ledger.checkpoint.tmp", ".ledger.opening",
+                                   ".ledger.opening.tmp", ".ledger.opening.log", ".ledger.opening.lock"}) {
             std::filesystem::remove(path_ + suffix, ec);
         }
     }
@@ -228,6 +232,7 @@ protected:
     hy::TransportPolicy policy_;
     std::unique_ptr<WsLoopbackServer> server_;
     std::size_t account_calls_{0};
+    hy::UserDataFillTap ledger_tap_{};  // the pipeline holds its address, so it lives as long as the pipeline does
     hy::UserDataWsEventRing user_events_;  // before the rig: the rig, destroyed first, joins the I/O thread
     hy::WsApiCodec codec_;
     hy::test_helpers::WsClientRig rig_;
@@ -295,4 +300,63 @@ TEST_F(PipelineLoopbackTest, AnExecutionReportOnTheWireIsTakenByThePipelinesDrai
     // The report is about an order this process does not hold: nothing to apply, nothing to alarm, and the stream stays trusted.
     EXPECT_TRUE(ready());
     EXPECT_EQ(kill_.state(), hy::KillState::Normal);
+}
+
+// FI-008 (LEDGER-01): the same fill delivered twice over a real TLS session is posted to the durable spot ledger once. The ledger is fed by the drain
+// tap, so what is asserted is the whole road: wire frame, codec, ring, the pipeline's own drain, the feeder, the WAL.
+TEST_F(PipelineLoopbackTest, AFillRedeliveredOnTheWireIsPostedToTheSpotLedgerOnce) {
+    ASSERT_TRUE(run_until([&] { return ready(); }));
+    const std::shared_ptr<Session> session = pipe_->supervisor().current();
+    ASSERT_NE(session, nullptr);
+
+    hy::DurableSpotLedgerStore ledger(
+        hy::DurableSpotLedgerConfig{path_, hy::StoreEnvironment::Testnet, kUid, sink_->store_uuid_lo(), sink_->store_uuid_hi(), kKeyId}, *key_ring_);
+    ASSERT_TRUE(ledger.recover());
+    std::vector<hy::SpotSymbolIdentity> symbols(1);
+    ASSERT_TRUE(hy::make_spot_symbol_identity(1, "ETHBTC", "ETH", "BTC", symbols[0]));
+    constexpr std::string_view kOrder = "mUvoqJxFIILMdfAW5iGSOW";  // the coid of the official execution report sample
+    ASSERT_TRUE(fill_.track(kOrder, 1, hy::OrderSide::Buy, 8, 8, 8, 0, "ETHBTC"));
+    hy::SpotLedgerFeeder feeder(ledger, fill_, symbols);
+    ledger_tap_ = feeder.tap();
+
+    // The official example turned into two partial fills of one order: 0.5 at 0.10264410, then 0.5 more.
+    auto fill = [](std::string_view trade_id, std::string_view cumulative_qty, std::string_view cumulative_quote) {
+        std::string body(samples::kEventExecutionReport);
+        auto swap = [&body](std::string_view from, std::string_view to) {
+            const auto at = body.find(from);
+            ASSERT_NE(at, std::string::npos) << from;
+            body.replace(at, from.size(), to);
+        };
+        swap(R"("x":"NEW","X":"NEW")", R"("x":"TRADE","X":"PARTIALLY_FILLED")");
+        swap(R"("l":"0.00000000","z":"0.00000000","L":"0.00000000")",
+             std::string(R"("l":"0.50000000","z":")") + std::string(cumulative_qty) + R"(","L":"0.10264410")");
+        swap(R"("n":"0","N":null)", R"("n":"0.00000100","N":"BNB")");
+        swap(R"("t":-1)", std::string(R"("t":)") + std::string(trade_id));
+        swap(R"("Z":"0.00000000")", std::string(R"("Z":")") + std::string(cumulative_quote) + '"');
+        return body;
+    };
+    const std::string first = fill("987654", "0.50000000", "0.05132205");
+    const std::string second = fill("987655", "1.00000000", "0.10264410");
+
+    std::uint64_t delivered = session->stats_snapshot().events_delivered;
+    auto deliver = [&](const std::string& frame) {
+        server_->send_text(frame);
+        ++delivered;
+        ASSERT_TRUE(wait_until([&] { return session->stats_snapshot().events_delivered >= delivered; }));
+        pipe_->hot_tick(Session::steady_now_ms());
+    };
+    deliver(first);
+    deliver(first);   // the exchange redelivers the very same event
+    deliver(second);  // and then the next fill
+    deliver(second);
+
+    EXPECT_EQ(feeder.stats().trades_seen, 4U);
+    EXPECT_EQ(feeder.stats().posted, 2U);
+    EXPECT_EQ(feeder.stats().already_applied, 2U);
+    EXPECT_TRUE(feeder.clean());
+    EXPECT_EQ(ledger.wal_sequence(), 2U) << "two fills in the WAL, not four";
+    EXPECT_EQ(ledger.projection().balance_of("ETH"), 100'000'000);
+    EXPECT_EQ(ledger.projection().balance_of("BTC"), -10'264'410);
+    EXPECT_EQ(ledger.projection().balance_of("BNB"), -200) << "the commission of each fill once, in the asset the report named";
+    ledger_tap_ = hy::UserDataFillTap{};  // the feeder and the store go first
 }
