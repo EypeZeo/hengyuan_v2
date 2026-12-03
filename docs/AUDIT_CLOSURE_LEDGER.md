@@ -892,9 +892,9 @@ status: PARTIAL
 result: NOT_RUN
 gate_result: BLOCKED
 baseline: 35d6319
-open: absent:native/tests/test_ws_loopback_sessions.cpp#executionReport
-refs: test:native/tests/test_binance_user_data_event.cpp#DuplicateFillEventDoesNotDoubleApply test:native/tests/test_order_fill_context.cpp#DedupSafetyWorkedNumericScenario test:native/tests/test_spot_ledger_projection.cpp#DuplicateAndConflictingEventsNeverReachTheWalTwice test:native/tests/test_spot_ledger_projection.cpp#SameTradeIdWithDifferentContentIsAConflictNotASecondFill test:native/tests/test_spot_ledger_feeder.cpp#RedeliveryIsRecognisedAndAGapIsRefusedAndCounted
-note: 复验改判（NOT_TESTABLE_YET → PARTIAL）：去重由累计成交差分承担（OrderFillContext），重复成交事件不会重复累计的单测已存在；还没有让真实会话重复投递同一事件的回环测试，也没有“去重轨迹”产物。LEDGER-01（PR #326）在账务一侧增加了第二道去重：成交号加累计成交差分，重复事件返回已应用且不进 WAL，同一成交号内容不同按冲突拒绝；这道去重现在接到了用户数据流事件上：转换与观察者（PR #329、#331、#332）让每条成交报告逐笔进入账务，喂入器的单测用真实的环与排空覆盖重复投递和缺口；但只接了预检线束且默认关闭，没有对真实或 Testnet 回报跑过，所以仍是 PARTIAL。
+open: absent:native/include/hengyuan/*.hpp#dedup_trace
+refs: test:native/tests/test_binance_user_data_event.cpp#DuplicateFillEventDoesNotDoubleApply test:native/tests/test_order_fill_context.cpp#DedupSafetyWorkedNumericScenario test:native/tests/test_spot_ledger_projection.cpp#DuplicateAndConflictingEventsNeverReachTheWalTwice test:native/tests/test_spot_ledger_projection.cpp#SameTradeIdWithDifferentContentIsAConflictNotASecondFill test:native/tests/test_spot_ledger_feeder.cpp#RedeliveryIsRecognisedAndAGapIsRefusedAndCounted test:native/tests/test_private_stream_pipeline_loopback.cpp#AFillRedeliveredOnTheWireIsPostedToTheSpotLedgerOnce
+note: 复验改判（NOT_TESTABLE_YET → PARTIAL）：去重由累计成交差分承担（OrderFillContext），重复成交事件不会重复累计的单测已存在；回环测试已有（PR #334：同一成交经真实 TLS 会话投递两遍，账务只入账一次，佣金只记一次）；但没有“去重轨迹”产物，也没有对真实或 Testnet 回报的证据。LEDGER-01（PR #326）在账务一侧增加了第二道去重：成交号加累计成交差分，重复事件返回已应用且不进 WAL，同一成交号内容不同按冲突拒绝；这道去重现在接到了用户数据流事件上：转换与观察者（PR #329、#331、#332）让每条成交报告逐笔进入账务，喂入器的单测用真实的环与排空覆盖重复投递和缺口；但只接了预检线束且默认关闭，所以仍是 PARTIAL。
 ```
 
 ```ledger
