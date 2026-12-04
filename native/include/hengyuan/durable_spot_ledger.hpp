@@ -22,6 +22,8 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <memory>
+#include <new>
 #include <span>
 #include <string>
 #include <system_error>
@@ -42,6 +44,19 @@ inline constexpr std::size_t kSpotLedgerOpeningSlotSize = kLedgerAssetNameLen + 
 // magic, version, environment, can_trade, asset count, account, store uuid (2), time, slots, key id, MAC
 inline constexpr std::size_t kSpotLedgerOpeningSize = 8 + 1 + 1 + 1 + 1 + 8 + 8 + 8 + 8 +
                                                       kMaxAssets * kSpotLedgerOpeningSlotSize + 4 + kMacLen;
+
+// An epoch seed is the carry-forward record that starts epoch N+1 (see rotate_epoch). Its MAC is also the genesis of the new epoch's frame chain,
+// so a WAL cannot be moved from one epoch to another.
+inline constexpr char kSpotLedgerSeedMagic[] = "HYLSED01";
+inline constexpr std::uint64_t kLedgerMaxEpochs = 1024;
+inline constexpr std::size_t kSpotLedgerSeedAssetSlot = kLedgerAssetNameLen + sizeof(std::int64_t);
+inline constexpr std::size_t kSpotLedgerSeedOrderSlot = 8 + 4 + sizeof(ClientOrderId::id) + 8 + 8;
+// magic, version, environment, order count, reserved, fence count (2), reserved (2), account, store uuid (2), epoch, previous sequence, previous state hash,
+// previous WAL MAC, asset slots, order slots, fence slots, key id, MAC
+inline constexpr std::size_t kSpotLedgerSeedSize = 8 + 1 + 1 + 1 + 1 + 2 + 2 + 8 + 8 + 8 + 8 + 8 + 8 + kMacLen +
+                                                   kLedgerMaxAssets * kSpotLedgerSeedAssetSlot +
+                                                   kLedgerMaxOrders * kSpotLedgerSeedOrderSlot +
+                                                   kLedgerMaxFences * sizeof(std::int64_t) + 4 + kMacLen;
 
 struct DurableSpotLedgerConfig {
     std::string audit_log_path;
@@ -71,6 +86,16 @@ enum class OpeningRecordResult : std::uint8_t {
     WriteFailed,
 };
 enum class OpeningReadResult : std::uint8_t { Ok, Missing, Corrupt };
+enum class RotationResult : std::uint8_t {
+    Rotated,
+    NotReady,       // the store cannot take appends, or its checkpoint is behind the WAL
+    EmptyEpoch,     // nothing was posted in this epoch: there is nothing to close
+    NoOpening,      // carried balances only mean something against a recorded opening snapshot
+    EpochLimit,     // kLedgerMaxEpochs epochs already
+    FenceCapacity,  // the retired-order fences would not fit: the epoch is not rotated, never truncated
+    WriteFailed,    // the seed or the new epoch's files could not be written; recover() decides where the store stands
+    CrashInjected,
+};
 enum class LedgerCrashPoint : std::uint8_t {
     None,
     BeforeWalAppend,
@@ -78,18 +103,18 @@ enum class LedgerCrashPoint : std::uint8_t {
     AfterWalTipBeforeProjection,
     AfterProjectionBeforeCheckpoint,
     AfterCheckpoint,
+    BeforeSeedCommit,  // rotate_epoch: before the next epoch's seed is written
+    AfterSeedCommit,   // rotate_epoch: seed written, the new epoch's files not yet created
 };
 
 class DurableSpotLedgerStore {
 public:
     explicit DurableSpotLedgerStore(DurableSpotLedgerConfig config, KeyRing& keys)
         : config_(std::move(config)), keys_(keys),
-          wal_(config_.audit_log_path + ".ledger.wal", config_.audit_log_path + ".ledger.lock",
-               config_.audit_log_path + ".ledger.tip"),
-          checkpoint_(config_.audit_log_path + ".ledger.projection", config_.audit_log_path + ".ledger.projection.lock",
-                      config_.audit_log_path + ".ledger.checkpoint"),
           opening_(config_.audit_log_path + ".ledger.opening.log", config_.audit_log_path + ".ledger.opening.lock",
-                   config_.audit_log_path + ".ledger.opening") {}
+                   config_.audit_log_path + ".ledger.opening") {
+        (void)select_epoch(0);
+    }
 
     DurableSpotLedgerStore(const DurableSpotLedgerStore&) = delete;
     DurableSpotLedgerStore& operator=(const DurableSpotLedgerStore&) = delete;
@@ -98,20 +123,54 @@ public:
     [[nodiscard]] const SpotLedgerProjection& projection() const noexcept { return projection_; }
     [[nodiscard]] std::uint64_t wal_sequence() const noexcept { return wal_sequence_; }
     [[nodiscard]] std::uint64_t recovered_torn_bytes() const noexcept { return recovered_torn_bytes_; }
+    [[nodiscard]] std::uint64_t epoch() const noexcept { return epoch_; }
 
-    static std::string wal_path(const std::string& audit_path) { return audit_path + ".ledger.wal"; }
-    static std::string wal_tip_path(const std::string& audit_path) { return audit_path + ".ledger.tip"; }
-    static std::string checkpoint_path(const std::string& audit_path) { return audit_path + ".ledger.checkpoint"; }
+    // Epoch 0 keeps the original file names; epoch N >= 1 carries ".eN" after ".ledger". The opening snapshot belongs to the ledger as a whole
+    // and exists once, under the original name.
+    static std::string wal_path(const std::string& audit_path, std::uint64_t epoch = 0) {
+        return audit_path + ".ledger" + epoch_tag(epoch) + ".wal";
+    }
+    static std::string wal_tip_path(const std::string& audit_path, std::uint64_t epoch = 0) {
+        return audit_path + ".ledger" + epoch_tag(epoch) + ".tip";
+    }
+    static std::string checkpoint_path(const std::string& audit_path, std::uint64_t epoch = 0) {
+        return audit_path + ".ledger" + epoch_tag(epoch) + ".checkpoint";
+    }
     static std::string opening_path(const std::string& audit_path) { return audit_path + ".ledger.opening"; }
+    static std::string seed_path(const std::string& audit_path, std::uint64_t epoch) {
+        return audit_path + ".ledger.e" + std::to_string(epoch) + ".seed";
+    }
 
     [[nodiscard]] bool recover() noexcept {
         if (!valid_config()) return fail_recovery(DurableLedgerStatus::Corrupt);
-        const bool wal_existed = exists(wal_path(config_.audit_log_path));
-        if (!wal_.acquire_lock() || !wal_.open_log()) return fail_recovery(DurableLedgerStatus::Corrupt);
-        const bool wal_tip_existed = exists(wal_tip_path(config_.audit_log_path));
-        const bool checkpoint_existed = exists(checkpoint_path(config_.audit_log_path));
-        if (exists(wal_tip_path(config_.audit_log_path) + ".tmp") ||
-            exists(checkpoint_path(config_.audit_log_path) + ".tmp")) {
+        // The current epoch is the highest one whose seed is on disk; epoch 0 has none (it starts from nothing). Seeds are contiguous from 1: a
+        // gap, or one beyond the limit, is not something to guess about.
+        std::uint64_t epoch = 0;
+        while (epoch < kLedgerMaxEpochs && exists(seed_path(config_.audit_log_path, epoch + 1))) ++epoch;
+        if (exists(seed_path(config_.audit_log_path, epoch + 1)) || exists(seed_path(config_.audit_log_path, epoch + 2))) {
+            return fail_recovery(DurableLedgerStatus::Corrupt);
+        }
+        // A seed write that never completed leaves a temporary of the NEXT epoch. It was never committed and holds nothing the ledger does not
+        // already hold, so it is removed; one that cannot be removed fails closed.
+        const std::string stale_seed = seed_path(config_.audit_log_path, epoch + 1) + ".tmp";
+        if (exists(stale_seed)) {
+            std::error_code ec;
+            std::filesystem::remove(stale_seed, ec);
+            if (ec || exists(stale_seed)) return fail_recovery(DurableLedgerStatus::Corrupt);
+        }
+        SeedRecord seed{};
+        if (epoch > 0 && (read_seed(epoch, seed) != OpeningReadResult::Ok || !links_to_previous_epoch(epoch, seed))) {
+            return fail_recovery(DurableLedgerStatus::Corrupt);
+        }
+        genesis_mac_ = epoch > 0 ? seed.mac : std::array<std::byte, kMacLen>{};
+        if (!select_epoch(epoch)) return fail_recovery(DurableLedgerStatus::Corrupt);
+        const bool base_wal_existed = exists(wal_path(config_.audit_log_path));
+        const bool wal_existed = exists(wal_path(config_.audit_log_path, epoch_));
+        if (!wal_->acquire_lock() || !wal_->open_log()) return fail_recovery(DurableLedgerStatus::Corrupt);
+        const bool wal_tip_existed = exists(wal_tip_path(config_.audit_log_path, epoch_));
+        const bool checkpoint_existed = exists(checkpoint_path(config_.audit_log_path, epoch_));
+        if (exists(wal_tip_path(config_.audit_log_path, epoch_) + ".tmp") ||
+            exists(checkpoint_path(config_.audit_log_path, epoch_) + ".tmp")) {
             return fail_recovery(DurableLedgerStatus::Corrupt);
         }
         // The opening snapshot is evidence of where the ledger started. A leftover temporary (a write that
@@ -120,27 +179,27 @@ public:
         if (exists(opening_path(config_.audit_log_path) + ".tmp")) return fail_recovery(DurableLedgerStatus::Corrupt);
         if (exists(opening_path(config_.audit_log_path))) {
             OpeningRecord ignored{};
-            if (!wal_existed || read_opening(ignored) != OpeningReadResult::Ok) {
+            if (!base_wal_existed || read_opening(ignored) != OpeningReadResult::Ok) {
                 return fail_recovery(DurableLedgerStatus::Corrupt);
             }
         }
         if (!wal_existed && !wal_tip_existed && !checkpoint_existed) {
-            projection_ = SpotLedgerProjection{};
+            if (!reset_projection(seed)) return fail_recovery(DurableLedgerStatus::Corrupt);
             wal_sequence_ = 0;
             projected_sequence_ = 0;
-            wal_mac_ = {};
-            projected_mac_ = {};
+            wal_mac_ = genesis_mac_;
+            projected_mac_ = genesis_mac_;
             status_ = DurableLedgerStatus::Ready;
-            return write_wal_tip(0, {}) && write_checkpoint();
+            return write_wal_tip(0, genesis_mac_) && write_checkpoint();
         }
         if (!wal_existed || !checkpoint_existed) return fail_recovery(DurableLedgerStatus::Corrupt);
 
         std::vector<std::byte> log;
-        if (wal_.log_size() > kSpotLedgerFrameSize * kLedgerMaxEvents || !wal_.read_whole_log(log)) {
+        if (wal_->log_size() > kSpotLedgerFrameSize * kLedgerMaxEvents || !wal_->read_whole_log(log)) {
             return fail_recovery(DurableLedgerStatus::CapacityExceeded);
         }
         std::vector<std::byte> wal_tip_raw, checkpoint_raw;
-        if ((wal_tip_existed && !wal_.read_tip_anchor(wal_tip_raw)) || !checkpoint_.read_tip_anchor(checkpoint_raw)) {
+        if ((wal_tip_existed && !wal_->read_tip_anchor(wal_tip_raw)) || !checkpoint_->read_tip_anchor(checkpoint_raw)) {
             return fail_recovery(DurableLedgerStatus::Corrupt);
         }
         Tip wal_tip{}, checkpoint{};
@@ -164,7 +223,7 @@ public:
         std::vector<CanonicalSpotExecution> events;
         std::vector<std::array<std::byte, kMacLen>> macs;
         if (!reserve_events(events, macs, complete_frames)) return fail_recovery(DurableLedgerStatus::CapacityExceeded);
-        std::array<std::byte, kMacLen> previous_mac{};
+        std::array<std::byte, kMacLen> previous_mac = genesis_mac_;
         for (std::size_t i = 0; i < complete_frames; ++i) {
             CanonicalSpotExecution event{};
             std::array<std::byte, kMacLen> mac{};
@@ -178,22 +237,22 @@ public:
         }
         const bool wal_tip_mac_bad = missing_first_tip
             ? false
-            : (wal_tip.sequence == 0 ? wal_tip.frame_mac != std::array<std::byte, kMacLen>{}
+            : (wal_tip.sequence == 0 ? wal_tip.frame_mac != genesis_mac_
                                      : wal_tip.frame_mac != macs[wal_tip.sequence - 1]);
         if (wal_tip_mac_bad) {
             return fail_recovery(DurableLedgerStatus::Corrupt);
         }
         if (trailing != 0) {
-            if (!wal_.truncate_log(complete_frames * kSpotLedgerFrameSize)) return fail_recovery(DurableLedgerStatus::Corrupt);
+            if (!wal_->truncate_log(complete_frames * kSpotLedgerFrameSize)) return fail_recovery(DurableLedgerStatus::Corrupt);
             recovered_torn_bytes_ = trailing;
         }
         if (checkpoint.sequence > events.size() ||
-            (checkpoint.sequence == 0 && checkpoint.frame_mac != std::array<std::byte, kMacLen>{}) ||
+            (checkpoint.sequence == 0 && checkpoint.frame_mac != genesis_mac_) ||
             (checkpoint.sequence != 0 && checkpoint.frame_mac != macs[checkpoint.sequence - 1])) {
             return fail_recovery(DurableLedgerStatus::Corrupt);
         }
 
-        projection_ = SpotLedgerProjection{};
+        if (!reset_projection(seed)) return fail_recovery(DurableLedgerStatus::Corrupt);
         if (checkpoint.sequence == 0 && projection_.state_hash() != checkpoint.state_hash) {
             return fail_recovery(DurableLedgerStatus::Corrupt);
         }
@@ -206,7 +265,7 @@ public:
 
         wal_sequence_ = events.size();
         projected_sequence_ = wal_sequence_;
-        wal_mac_ = macs.empty() ? std::array<std::byte, kMacLen>{} : macs.back();
+        wal_mac_ = macs.empty() ? genesis_mac_ : macs.back();
         projected_mac_ = wal_mac_;
         status_ = DurableLedgerStatus::Ready;
         // A complete frame whose tip is one behind (or a first frame whose tip never landed) is the
@@ -233,7 +292,7 @@ public:
         const auto sequence = wal_sequence_ + 1;
         std::array<std::byte, kSpotLedgerFrameSize> frame{};
         if (!encode_frame(sequence, event, frame)) return LedgerAppendResult::Rejected;
-        if (!wal_.append_and_fsync(frame)) {
+        if (!wal_->append_and_fsync(frame)) {
             status_ = DurableLedgerStatus::Degraded;
             return LedgerAppendResult::WriteUnconfirmed;
         }
@@ -262,6 +321,53 @@ public:
     [[nodiscard]] bool retry_checkpoint() noexcept {
         if (status_ != DurableLedgerStatus::Degraded) return status_ == DurableLedgerStatus::Ready;
         return write_checkpoint();
+    }
+
+    // Closes the current epoch and starts the next one from the ledger's own state: the balances posted so far, the progress of the orders in
+    // `live_order_ids` (the exchange order ids that may still receive fills), and a fence for every other order. The exchange's account
+    // snapshot is never consulted, so the one-way chain (execution -> WAL -> projection) is intact across the boundary. Nothing is deleted:
+    // the closed epoch's files stay as they are. The commit point is the atomic write of the next epoch's seed; before it the store is still
+    // in the old epoch, after it recover() finds the new one, and a store this call leaves unusable (status Degraded) is repaired by recover().
+    [[nodiscard]] RotationResult rotate_epoch(std::span<const std::int64_t> live_order_ids) noexcept {
+        if (status_ != DurableLedgerStatus::Ready || projected_sequence_ != wal_sequence_) return RotationResult::NotReady;
+        if (wal_sequence_ == 0) return RotationResult::EmptyEpoch;
+        OpeningRecord opening{};
+        if (read_opening(opening) != OpeningReadResult::Ok) return RotationResult::NoOpening;
+        if (epoch_ >= kLedgerMaxEpochs) return RotationResult::EpochLimit;
+
+        SeedRecord seed{};
+        seed.epoch = epoch_ + 1;
+        seed.prev_sequence = wal_sequence_;
+        seed.prev_state_hash = projection_.state_hash();
+        seed.prev_wal_mac = wal_mac_;
+        if (!projection_.export_seed(live_order_ids, seed.projection)) return RotationResult::FenceCapacity;
+        const std::unique_ptr<std::array<std::byte, kSpotLedgerSeedSize>> bytes(new (std::nothrow) std::array<std::byte, kSpotLedgerSeedSize>{});
+        if (!bytes || !encode_seed(seed, *bytes)) return RotationResult::WriteFailed;
+        std::memcpy(seed.mac.data(), bytes->data() + kSpotLedgerSeedSize - kMacLen, kMacLen);
+
+        if (take_crash(LedgerCrashPoint::BeforeSeedCommit)) return rotation_crash();
+        {
+            auto seed_store = make_seed_store(seed.epoch);
+            if (!seed_store.write_tip_anchor(*bytes)) return RotationResult::WriteFailed;
+        }
+        if (take_crash(LedgerCrashPoint::AfterSeedCommit)) return rotation_crash();
+
+        // The seed is committed. From here a failure leaves the store Degraded and recover() completes the switch from the seed.
+        status_ = DurableLedgerStatus::Degraded;
+        const auto previous_epoch = epoch_;
+        if (!select_epoch(seed.epoch)) return RotationResult::WriteFailed;
+        if (!wal_->acquire_lock() || !wal_->open_log()) {
+            (void)select_epoch(previous_epoch);
+            return RotationResult::WriteFailed;
+        }
+        genesis_mac_ = seed.mac;
+        if (!reset_projection(seed)) return RotationResult::WriteFailed;
+        wal_sequence_ = 0;
+        projected_sequence_ = 0;
+        wal_mac_ = genesis_mac_;
+        projected_mac_ = genesis_mac_;
+        if (!write_wal_tip(0, genesis_mac_) || !write_checkpoint()) return RotationResult::WriteFailed;
+        return RotationResult::Rotated;
     }
 
     // Records the authoritative account snapshot taken while the ledger is still empty. It is written at
@@ -295,6 +401,154 @@ public:
     }
 
 private:
+    struct SeedRecord {
+        std::uint64_t epoch{0};
+        std::uint64_t prev_sequence{0};
+        std::uint64_t prev_state_hash{0};
+        std::array<std::byte, kMacLen> prev_wal_mac{};
+        SpotLedgerProjection::ProjectionSeed projection{};
+        std::array<std::byte, kMacLen> mac{};  // the seed's own MAC: the genesis of the epoch's frame chain
+    };
+
+    static std::string epoch_tag(std::uint64_t epoch) { return epoch == 0 ? std::string{} : ".e" + std::to_string(epoch); }
+
+    [[nodiscard]] DurableLogStore make_seed_store(std::uint64_t epoch) const {
+        return DurableLogStore(seed_path(config_.audit_log_path, epoch) + ".log", seed_path(config_.audit_log_path, epoch) + ".lock",
+                               seed_path(config_.audit_log_path, epoch));
+    }
+
+    // Points wal_ and checkpoint_ at an epoch's files. Opens nothing; an epoch already selected keeps its objects (and the locks they hold).
+    [[nodiscard]] bool select_epoch(std::uint64_t epoch) noexcept {
+        if (wal_ && checkpoint_ && epoch_ == epoch) return true;
+        try {
+            const auto tag = ".ledger" + epoch_tag(epoch);
+            auto wal = std::make_unique<DurableLogStore>(config_.audit_log_path + tag + ".wal", config_.audit_log_path + tag + ".lock",
+                                                          config_.audit_log_path + tag + ".tip");
+            auto checkpoint = std::make_unique<DurableLogStore>(config_.audit_log_path + tag + ".projection",
+                                                                 config_.audit_log_path + tag + ".projection.lock",
+                                                                 config_.audit_log_path + tag + ".checkpoint");
+            wal_ = std::move(wal);
+            checkpoint_ = std::move(checkpoint);
+            epoch_ = epoch;
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+
+    // The projection an epoch starts from: empty for epoch 0, the seed's carried state afterwards.
+    [[nodiscard]] bool reset_projection(const SeedRecord& seed) noexcept {
+        projection_ = SpotLedgerProjection{};
+        return epoch_ == 0 || projection_.load_seed(seed.projection);
+    }
+
+    [[nodiscard]] bool encode_seed(const SeedRecord& seed, std::array<std::byte, kSpotLedgerSeedSize>& out) const noexcept {
+        const auto& proj = seed.projection;
+        if (proj.order_count > kLedgerMaxOrders || proj.fence_count > kLedgerMaxFences) return false;
+        auto* p = out.data();
+        write_magic(p, kSpotLedgerSeedMagic);
+        detail::write_u8(p, 1);
+        detail::write_u8(p, static_cast<std::uint8_t>(config_.environment));
+        detail::write_u8(p, static_cast<std::uint8_t>(proj.order_count));
+        detail::write_u8(p, 0);
+        detail::write_u8(p, static_cast<std::uint8_t>(proj.fence_count & 0xFFU));
+        detail::write_u8(p, static_cast<std::uint8_t>(proj.fence_count >> 8U));
+        detail::write_u8(p, 0);
+        detail::write_u8(p, 0);
+        detail::write_u64_le(p, config_.account_uid);
+        detail::write_u64_le(p, config_.store_uuid_lo);
+        detail::write_u64_le(p, config_.store_uuid_hi);
+        detail::write_u64_le(p, seed.epoch);
+        detail::write_u64_le(p, seed.prev_sequence);
+        detail::write_u64_le(p, seed.prev_state_hash);
+        detail::write_bytes(p, seed.prev_wal_mac.data(), seed.prev_wal_mac.size());
+        for (const auto& a : proj.assets) {
+            detail::write_bytes(p, a.asset, sizeof(a.asset));
+            detail::write_i64_le(p, a.balance_ticks);
+        }
+        for (const auto& o : proj.orders) {
+            detail::write_i64_le(p, o.exchange_order_id);
+            detail::write_u32_le(p, o.symbol_id);
+            detail::write_bytes(p, o.client_order_id.id, sizeof(o.client_order_id.id));
+            detail::write_i64_le(p, o.cumulative_filled_qty_ticks);
+            detail::write_i64_le(p, o.cumulative_quote_qty_ticks);
+        }
+        for (const auto fence : proj.fences) detail::write_i64_le(p, fence);
+        detail::write_u32_le(p, config_.key_id);
+        const auto mac = mac_for(std::span<const std::byte>(out.data(), out.size() - kMacLen));
+        detail::write_bytes(p, mac.data(), mac.size());
+        return p == out.data() + out.size();
+    }
+
+    [[nodiscard]] OpeningReadResult read_seed(std::uint64_t epoch, SeedRecord& record) const noexcept {
+        if (!exists(seed_path(config_.audit_log_path, epoch))) return OpeningReadResult::Missing;
+        std::vector<std::byte> raw;
+        {
+            auto store = make_seed_store(epoch);
+            if (!store.read_tip_anchor(raw) || raw.size() != kSpotLedgerSeedSize) return OpeningReadResult::Corrupt;
+        }
+        const auto* p = raw.data();
+        if (std::memcmp(p, kSpotLedgerSeedMagic, sizeof(kSpotLedgerSeedMagic) - 1) != 0) return OpeningReadResult::Corrupt;
+        p += sizeof(kSpotLedgerSeedMagic) - 1;
+        SeedRecord candidate{};
+        const auto version = detail::read_u8(p);
+        const auto environment = detail::read_u8(p);
+        candidate.projection.order_count = detail::read_u8(p);
+        const auto reserved_a = detail::read_u8(p);
+        const auto fences_lo = detail::read_u8(p);
+        const auto fences_hi = detail::read_u8(p);
+        const auto reserved_b = detail::read_u8(p);
+        const auto reserved_c = detail::read_u8(p);
+        candidate.projection.fence_count = static_cast<std::size_t>(fences_lo) | (static_cast<std::size_t>(fences_hi) << 8U);
+        const auto account = detail::read_u64_le(p);
+        const auto uuid_lo = detail::read_u64_le(p);
+        const auto uuid_hi = detail::read_u64_le(p);
+        candidate.epoch = detail::read_u64_le(p);
+        candidate.prev_sequence = detail::read_u64_le(p);
+        candidate.prev_state_hash = detail::read_u64_le(p);
+        detail::read_bytes(p, candidate.prev_wal_mac.data(), candidate.prev_wal_mac.size());
+        if (version != 1 || environment != static_cast<std::uint8_t>(config_.environment) || reserved_a != 0 || reserved_b != 0 ||
+            reserved_c != 0 || candidate.projection.order_count > kLedgerMaxOrders ||
+            candidate.projection.fence_count > kLedgerMaxFences || account != config_.account_uid ||
+            uuid_lo != config_.store_uuid_lo || uuid_hi != config_.store_uuid_hi || candidate.epoch != epoch) {
+            return OpeningReadResult::Corrupt;
+        }
+        for (auto& a : candidate.projection.assets) {
+            detail::read_bytes(p, a.asset, sizeof(a.asset));
+            a.balance_ticks = detail::read_i64_le(p);
+        }
+        for (auto& o : candidate.projection.orders) {
+            o.exchange_order_id = detail::read_i64_le(p);
+            o.symbol_id = detail::read_u32_le(p);
+            detail::read_bytes(p, o.client_order_id.id, sizeof(o.client_order_id.id));
+            o.cumulative_filled_qty_ticks = detail::read_i64_le(p);
+            o.cumulative_quote_qty_ticks = detail::read_i64_le(p);
+        }
+        for (auto& fence : candidate.projection.fences) fence = detail::read_i64_le(p);
+        if (detail::read_u32_le(p) != config_.key_id) return OpeningReadResult::Corrupt;
+        const auto expected = mac_for(std::span<const std::byte>(raw.data(), raw.size() - kMacLen));
+        std::array<std::byte, kMacLen> stored{};
+        detail::read_bytes(p, stored.data(), stored.size());
+        if (!crypto::constant_time_equal(expected, stored)) return OpeningReadResult::Corrupt;
+        candidate.mac = stored;
+        record = candidate;
+        return OpeningReadResult::Ok;
+    }
+
+    // The seed names the last frame of the epoch it closed. While that epoch's WAL tip is still on disk it must agree; an archived-away
+    // tip is not an error (the seed's own MAC already authenticates what it says).
+    [[nodiscard]] bool links_to_previous_epoch(std::uint64_t epoch, const SeedRecord& seed) const noexcept {
+        const auto previous = epoch - 1;
+        const auto tip_path = wal_tip_path(config_.audit_log_path, previous);
+        if (!exists(tip_path)) return true;
+        const auto tag = ".ledger" + epoch_tag(previous);
+        DurableLogStore store(config_.audit_log_path + tag + ".wal", config_.audit_log_path + tag + ".lock", tip_path);
+        std::vector<std::byte> raw;
+        Tip tip{};
+        if (!store.read_tip_anchor(raw) || !decode_tip(raw, kSpotLedgerWalTipMagic, tip)) return false;
+        return tip.sequence == seed.prev_sequence && tip.frame_mac == seed.prev_wal_mac;
+    }
+
     struct OpeningRecord {
         bool can_trade{false};
         std::int64_t timestamp_ms{0};
@@ -520,12 +774,12 @@ private:
     }
 
     [[nodiscard]] bool write_wal_tip(std::uint64_t sequence, const std::array<std::byte, kMacLen>& frame_mac) noexcept {
-        return write_tip(wal_, kSpotLedgerWalTipMagic, sequence, 0, frame_mac);
+        return write_tip(*wal_, kSpotLedgerWalTipMagic, sequence, 0, frame_mac);
     }
 
     [[nodiscard]] bool write_checkpoint() noexcept {
         if (status_ == DurableLedgerStatus::Corrupt || status_ == DurableLedgerStatus::CapacityExceeded) return false;
-        const bool ok = write_tip(checkpoint_, kSpotLedgerCheckpointMagic, projected_sequence_, projection_.state_hash(), projected_mac_);
+        const bool ok = write_tip(*checkpoint_, kSpotLedgerCheckpointMagic, projected_sequence_, projection_.state_hash(), projected_mac_);
         status_ = ok ? DurableLedgerStatus::Ready : DurableLedgerStatus::Degraded;
         return ok;
     }
@@ -572,6 +826,11 @@ private:
         return LedgerAppendResult::CrashInjected;
     }
 
+    [[nodiscard]] RotationResult rotation_crash() noexcept {
+        status_ = DurableLedgerStatus::Degraded;
+        return RotationResult::CrashInjected;
+    }
+
     [[nodiscard]] bool fail_recovery(DurableLedgerStatus next) noexcept {
         status_ = next;
         return false;
@@ -585,8 +844,10 @@ private:
 
     DurableSpotLedgerConfig config_;
     KeyRing& keys_;
-    DurableLogStore wal_;
-    DurableLogStore checkpoint_;
+    std::unique_ptr<DurableLogStore> wal_;         // the current epoch's WAL and checkpoint (see select_epoch)
+    std::unique_ptr<DurableLogStore> checkpoint_;
+    std::uint64_t epoch_{0};
+    std::array<std::byte, kMacLen> genesis_mac_{};  // epoch 0: zeros; later: the epoch's seed MAC
     DurableLogStore opening_;  // only its tip-anchor file is used (atomic replace); the log and lock are never opened
     SpotLedgerProjection projection_{};
     std::uint64_t wal_sequence_{0};
