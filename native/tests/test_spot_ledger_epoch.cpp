@@ -40,6 +40,8 @@ public:
 namespace {
 
 constexpr std::int64_t kOne = 100'000'000;
+constexpr std::int64_t kNow = 1'800'000'000'000;  // the caller's clock for a rotation: never read by the store
+constexpr std::int64_t kWeek = hy::kLedgerDefaultFenceRetentionMs;
 
 std::uint64_t process_id() {
 #ifdef _WIN32
@@ -150,7 +152,7 @@ constexpr std::span<const std::int64_t> kNoLiveOrders{};
 
 TEST_F(EpochRotationTest, CarriesBalancesAndFencesIntoAFreshWalAndNothingIsDeleted) {
     auto store = store_with_orders(3);
-    ASSERT_EQ(store->rotate_epoch(kNoLiveOrders), hy::RotationResult::Rotated);
+    ASSERT_EQ(store->rotate_epoch(kNoLiveOrders, kNow), hy::RotationResult::Rotated);
     // (While an epoch is current the store holds its WAL open, so the closed epoch's bytes are read after the switch and compared again later.)
     const auto old_wal = read_file(wal_file(0));
     EXPECT_EQ(old_wal.size(), 3 * hy::kSpotLedgerFrameSize);
@@ -178,7 +180,7 @@ TEST_F(EpochRotationTest, CarriesBalancesAndFencesIntoAFreshWalAndNothingIsDelet
 
 TEST_F(EpochRotationTest, ARedeliveredFirstFillOfAClosedOrderIsRefusedNotPostedTwice) {
     auto store = store_with_orders(3);
-    ASSERT_EQ(store->rotate_epoch(kNoLiveOrders), hy::RotationResult::Rotated);
+    ASSERT_EQ(store->rotate_epoch(kNoLiveOrders, kNow), hy::RotationResult::Rotated);
     const auto hash = store->projection().state_hash();
     // Without the fence this would be a "first fill" of an order the new epoch has never seen, and would post again.
     EXPECT_EQ(store->projection().check(fill(9001, 1)), hy::LedgerApplyResult::RetiredOrder);
@@ -196,7 +198,7 @@ TEST_F(EpochRotationTest, LiveOrdersKeepTheirProgressAcrossTheBoundary) {
     ASSERT_EQ(store->append_execution(fill(9001, 1, 1)), hy::LedgerAppendResult::Applied);  // still working at the exchange
     ASSERT_EQ(store->append_execution(fill(9002, 2, 1)), hy::LedgerAppendResult::Applied);  // done
     const std::int64_t live[] = {9001};
-    ASSERT_EQ(store->rotate_epoch(live), hy::RotationResult::Rotated);
+    ASSERT_EQ(store->rotate_epoch(live, kNow), hy::RotationResult::Rotated);
 
     EXPECT_EQ(store->projection().order_count(), 1u);
     EXPECT_EQ(store->projection().fence_count(), 1u);
@@ -211,10 +213,10 @@ TEST_F(EpochRotationTest, LiveOrdersKeepTheirProgressAcrossTheBoundary) {
 
 TEST_F(EpochRotationTest, ARestartRecoversTheSameStateInTheNewEpochAndRotationsChain) {
     auto store = store_with_orders(3);
-    ASSERT_EQ(store->rotate_epoch(kNoLiveOrders), hy::RotationResult::Rotated);
+    ASSERT_EQ(store->rotate_epoch(kNoLiveOrders, kNow), hy::RotationResult::Rotated);
     ASSERT_EQ(store->append_execution(fill(9004, 4)), hy::LedgerAppendResult::Applied);
     ASSERT_EQ(store->append_execution(fill(9005, 5)), hy::LedgerAppendResult::Applied);
-    ASSERT_EQ(store->rotate_epoch(kNoLiveOrders), hy::RotationResult::Rotated);
+    ASSERT_EQ(store->rotate_epoch(kNoLiveOrders, kNow), hy::RotationResult::Rotated);
     ASSERT_EQ(store->append_execution(fill(9006, 6)), hy::LedgerAppendResult::Applied);
     const auto hash = store->projection().state_hash();
     store.reset();
@@ -233,7 +235,7 @@ TEST_F(EpochRotationTest, ARestartRecoversTheSameStateInTheNewEpochAndRotationsC
 
 TEST_F(EpochRotationTest, ACrashInTheNewEpochRecoversThroughTheLateFsyncWindowAsInEpochZero) {
     auto store = store_with_orders(2);
-    ASSERT_EQ(store->rotate_epoch(kNoLiveOrders), hy::RotationResult::Rotated);
+    ASSERT_EQ(store->rotate_epoch(kNoLiveOrders, kNow), hy::RotationResult::Rotated);
     hy::DurableSpotLedgerTestHooks::crash_at(hy::LedgerCrashPoint::AfterWalAppendBeforeTip);
     EXPECT_EQ(store->append_execution(fill(9003, 3)), hy::LedgerAppendResult::CrashInjected);
     store.reset();
@@ -250,8 +252,8 @@ TEST_F(EpochRotationTest, ACrashBeforeTheSeedCommitLeavesTheOldEpochCurrent) {
     auto store = store_with_orders(2);
     const auto hash = store->projection().state_hash();
     hy::DurableSpotLedgerTestHooks::crash_at(hy::LedgerCrashPoint::BeforeSeedCommit);
-    EXPECT_EQ(store->rotate_epoch(kNoLiveOrders), hy::RotationResult::CrashInjected);
-    EXPECT_EQ(store->rotate_epoch(kNoLiveOrders), hy::RotationResult::NotReady) << "the crashed store is not usable until recover()";
+    EXPECT_EQ(store->rotate_epoch(kNoLiveOrders, kNow), hy::RotationResult::CrashInjected);
+    EXPECT_EQ(store->rotate_epoch(kNoLiveOrders, kNow), hy::RotationResult::NotReady) << "the crashed store is not usable until recover()";
     EXPECT_FALSE(std::filesystem::exists(seed_file(1)));
     store.reset();
 
@@ -259,13 +261,13 @@ TEST_F(EpochRotationTest, ACrashBeforeTheSeedCommitLeavesTheOldEpochCurrent) {
     ASSERT_TRUE(store->recover());
     EXPECT_EQ(store->epoch(), 0u);
     EXPECT_EQ(store->projection().state_hash(), hash);
-    ASSERT_EQ(store->rotate_epoch(kNoLiveOrders), hy::RotationResult::Rotated) << "and the rotation can simply be done again";
+    ASSERT_EQ(store->rotate_epoch(kNoLiveOrders, kNow), hy::RotationResult::Rotated) << "and the rotation can simply be done again";
 }
 
 TEST_F(EpochRotationTest, ACrashAfterTheSeedCommitRecoversIntoTheNewEpoch) {
     auto store = store_with_orders(2);
     hy::DurableSpotLedgerTestHooks::crash_at(hy::LedgerCrashPoint::AfterSeedCommit);
-    EXPECT_EQ(store->rotate_epoch(kNoLiveOrders), hy::RotationResult::CrashInjected);
+    EXPECT_EQ(store->rotate_epoch(kNoLiveOrders, kNow), hy::RotationResult::CrashInjected);
     EXPECT_TRUE(std::filesystem::exists(seed_file(1)));
     EXPECT_FALSE(std::filesystem::exists(wal_file(1))) << "the switch had not happened";
     EXPECT_EQ(store->append_execution(fill(9003, 3)), hy::LedgerAppendResult::WriteUnconfirmed);
@@ -283,13 +285,82 @@ TEST_F(EpochRotationTest, ACrashAfterTheSeedCommitRecoversIntoTheNewEpoch) {
 TEST_F(EpochRotationTest, RefusalsLeaveTheStoreWhereItWas) {
     auto store = make_store();
     ASSERT_TRUE(store->recover());
-    EXPECT_EQ(store->rotate_epoch(kNoLiveOrders), hy::RotationResult::EmptyEpoch);
+    EXPECT_EQ(store->rotate_epoch(kNoLiveOrders, kNow), hy::RotationResult::EmptyEpoch);
     ASSERT_EQ(store->append_execution(fill(9001, 1)), hy::LedgerAppendResult::Applied);
-    EXPECT_EQ(store->rotate_epoch(kNoLiveOrders), hy::RotationResult::NoOpening) << "balances carried forward need a recorded opening";
+    EXPECT_EQ(store->rotate_epoch(kNoLiveOrders, kNow), hy::RotationResult::NoOpening) << "balances carried forward need a recorded opening";
     EXPECT_EQ(store->epoch(), 0u);
     EXPECT_FALSE(std::filesystem::exists(seed_file(1)));
     EXPECT_EQ(store->status(), hy::DurableLedgerStatus::Ready);
     ASSERT_EQ(store->append_execution(fill(9002, 2)), hy::LedgerAppendResult::Applied);
+}
+
+TEST_F(EpochRotationTest, AFenceIsCarriedForLessThanTheRetentionAndThenDropped) {
+    auto store = store_with_orders(3);  // orders 9001..9003
+    ASSERT_EQ(store->rotate_epoch(kNoLiveOrders, kNow), hy::RotationResult::Rotated);  // all three fenced at kNow
+    ASSERT_EQ(store->append_execution(fill(9004, 4)), hy::LedgerAppendResult::Applied);
+    ASSERT_EQ(store->append_execution(fill(9005, 5)), hy::LedgerAppendResult::Applied);
+    // One millisecond short of a week later the first three are still inside the retention.
+    ASSERT_EQ(store->rotate_epoch(kNoLiveOrders, kNow + kWeek - 1), hy::RotationResult::Rotated);
+    EXPECT_EQ(store->projection().fence_count(), 5u);
+    ASSERT_EQ(store->append_execution(fill(9006, 6)), hy::LedgerAppendResult::Applied);
+    store.reset();
+
+    store = make_store();  // the retirement times were persisted: this store never saw them in memory
+    ASSERT_TRUE(store->recover());
+    EXPECT_EQ(store->epoch(), 2u);
+    ASSERT_EQ(store->rotate_epoch(kNoLiveOrders, kNow + kWeek), hy::RotationResult::Rotated);
+    // Exactly a week: the first three go. 9004 and 9005, retired a millisecond before now, stay; 9006 is new.
+    EXPECT_EQ(store->projection().fence_count(), 3u);
+    EXPECT_FALSE(store->projection().is_fenced(9001));
+    EXPECT_FALSE(store->projection().is_fenced(9003));
+    EXPECT_TRUE(store->projection().is_fenced(9004));
+    EXPECT_TRUE(store->projection().is_fenced(9006));
+    // The stated trade-off, in one line: past the retention a redelivered first fill is no longer recognised.
+    EXPECT_EQ(store->projection().check(fill(9001, 1)), hy::LedgerApplyResult::Applied);
+    EXPECT_EQ(store->projection().check(fill(9004, 4)), hy::LedgerApplyResult::RetiredOrder);
+}
+
+TEST_F(EpochRotationTest, ARetentionOfZeroCarriesNoOldFenceButStillFencesTheOrdersRetiredNow) {
+    auto store = store_with_orders(2);
+    ASSERT_EQ(store->rotate_epoch(kNoLiveOrders, kNow, 0), hy::RotationResult::Rotated);
+    EXPECT_EQ(store->projection().fence_count(), 2u) << "an order retired by this very rotation is always fenced";
+    ASSERT_EQ(store->append_execution(fill(9003, 3)), hy::LedgerAppendResult::Applied);
+    ASSERT_EQ(store->rotate_epoch(kNoLiveOrders, kNow, 0), hy::RotationResult::Rotated);
+    EXPECT_EQ(store->projection().fence_count(), 1u);
+    EXPECT_FALSE(store->projection().is_fenced(9001));
+    EXPECT_TRUE(store->projection().is_fenced(9003));
+}
+
+TEST_F(EpochRotationTest, ExpiredFencesFreeRoomUnderTheLimit) {
+    auto store = make_store();
+    ASSERT_TRUE(store->recover());
+    ASSERT_EQ(store->record_opening_snapshot(opening()), hy::OpeningRecordResult::Recorded);
+    std::int64_t next = 10'000;
+    const std::size_t per_epoch = hy::kLedgerMaxOrders;
+    for (std::size_t epoch = 0; epoch < hy::kLedgerMaxFences / per_epoch; ++epoch) {
+        for (std::size_t i = 0; i < per_epoch; ++i, ++next) {
+            ASSERT_EQ(store->append_execution(fill(next, next)), hy::LedgerAppendResult::Applied);
+        }
+        ASSERT_EQ(store->rotate_epoch(kNoLiveOrders, kNow), hy::RotationResult::Rotated);
+    }
+    ASSERT_EQ(store->projection().fence_count(), hy::kLedgerMaxFences);
+    ASSERT_EQ(store->append_execution(fill(next, next)), hy::LedgerAppendResult::Applied);
+    // At the same instant the limit refuses (the previous test of this file); a week later the old fences have run out and the rotation fits.
+    ASSERT_EQ(store->rotate_epoch(kNoLiveOrders, kNow + kWeek - 1), hy::RotationResult::FenceCapacity);
+    ASSERT_EQ(store->rotate_epoch(kNoLiveOrders, kNow + kWeek), hy::RotationResult::Rotated);
+    EXPECT_EQ(store->projection().fence_count(), 1u);
+    EXPECT_TRUE(store->projection().is_fenced(next));
+}
+
+TEST_F(EpochRotationTest, NonsenseTimeArgumentsAreRefusedAndChangeNothing) {
+    auto store = store_with_orders(2);
+    EXPECT_EQ(store->rotate_epoch(kNoLiveOrders, 0), hy::RotationResult::BadArguments);
+    EXPECT_EQ(store->rotate_epoch(kNoLiveOrders, -5), hy::RotationResult::BadArguments);
+    EXPECT_EQ(store->rotate_epoch(kNoLiveOrders, kNow, -1), hy::RotationResult::BadArguments);
+    EXPECT_EQ(store->epoch(), 0u);
+    EXPECT_EQ(store->status(), hy::DurableLedgerStatus::Ready);
+    EXPECT_FALSE(std::filesystem::exists(seed_file(1)));
+    EXPECT_EQ(store->rotate_epoch(kNoLiveOrders, kNow), hy::RotationResult::Rotated);
 }
 
 TEST_F(EpochRotationTest, ARotationThatWouldNeedMoreFencesThanTheLimitIsRefusedNotTruncated) {
@@ -302,23 +373,23 @@ TEST_F(EpochRotationTest, ARotationThatWouldNeedMoreFencesThanTheLimitIsRefusedN
         for (std::size_t i = 0; i < per_epoch; ++i, ++next) {
             ASSERT_EQ(store->append_execution(fill(next, next)), hy::LedgerAppendResult::Applied);
         }
-        ASSERT_EQ(store->rotate_epoch(kNoLiveOrders), hy::RotationResult::Rotated) << "epoch " << epoch;
+        ASSERT_EQ(store->rotate_epoch(kNoLiveOrders, kNow), hy::RotationResult::Rotated) << "epoch " << epoch;
     }
     EXPECT_EQ(store->projection().fence_count(), hy::kLedgerMaxFences);
     ASSERT_EQ(store->append_execution(fill(next, next)), hy::LedgerAppendResult::Applied);
     const auto epoch_before = store->epoch();
-    EXPECT_EQ(store->rotate_epoch(kNoLiveOrders), hy::RotationResult::FenceCapacity);
+    EXPECT_EQ(store->rotate_epoch(kNoLiveOrders, kNow), hy::RotationResult::FenceCapacity);
     EXPECT_EQ(store->epoch(), epoch_before);
     EXPECT_EQ(store->status(), hy::DurableLedgerStatus::Ready);
     EXPECT_FALSE(std::filesystem::exists(seed_file(epoch_before + 1)));
     // A live order needs no fence: the same rotation succeeds when that one order is still working.
     const std::int64_t live[] = {next};
-    EXPECT_EQ(store->rotate_epoch(live), hy::RotationResult::Rotated);
+    EXPECT_EQ(store->rotate_epoch(live, kNow), hy::RotationResult::Rotated);
 }
 
 TEST_F(EpochRotationTest, TheReconcilerStaysConsistentAcrossARotation) {
     auto store = store_with_orders(3);
-    ASSERT_EQ(store->rotate_epoch(kNoLiveOrders), hy::RotationResult::Rotated);
+    ASSERT_EQ(store->rotate_epoch(kNoLiveOrders, kNow), hy::RotationResult::Rotated);
     ASSERT_EQ(store->append_execution(fill(9004, 4)), hy::LedgerAppendResult::Applied);
     hy::AccountSnapshot read{};
     ASSERT_EQ(store->opening_snapshot(read), hy::OpeningReadResult::Ok);
@@ -341,7 +412,7 @@ TEST_F(EpochRotationTest, TheReconcilerStaysConsistentAcrossARotation) {
 TEST_F(EpochRotationTest, TamperedForeignOrBrokenSeedFilesFailClosed) {
     {
         auto store = store_with_orders(2);
-        ASSERT_EQ(store->rotate_epoch(kNoLiveOrders), hy::RotationResult::Rotated);
+        ASSERT_EQ(store->rotate_epoch(kNoLiveOrders, kNow), hy::RotationResult::Rotated);
     }
     const auto original = read_file(seed_file(1));
     ASSERT_FALSE(original.empty());
@@ -369,7 +440,7 @@ TEST_F(EpochRotationTest, TamperedForeignOrBrokenSeedFilesFailClosed) {
         auto store = make_store();
         ASSERT_TRUE(store->recover());
         ASSERT_EQ(store->append_execution(fill(9003, 3)), hy::LedgerAppendResult::Applied);
-        ASSERT_EQ(store->rotate_epoch(kNoLiveOrders), hy::RotationResult::Rotated);
+        ASSERT_EQ(store->rotate_epoch(kNoLiveOrders, kNow), hy::RotationResult::Rotated);
     }
     std::filesystem::remove(seed_file(1));
     {
@@ -394,7 +465,7 @@ TEST_F(EpochRotationTest, AnUncommittedSeedTemporaryIsRemovedAndTheEpochRecovers
 TEST_F(EpochRotationTest, AWalBelongsToExactlyOneEpoch) {
     {
         auto store = store_with_orders(2);
-        ASSERT_EQ(store->rotate_epoch(kNoLiveOrders), hy::RotationResult::Rotated);
+        ASSERT_EQ(store->rotate_epoch(kNoLiveOrders, kNow), hy::RotationResult::Rotated);
         ASSERT_EQ(store->append_execution(fill(9003, 3)), hy::LedgerAppendResult::Applied);
         ASSERT_EQ(store->append_execution(fill(9004, 4)), hy::LedgerAppendResult::Applied);
     }
@@ -414,10 +485,11 @@ TEST(SpotLedgerProjectionSeed, ASeedStartsOnlyAnEmptyProjectionAndMalformedSeeds
     ASSERT_EQ(source.apply(fill(9002, 2)), hy::LedgerApplyResult::Applied);
     hy::SpotLedgerProjection::ProjectionSeed seed{};
     const std::int64_t live[] = {9002};
-    ASSERT_TRUE(source.export_seed(live, seed));
+    ASSERT_TRUE(source.export_seed(live, kNow, hy::kLedgerDefaultFenceRetentionMs, seed));
     EXPECT_EQ(seed.order_count, 1u);
     EXPECT_EQ(seed.fence_count, 1u);
-    EXPECT_EQ(seed.fences[0], 9001);
+    EXPECT_EQ(seed.fences[0].exchange_order_id, 9001);
+    EXPECT_EQ(seed.fences[0].retired_at_ms, kNow);
 
     EXPECT_FALSE(source.load_seed(seed)) << "a projection that already holds events is not empty";
     hy::SpotLedgerProjection target;
@@ -433,7 +505,7 @@ TEST(SpotLedgerProjectionSeed, ASeedStartsOnlyAnEmptyProjectionAndMalformedSeeds
     duplicate_fence.fence_count = 2;
     EXPECT_FALSE(hy::SpotLedgerProjection{}.load_seed(duplicate_fence));
     auto fenced_live_order = seed;
-    fenced_live_order.fences[1] = 9002;
+    fenced_live_order.fences[1] = {9002, kNow};
     fenced_live_order.fence_count = 2;
     EXPECT_FALSE(hy::SpotLedgerProjection{}.load_seed(fenced_live_order));
     auto repeated_asset = seed;
@@ -443,18 +515,55 @@ TEST(SpotLedgerProjectionSeed, ASeedStartsOnlyAnEmptyProjectionAndMalformedSeeds
     std::memcpy(bad_asset_name.assets[0].asset, "btc", 4);
     EXPECT_FALSE(hy::SpotLedgerProjection{}.load_seed(bad_asset_name));
     auto non_positive_fence = seed;
-    non_positive_fence.fences[0] = 0;
+    non_positive_fence.fences[0].exchange_order_id = 0;
     EXPECT_FALSE(hy::SpotLedgerProjection{}.load_seed(non_positive_fence));
+    auto no_retirement_time = seed;
+    no_retirement_time.fences[0].retired_at_ms = 0;
+    EXPECT_FALSE(hy::SpotLedgerProjection{}.load_seed(no_retirement_time));
 }
 
 TEST(SpotLedgerProjectionSeed, FencesAreInTheStateHash) {
     hy::SpotLedgerProjection a;
     hy::SpotLedgerProjection b;
     hy::SpotLedgerProjection::ProjectionSeed with_fence{};
-    with_fence.fences[0] = 9001;
+    with_fence.fences[0] = {9001, kNow};
     with_fence.fence_count = 1;
     ASSERT_TRUE(b.load_seed(with_fence));
     EXPECT_NE(a.state_hash(), b.state_hash());
+
+    hy::SpotLedgerProjection later;
+    auto later_fence = with_fence;
+    later_fence.fences[0].retired_at_ms = kNow + 1;
+    ASSERT_TRUE(later.load_seed(later_fence));
+    EXPECT_NE(b.state_hash(), later.state_hash()) << "the retirement time is part of the state, so a checkpoint cannot lose it";
+}
+
+TEST(SpotLedgerProjectionSeed, ExportDropsFencesAtOrBeyondTheRetentionAndRefusesNonsenseArguments) {
+    hy::SpotLedgerProjection::ProjectionSeed seed{};
+    seed.fences[0] = {9001, 1'000};
+    seed.fences[1] = {9002, 2'000};
+    seed.fences[2] = {9003, 3'000};
+    seed.fence_count = 3;
+    hy::SpotLedgerProjection projection;
+    ASSERT_TRUE(projection.load_seed(seed));
+    const std::span<const std::int64_t> none;
+    hy::SpotLedgerProjection::ProjectionSeed out{};
+
+    ASSERT_TRUE(projection.export_seed(none, 3'500, 1'500, out));  // cutoff 2000: older than that, or exactly that, goes
+    ASSERT_EQ(out.fence_count, 1u);
+    EXPECT_EQ(out.fences[0].exchange_order_id, 9003);
+    ASSERT_TRUE(projection.export_seed(none, 3'000, 1'001, out));  // cutoff 1999: 2000 is still inside
+    EXPECT_EQ(out.fence_count, 2u);
+    ASSERT_TRUE(projection.export_seed(none, 3'000, 1'000, out));  // cutoff 2000: exactly the retention is already out
+    EXPECT_EQ(out.fence_count, 1u);
+    ASSERT_TRUE(projection.export_seed(none, 3'000, 10'000'000, out));  // a retention longer than the clock has run keeps everything
+    EXPECT_EQ(out.fence_count, 3u);
+
+    out = {};
+    EXPECT_FALSE(projection.export_seed(none, 0, 1'000, out));
+    EXPECT_FALSE(projection.export_seed(none, -5, 1'000, out));
+    EXPECT_FALSE(projection.export_seed(none, 3'000, -1, out));
+    EXPECT_EQ(out.fence_count, 0u) << "a refused export writes nothing";
 }
 
 }  // namespace

@@ -51,12 +51,13 @@ inline constexpr char kSpotLedgerSeedMagic[] = "HYLSED01";
 inline constexpr std::uint64_t kLedgerMaxEpochs = 1024;
 inline constexpr std::size_t kSpotLedgerSeedAssetSlot = kLedgerAssetNameLen + sizeof(std::int64_t);
 inline constexpr std::size_t kSpotLedgerSeedOrderSlot = 8 + 4 + sizeof(ClientOrderId::id) + 8 + 8;
-// magic, version, environment, order count, reserved, fence count (2), reserved (2), account, store uuid (2), epoch, previous sequence, previous state hash,
-// previous WAL MAC, asset slots, order slots, fence slots, key id, MAC
+inline constexpr std::size_t kSpotLedgerSeedFenceSlot = 8 + 8;
+// magic, version (2: fence slots carry the retirement time), environment, order count, reserved, fence count (2), reserved (2), account, store uuid (2),
+// epoch, previous sequence, previous state hash, previous WAL MAC, asset slots, order slots, fence slots (order id, retired-at ms), key id, MAC
 inline constexpr std::size_t kSpotLedgerSeedSize = 8 + 1 + 1 + 1 + 1 + 2 + 2 + 8 + 8 + 8 + 8 + 8 + 8 + kMacLen +
                                                    kLedgerMaxAssets * kSpotLedgerSeedAssetSlot +
                                                    kLedgerMaxOrders * kSpotLedgerSeedOrderSlot +
-                                                   kLedgerMaxFences * sizeof(std::int64_t) + 4 + kMacLen;
+                                                   kLedgerMaxFences * kSpotLedgerSeedFenceSlot + 4 + kMacLen;
 
 struct DurableSpotLedgerConfig {
     std::string audit_log_path;
@@ -92,6 +93,7 @@ enum class RotationResult : std::uint8_t {
     EmptyEpoch,     // nothing was posted in this epoch: there is nothing to close
     NoOpening,      // carried balances only mean something against a recorded opening snapshot
     EpochLimit,     // kLedgerMaxEpochs epochs already
+    BadArguments,   // a non-positive now_ms or a negative retention
     FenceCapacity,  // the retired-order fences would not fit: the epoch is not rotated, never truncated
     WriteFailed,    // the seed or the new epoch's files could not be written; recover() decides where the store stands
     CrashInjected,
@@ -328,7 +330,11 @@ public:
     // snapshot is never consulted, so the one-way chain (execution -> WAL -> projection) is intact across the boundary. Nothing is deleted:
     // the closed epoch's files stay as they are. The commit point is the atomic write of the next epoch's seed; before it the store is still
     // in the old epoch, after it recover() finds the new one, and a store this call leaves unusable (status Degraded) is repaired by recover().
-    [[nodiscard]] RotationResult rotate_epoch(std::span<const std::int64_t> live_order_ids) noexcept {
+    // `now_ms` is the caller's clock (never read here, so a rotation is reproducible); it stamps the orders retired now, and fences older than
+    // `retention_ms` (default 7 days) are not carried into the new epoch.
+    [[nodiscard]] RotationResult rotate_epoch(std::span<const std::int64_t> live_order_ids, std::int64_t now_ms,
+                                              std::int64_t retention_ms = kLedgerDefaultFenceRetentionMs) noexcept {
+        if (now_ms <= 0 || retention_ms < 0) return RotationResult::BadArguments;
         if (status_ != DurableLedgerStatus::Ready || projected_sequence_ != wal_sequence_) return RotationResult::NotReady;
         if (wal_sequence_ == 0) return RotationResult::EmptyEpoch;
         OpeningRecord opening{};
@@ -340,7 +346,7 @@ public:
         seed.prev_sequence = wal_sequence_;
         seed.prev_state_hash = projection_.state_hash();
         seed.prev_wal_mac = wal_mac_;
-        if (!projection_.export_seed(live_order_ids, seed.projection)) return RotationResult::FenceCapacity;
+        if (!projection_.export_seed(live_order_ids, now_ms, retention_ms, seed.projection)) return RotationResult::FenceCapacity;
         const std::unique_ptr<std::array<std::byte, kSpotLedgerSeedSize>> bytes(new (std::nothrow) std::array<std::byte, kSpotLedgerSeedSize>{});
         if (!bytes || !encode_seed(seed, *bytes)) return RotationResult::WriteFailed;
         std::memcpy(seed.mac.data(), bytes->data() + kSpotLedgerSeedSize - kMacLen, kMacLen);
@@ -447,7 +453,7 @@ private:
         if (proj.order_count > kLedgerMaxOrders || proj.fence_count > kLedgerMaxFences) return false;
         auto* p = out.data();
         write_magic(p, kSpotLedgerSeedMagic);
-        detail::write_u8(p, 1);
+        detail::write_u8(p, 2);
         detail::write_u8(p, static_cast<std::uint8_t>(config_.environment));
         detail::write_u8(p, static_cast<std::uint8_t>(proj.order_count));
         detail::write_u8(p, 0);
@@ -473,7 +479,10 @@ private:
             detail::write_i64_le(p, o.cumulative_filled_qty_ticks);
             detail::write_i64_le(p, o.cumulative_quote_qty_ticks);
         }
-        for (const auto fence : proj.fences) detail::write_i64_le(p, fence);
+        for (const auto& fence : proj.fences) {
+            detail::write_i64_le(p, fence.exchange_order_id);
+            detail::write_i64_le(p, fence.retired_at_ms);
+        }
         detail::write_u32_le(p, config_.key_id);
         const auto mac = mac_for(std::span<const std::byte>(out.data(), out.size() - kMacLen));
         detail::write_bytes(p, mac.data(), mac.size());
@@ -507,7 +516,7 @@ private:
         candidate.prev_sequence = detail::read_u64_le(p);
         candidate.prev_state_hash = detail::read_u64_le(p);
         detail::read_bytes(p, candidate.prev_wal_mac.data(), candidate.prev_wal_mac.size());
-        if (version != 1 || environment != static_cast<std::uint8_t>(config_.environment) || reserved_a != 0 || reserved_b != 0 ||
+        if (version != 2 || environment != static_cast<std::uint8_t>(config_.environment) || reserved_a != 0 || reserved_b != 0 ||
             reserved_c != 0 || candidate.projection.order_count > kLedgerMaxOrders ||
             candidate.projection.fence_count > kLedgerMaxFences || account != config_.account_uid ||
             uuid_lo != config_.store_uuid_lo || uuid_hi != config_.store_uuid_hi || candidate.epoch != epoch) {
@@ -524,7 +533,10 @@ private:
             o.cumulative_filled_qty_ticks = detail::read_i64_le(p);
             o.cumulative_quote_qty_ticks = detail::read_i64_le(p);
         }
-        for (auto& fence : candidate.projection.fences) fence = detail::read_i64_le(p);
+        for (auto& fence : candidate.projection.fences) {
+            fence.exchange_order_id = detail::read_i64_le(p);
+            fence.retired_at_ms = detail::read_i64_le(p);
+        }
         if (detail::read_u32_le(p) != config_.key_id) return OpeningReadResult::Corrupt;
         const auto expected = mac_for(std::span<const std::byte>(raw.data(), raw.size() - kMacLen));
         std::array<std::byte, kMacLen> stored{};
