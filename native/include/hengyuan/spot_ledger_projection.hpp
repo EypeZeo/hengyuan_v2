@@ -29,6 +29,10 @@ inline constexpr std::size_t kLedgerMaxOrders = kMaxInFlight;
 inline constexpr std::size_t kLedgerMaxEvents = 4096;
 // Retired-order fences a projection may carry across epochs (see ProjectionSeed). An epoch that would need more is refused, never truncated.
 inline constexpr std::size_t kLedgerMaxFences = 256;
+// How long a fence is carried by default: 7 days (Owner decision, 2026-12-04). The exchange does not re-deliver the fills of an order days after it
+// closed (a reconnected stream does not replay; what was missed is recovered by REST reconciliation, whose window is minutes), so a fence older than this
+// has outlived anything it guards against. Past it, a redelivered first fill of that order would be treated as a new order's first fill.
+inline constexpr std::int64_t kLedgerDefaultFenceRetentionMs = 7LL * 24 * 60 * 60 * 1000;
 
 enum class LedgerTree : std::uint8_t { Trade = 1, NonTrade = 2 };
 
@@ -383,29 +387,40 @@ public:
         std::int64_t cumulative_filled_qty_ticks{0};
         std::int64_t cumulative_quote_qty_ticks{0};
     };
+    struct RetiredFence {
+        std::int64_t exchange_order_id{0};
+        std::int64_t retired_at_ms{0};  // the caller's clock at the rotation that retired the order; never read from a fill
+    };
     struct ProjectionSeed {
         std::array<AssetBalance, kLedgerMaxAssets> assets{};
         std::size_t order_count{0};
         std::array<OrderProgress, kLedgerMaxOrders> orders{};
         std::size_t fence_count{0};
-        std::array<std::int64_t, kLedgerMaxFences> fences{};
+        std::array<RetiredFence, kLedgerMaxFences> fences{};
     };
 
     [[nodiscard]] std::size_t fence_count() const noexcept { return fence_count_; }
     [[nodiscard]] bool is_fenced(std::int64_t exchange_order_id) const noexcept {
         for (std::size_t i = 0; i < fence_count_; ++i) {
-            if (fences_[i] == exchange_order_id) return true;
+            if (fences_[i].exchange_order_id == exchange_order_id) return true;
         }
         return false;
     }
 
     // The state the next epoch starts from. `live_order_ids` are the exchange order ids that may still receive fills; they keep
-    // their progress. Every other order of this epoch is fenced, on top of the fences already carried. False (nothing written to
-    // `out`) when the fences would not fit: the epoch is not rotated, never truncated.
-    [[nodiscard]] bool export_seed(std::span<const std::int64_t> live_order_ids, ProjectionSeed& out) const noexcept {
+    // their progress. Every other order of this epoch is fenced, retired at `now_ms`, on top of the fences already carried. A carried
+    // fence lives for strictly less than `retention_ms`: one retired at or before now_ms - retention_ms is dropped here, which frees room under
+    // kLedgerMaxFences. False (nothing written to `out`) for a non-positive `now_ms`, a negative `retention_ms`, or when the fences that
+    // remain would not fit: the epoch is not rotated, never truncated.
+    [[nodiscard]] bool export_seed(std::span<const std::int64_t> live_order_ids, std::int64_t now_ms, std::int64_t retention_ms,
+                                   ProjectionSeed& out) const noexcept {
+        if (now_ms <= 0 || retention_ms < 0) return false;
+        const std::int64_t cutoff = now_ms - retention_ms;  // both non-negative: no overflow
         ProjectionSeed seed{};
         seed.assets = assets_;
-        for (std::size_t i = 0; i < fence_count_; ++i) seed.fences[seed.fence_count++] = fences_[i];
+        for (std::size_t i = 0; i < fence_count_; ++i) {
+            if (fences_[i].retired_at_ms > cutoff) seed.fences[seed.fence_count++] = fences_[i];
+        }
         for (std::size_t i = 0; i < order_count_; ++i) {
             const auto& order = orders_[i];
             if (std::find(live_order_ids.begin(), live_order_ids.end(), order.exchange_order_id) != live_order_ids.end()) {
@@ -413,7 +428,7 @@ public:
                 continue;
             }
             if (seed.fence_count >= kLedgerMaxFences) return false;
-            seed.fences[seed.fence_count++] = order.exchange_order_id;
+            seed.fences[seed.fence_count++] = RetiredFence{order.exchange_order_id, now_ms};
         }
         out = seed;
         return true;
@@ -444,10 +459,10 @@ public:
             }
         }
         for (std::size_t i = 0; i < seed.fence_count; ++i) {
-            const auto id = seed.fences[i];
-            if (id <= 0) return false;
+            const auto id = seed.fences[i].exchange_order_id;
+            if (id <= 0 || seed.fences[i].retired_at_ms <= 0) return false;
             for (std::size_t j = 0; j < i; ++j) {
-                if (seed.fences[j] == id) return false;
+                if (seed.fences[j].exchange_order_id == id) return false;
             }
             for (std::size_t j = 0; j < seed.order_count; ++j) {
                 if (seed.orders[j].exchange_order_id == id) return false;
@@ -478,7 +493,10 @@ public:
             h = ledger_hash_u64(h, std::bit_cast<std::uint64_t>(asset.balance_ticks));
         }
         h = ledger_hash_u64(h, fence_count_);
-        for (std::size_t i = 0; i < fence_count_; ++i) h = ledger_hash_u64(h, std::bit_cast<std::uint64_t>(fences_[i]));
+        for (std::size_t i = 0; i < fence_count_; ++i) {
+            h = ledger_hash_u64(h, std::bit_cast<std::uint64_t>(fences_[i].exchange_order_id));
+            h = ledger_hash_u64(h, std::bit_cast<std::uint64_t>(fences_[i].retired_at_ms));
+        }
         return h;
     }
 
@@ -540,7 +558,7 @@ private:
     std::array<OrderProgress, kLedgerMaxOrders> orders_{};
     std::size_t order_count_{0};
     std::array<AssetBalance, kLedgerMaxAssets> assets_{};
-    std::array<std::int64_t, kLedgerMaxFences> fences_{};
+    std::array<RetiredFence, kLedgerMaxFences> fences_{};
     std::size_t fence_count_{0};
 };
 
