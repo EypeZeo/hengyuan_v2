@@ -10,6 +10,10 @@
 //     report drained earlier in the same tick is simply part of the closed epoch, and a live order carries its progress across;
 //   * the orders that keep their progress are those the OrderFillContext still tracks -- the only orders a fill can be converted for after a
 //     restart (an order outside the table has no scales to post with). Every other order of the epoch is retired and fenced;
+//   * only when startup recovery registered EVERY recovered order (RecoveryApplyResult::ok()). recovery_applied() only says recovery was attempted:
+//     apply_recovery() stops at the first order it cannot register (no trading rules for its symbol, a full table), and the orders after it are
+//     then missing from the table even though they may still be filling. A rotation would retire them -- a durable fence -- and a restart with the
+//     rules fixed would refuse their next valid fill. So an incomplete recovery defers the rotation to the next start;
 //   * if a tracked order has no exchange order id yet, the ledger cannot say whether it is one of its own, so the rotation is deferred to the next
 //     start rather than guessed: retiring an order that is still filling would make the ledger refuse its fills;
 //   * a rotation that was due and did not happen for any other reason is a failure the caller must treat as fatal: the ledger is close to full and
@@ -39,7 +43,8 @@ inline constexpr std::size_t kLedgerRotationOrderThreshold = kLedgerMaxOrders / 
 enum class StartupRotationOutcome : std::uint8_t {
     NotDue,                // capacity is not short: nothing to do
     Rotated,               // the epoch was closed and the next one started
-    DeferredUnknownOrder,  // a tracked order has no exchange order id yet: not rotated this start
+    DeferredRecoveryIncomplete,  // startup recovery did not register every recovered order: not rotated this start
+    DeferredUnknownOrder,        // a tracked order has no exchange order id yet: not rotated this start
     Failed,                // due, and not done (see result): the caller must not go on
 };
 
@@ -58,14 +63,19 @@ struct StartupRotationReport {
 }
 
 // `now_ms` is wall-clock milliseconds (reconcile_wall_now_ms()); a non-positive value is a Failed rotation, never a skipped one, once it is due.
+// `recovery_complete` is the pipeline's recovery_result().ok(): every recovered order is in `fill_context`.
 [[nodiscard]] inline StartupRotationReport rotate_spot_ledger_at_startup(DurableSpotLedgerStore& store, const OrderFillContext& fill_context,
-                                                                       std::int64_t now_ms) noexcept {
+                                                                       std::int64_t now_ms, bool recovery_complete) noexcept {
     StartupRotationReport report{};
     report.events_before = store.projection().event_count();
     report.orders_before = store.projection().order_count();
     report.epoch_after = store.epoch();
     report.fences_after = store.projection().fence_count();
     if (!spot_ledger_rotation_due(store.projection())) return report;
+    if (!recovery_complete) {
+        report.outcome = StartupRotationOutcome::DeferredRecoveryIncomplete;
+        return report;
+    }
 
     std::array<std::int64_t, kMaxInFlight> live{};
     std::size_t live_count = 0;
