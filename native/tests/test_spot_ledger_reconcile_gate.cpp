@@ -1,0 +1,309 @@
+// SPDX-License-Identifier: proprietary
+// LEDGER-01: the ledger-versus-exchange balance gate (spot_ledger_reconcile_gate.hpp). What these tests pin: the gate starts closed, the baseline
+// snapshot opens it, a consistent snapshot after fills keeps it open, any difference closes it, a later consistent snapshot opens it again while a
+// difference that stays (a deposit) keeps it closed, nothing is compared while an order is in flight or twice for one snapshot, an unhealthy ledger
+// closes it at once, one quantum of difference is tolerated and two are not, and the harness asks the gate before it lets an order out.
+#include <gtest/gtest.h>
+#include <hengyuan/durable_spot_ledger.hpp>
+#include <hengyuan/spot_ledger_reconcile_gate.hpp>
+#include <hengyuan/spot_ledger_reconciler.hpp>
+
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <memory>
+#include <string>
+#include <vector>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
+
+namespace {
+
+constexpr std::int64_t kOne = 100'000'000;
+
+std::uint64_t process_id() {
+#ifdef _WIN32
+    return GetCurrentProcessId();
+#else
+    return static_cast<std::uint64_t>(::getpid());
+#endif
+}
+
+// One buy fill: +1 BTC, -100 USDT, -100 ticks of BNB commission (the same figures as the other ledger tests).
+hy::CanonicalSpotExecution fill(std::int64_t order_id, std::int64_t trade_id, std::int64_t fills_so_far = 1) {
+    hy::CanonicalSpotExecution e{};
+    e.event_time_ms = 1'700'000'000'000 + trade_id;
+    e.trade_id = trade_id;
+    e.exchange_order_id = order_id;
+    e.side = hy::OrderSide::Buy;
+    e.price_scale = 2;
+    e.qty_scale = 3;
+    e.quote_scale = 4;
+    e.commission_scale = 8;
+    e.last_price_ticks = 10'000;
+    e.last_fill_qty_ticks = 1'000;
+    e.cumulative_filled_qty_ticks = 1'000 * fills_so_far;
+    e.last_quote_qty_ticks = 1'000'000;
+    e.cumulative_quote_qty_ticks = 1'000'000 * fills_so_far;
+    e.commission_ticks = 100;
+    e.client_order_id = hy::make_client_order_id(1'700'000'000'000, static_cast<std::uint32_t>(order_id % 60'000), 0);
+    std::memcpy(e.symbol, "BTCUSDT", 8);
+    std::memcpy(e.base_asset, "BTC", 4);
+    std::memcpy(e.quote_asset, "USDT", 5);
+    std::memcpy(e.commission_asset, "BNB", 4);
+    return e;
+}
+
+hy::AccountSnapshot snapshot(std::int64_t stamp_ms, std::int64_t usdt, std::int64_t btc, std::int64_t bnb_free) {
+    std::vector<hy::AssetBalanceInput> assets{{"USDT", usdt}, {"BNB", bnb_free, 5}};
+    if (btc != 0) assets.push_back({"BTC", btc});
+    hy::AccountSnapshot out{};
+    EXPECT_EQ(hy::make_account_snapshot(stamp_ms, true, assets, out), hy::AccountSnapshotError::None);
+    return out;
+}
+
+hy::AccountSnapshot opening() { return snapshot(1'000, 10'000 * kOne, 0, kOne); }
+// What the exchange shows after `fills` single fills of the figures above.
+hy::AccountSnapshot after_fills(std::int64_t stamp_ms, int fills) {
+    return snapshot(stamp_ms, 10'000 * kOne - 100 * kOne * fills, kOne * fills, kOne - 100 * fills);
+}
+
+class ReconcileGateTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        static std::atomic<std::uint64_t> sequence{0};
+        directory_ = std::filesystem::temp_directory_path() /
+                     ("hy-spot-gate-" + std::to_string(process_id()) + "-" + std::to_string(++sequence));
+        std::filesystem::create_directories(directory_);
+        std::array<std::byte, hy::kKekSize> kek{};
+        for (std::size_t i = 0; i < kek.size(); ++i) kek[i] = static_cast<std::byte>(0x20 + i);
+        keys_ = std::make_unique<hy::KeyRing>(kek);
+        std::array<std::byte, hy::kKeyBlockSize> key{};
+        for (std::size_t i = 0; i < key.size(); ++i) key[i] = static_cast<std::byte>(0x41 + i);
+        hy::WrappedKeyRecord wrapped{};
+        ASSERT_EQ(keys_->add_key(1, key, wrapped), hy::KeyRingAddStatus::Ok);
+    }
+    void TearDown() override {
+        keys_.reset();
+        std::error_code ec;
+        std::filesystem::remove_all(directory_, ec);
+    }
+    std::unique_ptr<hy::DurableSpotLedgerStore> make_store(bool with_opening = true, const char* name = "audit.log") const {
+        auto store = std::make_unique<hy::DurableSpotLedgerStore>(
+            hy::DurableSpotLedgerConfig{(directory_ / name).string(), hy::StoreEnvironment::Testnet, 42, 11, 31, 1}, *keys_);
+        EXPECT_TRUE(store->recover());
+        if (with_opening) {
+            EXPECT_EQ(store->record_opening_snapshot(opening()), hy::OpeningRecordResult::Recorded);
+        }
+        return store;
+    }
+
+    std::filesystem::path directory_;
+    std::unique_ptr<hy::KeyRing> keys_;
+};
+
+TEST_F(ReconcileGateTest, ItStartsClosedAndStaysClosedUntilThereIsASnapshot) {
+    auto store = make_store();
+    hy::SpotLedgerReconcileGate gate;
+    EXPECT_TRUE(gate.blocks_risk_increase());
+    EXPECT_EQ(gate.state(), hy::ReconcileGateState::Unverified);
+    EXPECT_FALSE(gate.update(*store, nullptr, true, true));
+    EXPECT_TRUE(gate.blocks_risk_increase());
+    EXPECT_EQ(gate.comparisons(), 0u);
+}
+
+TEST_F(ReconcileGateTest, TheBaselineSnapshotWithAnEmptyLedgerOpensIt) {
+    auto store = make_store();
+    hy::SpotLedgerReconcileGate gate;
+    const auto current = opening();  // the very snapshot the baseline was taken from
+    EXPECT_TRUE(gate.update(*store, &current, true, true));
+    EXPECT_FALSE(gate.blocks_risk_increase());
+    EXPECT_EQ(gate.state(), hy::ReconcileGateState::Verified);
+    EXPECT_EQ(gate.reason(), hy::ReconcileGateReason::None);
+}
+
+TEST_F(ReconcileGateTest, ASnapshotThatMatchesTheLedgerKeepsItOpenAndOneThatDoesNotClosesIt) {
+    auto store = make_store();
+    hy::SpotLedgerReconcileGate gate;
+    const auto baseline = opening();
+    ASSERT_TRUE(gate.update(*store, &baseline, true, true));
+    ASSERT_EQ(store->append_execution(fill(9001, 1)), hy::LedgerAppendResult::Applied);
+
+    const auto good = after_fills(2'000, 1);
+    EXPECT_FALSE(gate.update(*store, &good, true, true)) << "already Verified: no change to report";
+    EXPECT_FALSE(gate.blocks_risk_increase());
+    EXPECT_EQ(gate.last_differences(), 0u);
+
+    ASSERT_EQ(store->append_execution(fill(9002, 2)), hy::LedgerAppendResult::Applied);
+    const auto missing = after_fills(3'000, 1);  // the second fill never reached the balances
+    EXPECT_TRUE(gate.update(*store, &missing, true, true));
+    EXPECT_TRUE(gate.blocks_risk_increase());
+    EXPECT_EQ(gate.state(), hy::ReconcileGateState::Blocked);
+    EXPECT_EQ(gate.reason(), hy::ReconcileGateReason::BalanceMismatch);
+    EXPECT_GT(gate.last_differences(), 0u);
+}
+
+TEST_F(ReconcileGateTest, ALaterConsistentSnapshotOpensItAgainButADepositKeepsItClosed) {
+    auto store = make_store();
+    hy::SpotLedgerReconcileGate gate;
+    const auto baseline = opening();
+    ASSERT_TRUE(gate.update(*store, &baseline, true, true));
+    ASSERT_EQ(store->append_execution(fill(9001, 1)), hy::LedgerAppendResult::Applied);
+
+    // the fill is in the ledger, the balances have not moved yet
+    const auto lagging_later = snapshot(1'500, 10'000 * kOne, 0, kOne);
+    EXPECT_TRUE(gate.update(*store, &lagging_later, true, true));
+    ASSERT_TRUE(gate.blocks_risk_increase());
+
+    const auto caught_up = after_fills(2'000, 1);
+    EXPECT_TRUE(gate.update(*store, &caught_up, true, true));
+    EXPECT_FALSE(gate.blocks_risk_increase());
+
+    // A deposit changes a balance the ledger knows nothing about: every later snapshot differs, and the gate stays closed.
+    const auto deposited = snapshot(3'000, 10'000 * kOne - 100 * kOne + 50 * kOne, kOne, kOne - 100);
+    EXPECT_TRUE(gate.update(*store, &deposited, true, true));
+    EXPECT_TRUE(gate.blocks_risk_increase());
+    const auto deposited_later = snapshot(4'000, 10'000 * kOne - 100 * kOne + 50 * kOne, kOne, kOne - 100);
+    EXPECT_FALSE(gate.update(*store, &deposited_later, true, true)) << "still the same verdict";
+    EXPECT_TRUE(gate.blocks_risk_increase());
+    EXPECT_EQ(gate.comparisons(), 5u);
+}
+
+TEST_F(ReconcileGateTest, NothingIsComparedWhileAnOrderIsInFlightAndThePreviousVerdictStands) {
+    auto store = make_store();
+    hy::SpotLedgerReconcileGate gate;
+    const auto baseline = opening();
+    ASSERT_TRUE(gate.update(*store, &baseline, true, true));
+    ASSERT_EQ(store->append_execution(fill(9001, 1)), hy::LedgerAppendResult::Applied);
+
+    const auto lagging = snapshot(2'000, 10'000 * kOne, 0, kOne);  // would be a mismatch
+    EXPECT_FALSE(gate.update(*store, &lagging, true, false));
+    EXPECT_FALSE(gate.blocks_risk_increase()) << "the last comparison was consistent";
+    EXPECT_EQ(gate.comparisons(), 1u);
+
+    EXPECT_TRUE(gate.update(*store, &lagging, true, true)) << "the same snapshot is compared once the order is gone";
+    EXPECT_TRUE(gate.blocks_risk_increase());
+    EXPECT_EQ(gate.comparisons(), 2u);
+}
+
+TEST_F(ReconcileGateTest, AGateThatIsStillUnverifiedStaysClosedWhileAnOrderIsInFlight) {
+    auto store = make_store();
+    hy::SpotLedgerReconcileGate gate;
+    const auto baseline = opening();
+    EXPECT_FALSE(gate.update(*store, &baseline, true, false));
+    EXPECT_TRUE(gate.blocks_risk_increase());
+    EXPECT_EQ(gate.comparisons(), 0u);
+}
+
+TEST_F(ReconcileGateTest, OneSnapshotIsComparedOnce) {
+    auto store = make_store();
+    hy::SpotLedgerReconcileGate gate;
+    const auto baseline = opening();
+    ASSERT_TRUE(gate.update(*store, &baseline, true, true));
+    ASSERT_EQ(store->append_execution(fill(9001, 1)), hy::LedgerAppendResult::Applied);
+    const auto good = after_fills(2'000, 1);
+    (void)gate.update(*store, &good, true, true);
+    const auto count = gate.comparisons();
+    for (int i = 0; i < 5; ++i) (void)gate.update(*store, &good, true, true);
+    EXPECT_EQ(gate.comparisons(), count);
+}
+
+TEST_F(ReconcileGateTest, AnUnhealthyLedgerClosesItAtOnce) {
+    auto store = make_store();
+    hy::SpotLedgerReconcileGate gate;
+    const auto baseline = opening();
+    ASSERT_TRUE(gate.update(*store, &baseline, true, true));
+    ASSERT_FALSE(gate.blocks_risk_increase());
+    EXPECT_TRUE(gate.update(*store, &baseline, false, false)) << "even with an order in flight";
+    EXPECT_TRUE(gate.blocks_risk_increase());
+    EXPECT_EQ(gate.reason(), hy::ReconcileGateReason::LedgerUnhealthy);
+}
+
+TEST_F(ReconcileGateTest, AnOpeningSnapshotThatCannotBeReadClosesItAndANewOneOpensItLater) {
+    auto store = make_store(false);
+    hy::SpotLedgerReconcileGate gate;
+    const auto baseline = opening();
+    EXPECT_TRUE(gate.update(*store, &baseline, true, true));
+    EXPECT_EQ(gate.state(), hy::ReconcileGateState::Blocked);
+    EXPECT_EQ(gate.reason(), hy::ReconcileGateReason::OpeningUnreadable);
+    ASSERT_EQ(store->record_opening_snapshot(opening()), hy::OpeningRecordResult::Recorded);
+    EXPECT_TRUE(gate.update(*store, &baseline, true, true));
+    EXPECT_FALSE(gate.blocks_risk_increase());
+}
+
+TEST_F(ReconcileGateTest, OneQuantumOfDifferenceIsToleratedAndTwoAreNot) {
+    int n = 0;
+    for (const std::int64_t off : {std::int64_t{0}, std::int64_t{1}, std::int64_t{-1}, std::int64_t{2}, std::int64_t{-2}}) {
+        const std::string name = "audit-" + std::to_string(++n) + ".log";
+        auto store = make_store(true, name.c_str());
+        hy::SpotLedgerReconcileGate gate;
+        const auto baseline = opening();
+        ASSERT_TRUE(gate.update(*store, &baseline, true, true));
+        ASSERT_EQ(store->append_execution(fill(9001, 1)), hy::LedgerAppendResult::Applied);
+        const auto offset_snapshot = snapshot(2'000, 10'000 * kOne - 100 * kOne, kOne + off, kOne - 100);
+        (void)gate.update(*store, &offset_snapshot, true, true);
+        EXPECT_EQ(gate.blocks_risk_increase(), off > 1 || off < -1) << "off by " << off;
+    }
+}
+
+// A completed order has no lifecycle record (the tracker releases it), so the order side of the full reconciler would call it unknown; the
+// balances-only entry the gate uses does not look at orders at all.
+TEST_F(ReconcileGateTest, TheBalancesOnlyComparisonLeavesTheOrderSideOut) {
+    auto store = make_store();
+    ASSERT_EQ(store->append_execution(fill(9001, 1)), hy::LedgerAppendResult::Applied);
+    const auto base = opening();
+    const auto current = after_fills(2'000, 1);
+    const auto full = hy::reconcile_spot_ledger({store->projection(), {}, base, current, 0});
+    EXPECT_FALSE(full.consistent()) << "the order is unknown to an empty lifecycle view";
+    const auto balances = hy::reconcile_spot_ledger_balances(store->projection(), base, current, 0);
+    EXPECT_TRUE(balances.consistent());
+    EXPECT_EQ(balances.ledger_state_hash, store->projection().state_hash());
+    EXPECT_EQ(balances.ledger_event_count, store->projection().event_count());
+}
+
+// The harness is the only user. The decision above is tested in isolation; this pins that the harness asks the gate every loop before the
+// reconcile tick, and lets no scope order out while it is closed. A textual guard, like the other source guards of this repo.
+TEST(ReconcileGateWiring, TheHarnessUpdatesTheGateEveryLoopAndOrdersWaitForIt) {
+    const std::filesystem::path path = std::filesystem::path(HY_NATIVE_SOURCE_DIR) / "src" / "live_submit_preflight_harness.cpp";
+    std::ifstream in(path, std::ios::binary);
+    ASSERT_TRUE(in.good()) << path.string();
+    const std::string src{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+
+    const std::string update = "spot_ledger_reconcile_gate.update(";
+    const auto at = src.find(update);
+    ASSERT_NE(at, std::string::npos);
+    EXPECT_EQ(src.find(update, at + 1), std::string::npos) << "exactly one update site";
+    const std::string before = src.substr(at > 300 ? at - 300 : 0, at > 300 ? 300 : at);
+    const std::string after = src.substr(at, 600);
+    EXPECT_NE(before.find("spot_ledger_opening_ready"), std::string::npos) << "only once the baseline exists";
+    EXPECT_NE(after.find("spot_ledger_feeder->healthy()"), std::string::npos);
+    EXPECT_NE(after.find("tracker().count() == 0"), std::string::npos) << "compare at a quiet point only";
+    EXPECT_NE(after.find("holder().view()"), std::string::npos) << "against the authoritative snapshot";
+    const auto tick = src.find("private_pipeline->reconcile_tick(", at);
+    ASSERT_NE(tick, std::string::npos);
+    EXPECT_LT(tick - at, 900u) << "before the reconcile tick of the same loop pass";
+
+    const std::string guard = "spot_ledger_reconcile_gate.blocks_risk_increase()";
+    const auto g = src.find(guard);
+    ASSERT_NE(g, std::string::npos);
+    EXPECT_EQ(src.find(guard, g + 1), std::string::npos) << "exactly one order gate";
+    const std::string around = src.substr(g > 200 ? g - 200 : 0, 600);
+    EXPECT_NE(around.find("spot_ledger_opening_ready"), std::string::npos);
+    EXPECT_NE(around.find("recovery().state() == RunState::Ready"), std::string::npos) << "in the same condition that lets service_order run";
+}
+
+}  // namespace

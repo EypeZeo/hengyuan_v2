@@ -115,6 +115,41 @@ inline void recon_check_asset(LedgerReconciliationReport& report, const LedgerRe
     if (!within) recon_add(report, LedgerDiscrepancyKind::BalanceMismatch, asset, expected, current);
 }
 
+// The balance half of the comparison: current_total == opening_total + ledger_delta per asset, plus the baseline and snapshot-order checks.
+inline void recon_balances(LedgerReconciliationReport& report, const LedgerReconcileInput& in) noexcept {
+    const bool have_opening = in.opening.timestamp_ms() > 0;
+    const bool have_current = in.current.timestamp_ms() > 0;
+    if (!have_opening) detail::recon_add(report, LedgerDiscrepancyKind::BaselineMissing, "", 0, 0);
+    if (!have_current) detail::recon_add(report, LedgerDiscrepancyKind::SnapshotMissing, "", 0, 0);
+    if (have_opening && have_current && in.current.timestamp_ms() <= in.opening.timestamp_ms()) {
+        detail::recon_add(report, LedgerDiscrepancyKind::SnapshotNotNewer, "", in.opening.timestamp_ms(),
+                          in.current.timestamp_ms());
+    } else if (have_opening && have_current) {
+        report.balances_checked = true;
+        const std::int64_t tolerance = in.tolerance_ticks > 0 ? in.tolerance_ticks : 0;
+        SpotLedgerProjection::AssetView ledger_asset{};
+        // Each asset once: the ledger's, then opening-only ones, then current-only ones.
+        for (std::size_t i = 0; in.ledger.asset_at(i, ledger_asset); ++i) {
+            detail::recon_check_asset(report, in, ledger_asset.asset, ledger_asset.balance_ticks, tolerance);
+        }
+        const auto in_ledger = [&](std::string_view name) {
+            SpotLedgerProjection::AssetView view{};
+            for (std::size_t i = 0; in.ledger.asset_at(i, view); ++i) {
+                if (view.asset == name) return true;
+            }
+            return false;
+        };
+        for (const auto& balance : in.opening.assets()) {
+            if (!in_ledger(balance.asset_name())) detail::recon_check_asset(report, in, balance.asset_name(), 0, tolerance);
+        }
+        for (const auto& balance : in.current.assets()) {
+            if (!in_ledger(balance.asset_name()) && in.opening.find(balance.asset_name()) == nullptr) {
+                detail::recon_check_asset(report, in, balance.asset_name(), 0, tolerance);
+            }
+        }
+    }
+}
+
 }  // namespace detail
 
 [[nodiscard]] inline LedgerReconciliationReport reconcile_spot_ledger(const LedgerReconcileInput& in) noexcept {
@@ -169,37 +204,20 @@ inline void recon_check_asset(LedgerReconciliationReport& report, const LedgerRe
     }
 
     // --- balances ---
-    const bool have_opening = in.opening.timestamp_ms() > 0;
-    const bool have_current = in.current.timestamp_ms() > 0;
-    if (!have_opening) detail::recon_add(report, LedgerDiscrepancyKind::BaselineMissing, "", 0, 0);
-    if (!have_current) detail::recon_add(report, LedgerDiscrepancyKind::SnapshotMissing, "", 0, 0);
-    if (have_opening && have_current && in.current.timestamp_ms() <= in.opening.timestamp_ms()) {
-        detail::recon_add(report, LedgerDiscrepancyKind::SnapshotNotNewer, "", in.opening.timestamp_ms(),
-                          in.current.timestamp_ms());
-    } else if (have_opening && have_current) {
-        report.balances_checked = true;
-        const std::int64_t tolerance = in.tolerance_ticks > 0 ? in.tolerance_ticks : 0;
-        SpotLedgerProjection::AssetView ledger_asset{};
-        // Each asset once: the ledger's, then opening-only ones, then current-only ones.
-        for (std::size_t i = 0; in.ledger.asset_at(i, ledger_asset); ++i) {
-            detail::recon_check_asset(report, in, ledger_asset.asset, ledger_asset.balance_ticks, tolerance);
-        }
-        const auto in_ledger = [&](std::string_view name) {
-            SpotLedgerProjection::AssetView view{};
-            for (std::size_t i = 0; in.ledger.asset_at(i, view); ++i) {
-                if (view.asset == name) return true;
-            }
-            return false;
-        };
-        for (const auto& balance : in.opening.assets()) {
-            if (!in_ledger(balance.asset_name())) detail::recon_check_asset(report, in, balance.asset_name(), 0, tolerance);
-        }
-        for (const auto& balance : in.current.assets()) {
-            if (!in_ledger(balance.asset_name()) && in.opening.find(balance.asset_name()) == nullptr) {
-                detail::recon_check_asset(report, in, balance.asset_name(), 0, tolerance);
-            }
-        }
-    }
+    detail::recon_balances(report, in);
+    return report;
+}
+
+// The balances half on its own, for a caller that has no complete order-lifecycle view (the order tracker keeps in-flight orders only, so every
+// completed order would read as OrderUnknownToLifecycle). Same rules, same report type; block_risk_increase() means what it does above.
+[[nodiscard]] inline LedgerReconciliationReport reconcile_spot_ledger_balances(const SpotLedgerProjection& ledger,
+                                                                             const AccountSnapshot& opening,
+                                                                             const AccountSnapshot& current,
+                                                                             std::int64_t tolerance_ticks) noexcept {
+    LedgerReconciliationReport report{};
+    report.ledger_state_hash = ledger.state_hash();
+    report.ledger_event_count = ledger.event_count();
+    detail::recon_balances(report, LedgerReconcileInput{ledger, {}, opening, current, tolerance_ticks});
     return report;
 }
 
