@@ -90,6 +90,7 @@
 #include <hengyuan/env_loader.hpp>
 #include <hengyuan/durable_kill_switch.hpp>
 #include <hengyuan/spot_ledger_feeder.hpp>
+#include <hengyuan/spot_ledger_reconcile_gate.hpp>
 #include <hengyuan/spot_ledger_startup_rotation.hpp>
 #include <hengyuan/feed_validity_gate.hpp>
 #include <hengyuan/holding_state_tracker.hpp>
@@ -374,6 +375,11 @@ const char* spot_ledger_rotation_outcome_name(StartupRotationOutcome outcome) no
         case StartupRotationOutcome::Failed: return "failed";
     }
     return "?";
+}
+
+void print_spot_ledger_reconcile_gate(const SpotLedgerReconcileGate& gate) {
+    std::printf("Spot ledger reconcile gate: %s (reason=%s comparisons=%" PRIu64 " differences=%zu)\n", reconcile_gate_state_name(gate.state()),
+                reconcile_gate_reason_name(gate.reason()), gate.comparisons(), gate.last_differences());
 }
 
 void print_spot_ledger_rotation(const StartupRotationReport& report) {
@@ -1300,6 +1306,7 @@ int main(int argc, char* argv[]) {
     UserDataFillTap spot_ledger_tap{};
     bool spot_ledger_opening_ready = false;
     bool spot_ledger_rotation_checked = false;
+    SpotLedgerReconcileGate spot_ledger_reconcile_gate;
     if (spot_ledger_requested()) {
         SpotSymbolIdentity btcusdt{};
         if (!make_spot_symbol_identity(0, "BTCUSDT", "BTC", "USDT", btcusdt)) return 1;
@@ -1631,6 +1638,12 @@ int main(int argc, char* argv[]) {
                 break;
             }
         }
+        if (spot_ledger_store && spot_ledger_feeder && spot_ledger_opening_ready &&
+            spot_ledger_reconcile_gate.update(*spot_ledger_store,
+                                              private_pipeline->holder().has_snapshot() ? &private_pipeline->holder().view() : nullptr,
+                                              spot_ledger_feeder->healthy(), private_pipeline->tracker().count() == 0)) {
+            print_spot_ledger_reconcile_gate(spot_ledger_reconcile_gate);
+        }
         private_pipeline->reconcile_tick(reconcile_now, wall_now_ms);
         watch.poll(*private_pipeline, now_ms);
 
@@ -1721,7 +1734,7 @@ int main(int argc, char* argv[]) {
                     break;
                 }
                 const auto book = pipeline->depth_manager().book().top_of_book();
-                if (book && (!spot_ledger_store || spot_ledger_opening_ready) &&
+                if (book && (!spot_ledger_store || (spot_ledger_opening_ready && !spot_ledger_reconcile_gate.blocks_risk_increase())) &&
                     feed.validity == SupervisedFeedInvalidReason::None && pipeline->depth_manager().state() == DepthState::Tracking &&
                     private_pipeline->recovery().state() == RunState::Ready &&
                     private_pipeline->readiness().barrier().state() == BarrierState::Reconciled) {
@@ -1813,6 +1826,7 @@ int main(int argc, char* argv[]) {
 
     print_private_stream_report(*private_pipeline, ws_factory, account_fetcher, kill_switch, watch, probes);
     if (spot_ledger_feeder) {
+        print_spot_ledger_reconcile_gate(spot_ledger_reconcile_gate);
         print_spot_ledger_report(*spot_ledger_feeder, *spot_ledger_store, spot_ledger_opening_ready,
                                  private_pipeline->holder().view(), environment == StoreEnvironment::Testnet);
     }
