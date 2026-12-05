@@ -90,6 +90,7 @@
 #include <hengyuan/env_loader.hpp>
 #include <hengyuan/durable_kill_switch.hpp>
 #include <hengyuan/spot_ledger_feeder.hpp>
+#include <hengyuan/spot_ledger_startup_rotation.hpp>
 #include <hengyuan/feed_validity_gate.hpp>
 #include <hengyuan/holding_state_tracker.hpp>
 #include <hengyuan/live_submit_orchestrator.hpp>
@@ -362,6 +363,22 @@ void print_spot_ledger_report(const SpotLedgerFeeder& feeder, DurableSpotLedgerS
     AccountSnapshot opening{};
     if (store.opening_snapshot(opening) == OpeningReadResult::Ok) print_spot_ledger_snapshot("opening", opening);
     print_spot_ledger_snapshot("current", current);
+}
+
+const char* spot_ledger_rotation_outcome_name(StartupRotationOutcome outcome) noexcept {
+    switch (outcome) {
+        case StartupRotationOutcome::NotDue: return "not_due";
+        case StartupRotationOutcome::Rotated: return "rotated";
+        case StartupRotationOutcome::DeferredUnknownOrder: return "deferred_unknown_order_id";
+        case StartupRotationOutcome::Failed: return "failed";
+    }
+    return "?";
+}
+
+void print_spot_ledger_rotation(const StartupRotationReport& report) {
+    std::printf("Spot ledger rotation: %s (events=%zu orders=%zu live_orders=%zu epoch=%" PRIu64 " fences=%zu result=%d)\n",
+                spot_ledger_rotation_outcome_name(report.outcome), report.events_before, report.orders_before, report.live_orders,
+                report.epoch_after, report.fences_after, static_cast<int>(report.result));
 }
 
 bool restore_spot_ledger_opening(DurableSpotLedgerStore& store, bool& ready) {
@@ -1281,6 +1298,7 @@ int main(int argc, char* argv[]) {
     std::optional<SpotLedgerFeeder> spot_ledger_feeder;
     UserDataFillTap spot_ledger_tap{};
     bool spot_ledger_opening_ready = false;
+    bool spot_ledger_rotation_checked = false;
     if (spot_ledger_requested()) {
         SpotSymbolIdentity btcusdt{};
         if (!make_spot_symbol_identity(0, "BTCUSDT", "BTC", "USDT", btcusdt)) return 1;
@@ -1600,6 +1618,16 @@ int main(int argc, char* argv[]) {
                                     spot_ledger_opening_ready)) {
             exit_code = 2;
             break;
+        }
+        if (spot_ledger_store && spot_ledger_opening_ready && !spot_ledger_rotation_checked && private_pipeline->recovery_applied()) {
+            spot_ledger_rotation_checked = true;  // once per process, whatever the outcome
+            const auto rotation = rotate_spot_ledger_at_startup(*spot_ledger_store, fill_context, wall_now_ms);
+            print_spot_ledger_rotation(rotation);
+            if (rotation.outcome == StartupRotationOutcome::Failed) {
+                std::fputs("FATAL: the spot ledger is close to full and could not start a new epoch; refusing to continue.\n", stderr);
+                exit_code = 2;
+                break;
+            }
         }
         private_pipeline->reconcile_tick(reconcile_now, wall_now_ms);
         watch.poll(*private_pipeline, now_ms);

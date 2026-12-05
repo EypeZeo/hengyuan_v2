@@ -194,6 +194,16 @@ public:
 
     std::size_t count() const noexcept { return count_; }
 
+    // Read-only walk of the tracked orders, in slot order: fn(coid, entry). The table is unordered, so nothing may rely on the order; fn must not
+    // call track()/remove() on this table. Used where the set of orders that can still receive a fill is needed as a whole (the ledger's startup
+    // epoch rotation).
+    template <typename Fn>
+    void for_each(Fn&& fn) const {
+        for (std::size_t i = 0; i < count_; ++i) {
+            if (slots_[i].active) fn(std::string_view(slots_[i].coid), slots_[i].ctx);
+        }
+    }
+
 private:
     struct Slot {
         bool active{false};

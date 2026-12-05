@@ -444,6 +444,13 @@ if(HY_BUILD_TESTS)
     hengyuan_set_warnings(test_spot_ledger_epoch)
     gtest_discover_tests(test_spot_ledger_epoch)
 
+    add_executable(test_spot_ledger_startup_rotation tests/test_spot_ledger_startup_rotation.cpp)
+    target_link_libraries(test_spot_ledger_startup_rotation PRIVATE hengyuan_core GTest::gtest_main)
+    target_compile_definitions(test_spot_ledger_startup_rotation PRIVATE
+        HY_NATIVE_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+    hengyuan_set_warnings(test_spot_ledger_startup_rotation)
+    gtest_discover_tests(test_spot_ledger_startup_rotation)
+
     add_executable(test_risk_gate tests/test_risk_gate.cpp)
     target_link_libraries(test_risk_gate PRIVATE hengyuan_core GTest::gtest_main)
     hengyuan_set_warnings(test_risk_gate)
