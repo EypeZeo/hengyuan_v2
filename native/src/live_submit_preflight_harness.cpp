@@ -369,6 +369,7 @@ const char* spot_ledger_rotation_outcome_name(StartupRotationOutcome outcome) no
     switch (outcome) {
         case StartupRotationOutcome::NotDue: return "not_due";
         case StartupRotationOutcome::Rotated: return "rotated";
+        case StartupRotationOutcome::DeferredRecoveryIncomplete: return "deferred_recovery_incomplete";
         case StartupRotationOutcome::DeferredUnknownOrder: return "deferred_unknown_order_id";
         case StartupRotationOutcome::Failed: return "failed";
     }
@@ -1621,7 +1622,8 @@ int main(int argc, char* argv[]) {
         }
         if (spot_ledger_store && spot_ledger_opening_ready && !spot_ledger_rotation_checked && private_pipeline->recovery_applied()) {
             spot_ledger_rotation_checked = true;  // once per process, whatever the outcome
-            const auto rotation = rotate_spot_ledger_at_startup(*spot_ledger_store, fill_context, wall_now_ms);
+            const auto rotation = rotate_spot_ledger_at_startup(*spot_ledger_store, fill_context, wall_now_ms,
+                                                                private_pipeline->recovery_result().ok());
             print_spot_ledger_rotation(rotation);
             if (rotation.outcome == StartupRotationOutcome::Failed) {
                 std::fputs("FATAL: the spot ledger is close to full and could not start a new epoch; refusing to continue.\n", stderr);
