@@ -29,6 +29,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 namespace hy {
 
@@ -76,6 +77,12 @@ public:
     [[nodiscard]] ReconcileGateReason reason() const noexcept { return reason_; }
     [[nodiscard]] std::uint64_t comparisons() const noexcept { return comparisons_; }
     [[nodiscard]] std::size_t last_differences() const noexcept { return last_differences_; }
+    // The first difference of the last comparison, for the operator to read (meaningful when last_differences() > 0). A ledger asset the account
+    // scope does not carry (a commission paid in BNB when the scope is BTC and USDT) shows up here as that asset with actual 0.
+    [[nodiscard]] LedgerDiscrepancyKind first_kind() const noexcept { return first_kind_; }
+    [[nodiscard]] const char* first_subject() const noexcept { return first_subject_; }
+    [[nodiscard]] std::int64_t first_expected() const noexcept { return first_expected_; }
+    [[nodiscard]] std::int64_t first_actual() const noexcept { return first_actual_; }
 
     // `current` is the latest authoritative account snapshot (nullptr until there is one); `ledger_healthy` is the feeder's healthy();
     // `no_order_in_flight` is the order tracker being empty. Returns true when the state or the reason changed (the caller prints that).
@@ -116,17 +123,31 @@ private:
         ++comparisons_;
         if (stamp == opening_.timestamp_ms() && store.projection().event_count() == 0) {
             last_differences_ = 0;
+            first_subject_[0] = '\0';
             set(ReconcileGateState::Verified, ReconcileGateReason::None);
             return;
         }
         const LedgerReconciliationReport report =
             reconcile_spot_ledger_balances(store.projection(), opening_, *current, kLedgerReconcileToleranceTicks);
         last_differences_ = report.total;
+        remember_first(report);
         if (report.block_risk_increase()) {
             set(ReconcileGateState::Blocked, ReconcileGateReason::BalanceMismatch);
         } else {
             set(ReconcileGateState::Verified, ReconcileGateReason::None);
         }
+    }
+
+    void remember_first(const LedgerReconciliationReport& report) noexcept {
+        first_subject_[0] = '\0';
+        first_expected_ = 0;
+        first_actual_ = 0;
+        if (report.count == 0) return;
+        const LedgerDiscrepancy& first = report.discrepancies[0];
+        first_kind_ = first.kind;
+        std::memcpy(first_subject_, first.subject, sizeof(first_subject_));
+        first_expected_ = first.expected;
+        first_actual_ = first.actual;
     }
 
     ReconcileGateState state_{ReconcileGateState::Unverified};
@@ -137,6 +158,10 @@ private:
     std::int64_t last_stamp_{0};
     std::uint64_t comparisons_{0};
     std::size_t last_differences_{0};
+    LedgerDiscrepancyKind first_kind_{LedgerDiscrepancyKind::BalanceMismatch};
+    char first_subject_[kReconSubjectLen]{};
+    std::int64_t first_expected_{0};
+    std::int64_t first_actual_{0};
 };
 
 }  // namespace hy

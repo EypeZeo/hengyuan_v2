@@ -260,6 +260,45 @@ TEST_F(ReconcileGateTest, OneQuantumOfDifferenceIsToleratedAndTwoAreNot) {
     }
 }
 
+TEST_F(ReconcileGateTest, TheFirstDifferenceNamesTheAssetAndTheFigures) {
+    auto store = make_store();
+    hy::SpotLedgerReconcileGate gate;
+    const auto baseline = opening();
+    ASSERT_TRUE(gate.update(*store, &baseline, true, true));
+    ASSERT_EQ(store->append_execution(fill(9001, 1)), hy::LedgerAppendResult::Applied);
+    const auto missing = snapshot(2'000, 10'000 * kOne - 100 * kOne, 0, kOne - 100);  // the BTC never arrived
+    ASSERT_TRUE(gate.update(*store, &missing, true, true));
+    ASSERT_GT(gate.last_differences(), 0u);
+    EXPECT_EQ(gate.first_kind(), hy::LedgerDiscrepancyKind::BalanceMismatch);
+    EXPECT_STREQ(gate.first_subject(), "BTC");
+    EXPECT_EQ(gate.first_expected(), kOne);
+    EXPECT_EQ(gate.first_actual(), 0);
+    const auto good = after_fills(3'000, 1);
+    ASSERT_TRUE(gate.update(*store, &good, true, true));
+    EXPECT_EQ(gate.last_differences(), 0u);
+    EXPECT_STREQ(gate.first_subject(), "");
+}
+
+// The harness declares only BTC and USDT to the account reader, so an asset a fill touches outside that scope has no balance in the snapshot: the
+// ledger moves it, the snapshot cannot, and the gate closes. Pinned here so the behaviour is a known one: the first difference names the asset.
+TEST_F(ReconcileGateTest, AFeeAssetTheSnapshotDoesNotCarryClosesTheGateAndIsNamed) {
+    auto store = make_store();
+    hy::SpotLedgerReconcileGate gate;
+    const auto baseline = opening();
+    ASSERT_TRUE(gate.update(*store, &baseline, true, true));
+    auto e = fill(9001, 1);
+    std::memcpy(e.commission_asset, "XRP", 4);
+    ASSERT_EQ(store->append_execution(e), hy::LedgerAppendResult::Applied);
+    std::vector<hy::AssetBalanceInput> assets{{"USDT", 10'000 * kOne - 100 * kOne}, {"BTC", kOne}};  // no XRP, as under a BTC/USDT scope
+    hy::AccountSnapshot scoped{};
+    ASSERT_EQ(hy::make_account_snapshot(2'000, true, assets, scoped), hy::AccountSnapshotError::None);
+    EXPECT_TRUE(gate.update(*store, &scoped, true, true));
+    EXPECT_TRUE(gate.blocks_risk_increase());
+    EXPECT_STREQ(gate.first_subject(), "XRP");
+    EXPECT_EQ(gate.first_expected(), -100);
+    EXPECT_EQ(gate.first_actual(), 0);
+}
+
 // A completed order has no lifecycle record (the tracker releases it), so the order side of the full reconciler would call it unknown; the
 // balances-only entry the gate uses does not look at orders at all.
 TEST_F(ReconcileGateTest, TheBalancesOnlyComparisonLeavesTheOrderSideOut) {
