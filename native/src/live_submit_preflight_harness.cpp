@@ -153,6 +153,11 @@ namespace {
 // a few with non-ASCII names, on the first joint run): without the declaration the account answer is refused whole -- the snapshot holds 32 assets.
 constexpr std::string_view kProbeBaseAsset = "BTC";
 constexpr std::string_view kProbeQuoteAsset = "USDT";
+// With the spot ledger on (HY_SPOT_LEDGER=1) the scope carries one more asset: BNB, the one other asset a BTCUSDT fill can pay its commission in
+// (BNB fee discount). The ledger posts that commission as a BNB balance change; an account snapshot without BNB would show none, and the reconcile
+// gate (spot_ledger_reconcile_gate.hpp) would close on a difference no one can explain. Only declared when the ledger is on, so a plain preflight
+// reads exactly what it did before.
+constexpr std::string_view kLedgerFeeAsset = "BNB";
 
 std::atomic<bool> g_stop{false};
 void signal_handler(int) { g_stop.store(true); }
@@ -1144,7 +1149,8 @@ int main(int argc, char* argv[]) {
     {
         // Before the first account read (the uid read below, then the refresher's fetches): the declared scope, set once on the thread that owns the client.
         AccountAssetScope account_scope;
-        if (!account_scope.add(kProbeBaseAsset) || !account_scope.add(kProbeQuoteAsset) || !client.set_account_scope(account_scope)) {
+        if (!account_scope.add(kProbeBaseAsset) || !account_scope.add(kProbeQuoteAsset) ||
+            (spot_ledger_requested() && !account_scope.add(kLedgerFeeAsset)) || !client.set_account_scope(account_scope)) {
             std::fprintf(stderr, "FATAL: the account asset scope could not be declared.\n");
             return 1;
         }
@@ -1223,6 +1229,10 @@ int main(int argc, char* argv[]) {
                     " (scope: %.*s, %.*s; the others are counted, not converted)\n",
                     read.entries, read.represented, read.zero_balances, read.out_of_scope, static_cast<int>(kProbeBaseAsset.size()), kProbeBaseAsset.data(),
                     static_cast<int>(kProbeQuoteAsset.size()), kProbeQuoteAsset.data());
+        if (spot_ledger_requested()) {
+            std::printf("  (the spot ledger is on: %.*s is declared too, as the asset a fill's commission can be paid in)\n",
+                        static_cast<int>(kLedgerFeeAsset.size()), kLedgerFeeAsset.data());
+        }
     }
 
     boost::asio::io_context ioc;

@@ -1141,11 +1141,15 @@ TEST(OperatorResolutionGuard, TheAccountAssetScopeIsDeclaredByTheTradingSideOnly
     const auto declarations = call_args(harness->code, "set_account_scope");
     ASSERT_EQ(declarations.size(), 1u);
     EXPECT_EQ(declarations[0], (std::vector<std::string>{"account_scope"}));
-    // the scope is made of the two assets the order path checks (the probe's base and quote asset), nothing else
+    // the scope is made of the two assets the order path checks (the probe's base and quote asset) and, only with the spot ledger on, the one fee
+    // asset its fills can pay commission in -- nothing else
     const auto adds = call_args(harness->code, "account_scope.add");
-    ASSERT_EQ(adds.size(), 2u);
+    ASSERT_EQ(adds.size(), 3u);
     EXPECT_EQ(adds[0], (std::vector<std::string>{"kProbeBaseAsset"}));
     EXPECT_EQ(adds[1], (std::vector<std::string>{"kProbeQuoteAsset"}));
+    EXPECT_EQ(adds[2], (std::vector<std::string>{"kLedgerFeeAsset"}));
+    EXPECT_NE(harness->code.find("spot_ledger_requested() && !account_scope.add(kLedgerFeeAsset)"), std::string::npos)
+        << "the fee asset is declared only when the spot ledger is on";
     // the probe's environment names the very same two assets: what the order path checks is what the scope kept
     EXPECT_NE(harness->code.find("env.base_asset = kProbeBaseAsset;"), std::string::npos);
     EXPECT_NE(harness->code.find("env.quote_asset = kProbeQuoteAsset;"), std::string::npos);
