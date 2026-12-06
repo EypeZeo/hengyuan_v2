@@ -40,7 +40,16 @@ foreach(expected
     endif()
 endforeach()
 
-file(GLOB leftovers "${prefix}*")
+# Windows can keep a just-deleted file listed for a moment (a scanner or indexer still holds a handle), so a leftover is given up to five
+# seconds to disappear before it counts as left behind. A file that is still there after that is a real leftover.
+set(leftovers "")
+foreach(attempt RANGE 50)
+    file(GLOB leftovers "${prefix}*")
+    if(NOT leftovers)
+        break()
+    endif()
+    execute_process(COMMAND "${CMAKE_COMMAND}" -E sleep 0.1)
+endforeach()
 if(leftovers)
     message(FATAL_ERROR "The latency probe left scratch files behind: ${leftovers}")
 endif()
