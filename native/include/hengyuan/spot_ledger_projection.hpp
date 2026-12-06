@@ -400,6 +400,8 @@ public:
     };
 
     [[nodiscard]] std::size_t fence_count() const noexcept { return fence_count_; }
+    // True while this epoch holds progress for the exchange order (a fenced or never-posted order is not held).
+    [[nodiscard]] bool has_order(std::int64_t exchange_order_id) const noexcept { return find_order(exchange_order_id) != nullptr; }
     [[nodiscard]] bool is_fenced(std::int64_t exchange_order_id) const noexcept {
         for (std::size_t i = 0; i < fence_count_; ++i) {
             if (fences_[i].exchange_order_id == exchange_order_id) return true;

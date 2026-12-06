@@ -91,6 +91,7 @@
 #include <hengyuan/durable_kill_switch.hpp>
 #include <hengyuan/spot_ledger_feeder.hpp>
 #include <hengyuan/spot_ledger_reconcile_gate.hpp>
+#include <hengyuan/spot_ledger_session_rotation.hpp>
 #include <hengyuan/spot_ledger_startup_rotation.hpp>
 #include <hengyuan/feed_validity_gate.hpp>
 #include <hengyuan/holding_state_tracker.hpp>
@@ -349,8 +350,10 @@ void print_spot_ledger_report(const SpotLedgerFeeder& feeder, DurableSpotLedgerS
                               const AccountSnapshot& current, bool testnet_details) {
     const SpotLedgerFeederStats& s = feeder.stats();
     std::printf("spot_ledger: trades_seen=%" PRIu64 " posted=%" PRIu64 " already_applied=%" PRIu64 " not_converted=%" PRIu64 " rejected=%" PRIu64
-                " unconfirmed=%" PRIu64 " context_dropped=%" PRIu64 " | wal_sequence=%" PRIu64 " events=%zu state_hash=%016" PRIx64 " opening=%s clean=%s healthy=%s\n",
-                s.trades_seen, s.posted, s.already_applied, s.not_converted, s.rejected, s.unconfirmed, s.context_dropped, store.wal_sequence(),
+                " unconfirmed=%" PRIu64 " context_dropped=%" PRIu64 " evicted=%" PRIu64 " retired_refused=%" PRIu64 " | wal_sequence=%" PRIu64
+                " events=%zu state_hash=%016" PRIx64 " opening=%s clean=%s healthy=%s\n",
+                s.trades_seen, s.posted, s.already_applied, s.not_converted, s.rejected, s.unconfirmed, s.context_dropped, s.evicted,
+                s.retired_refused, store.wal_sequence(),
                 store.projection().event_count(), store.projection().state_hash(), opening_ready ? "ready" : "missing",
                 feeder.clean() ? "yes" : "no", feeder.healthy() ? "yes" : "no");
     if (!testnet_details) return;
@@ -396,6 +399,25 @@ void print_spot_ledger_rotation(const StartupRotationReport& report) {
     std::printf("Spot ledger rotation: %s (events=%zu orders=%zu live_orders=%zu epoch=%" PRIu64 " fences=%zu result=%d)\n",
                 spot_ledger_rotation_outcome_name(report.outcome), report.events_before, report.orders_before, report.live_orders,
                 report.epoch_after, report.fences_after, static_cast<int>(report.result));
+}
+
+const char* spot_ledger_session_rotation_outcome_name(SessionRotationOutcome outcome) noexcept {
+    switch (outcome) {
+        case SessionRotationOutcome::NotDue: return "not_due";
+        case SessionRotationOutcome::Evicted: return "evicted";
+        case SessionRotationOutcome::Rotated: return "rotated";
+        case SessionRotationOutcome::DeferredUnknownOrder: return "deferred_unknown_order_id";
+        case SessionRotationOutcome::Pressure: return "pressure";
+        case SessionRotationOutcome::Failed: return "failed";
+    }
+    return "?";
+}
+
+void print_spot_ledger_session_rotation(const SessionRotationReport& report) {
+    std::printf("Spot ledger session rotation: %s (events=%zu orders=%zu retained=%zu live_orders=%zu released=%zu epoch=%" PRIu64
+                " fences=%zu result=%d)\n",
+                spot_ledger_session_rotation_outcome_name(report.outcome), report.events_before, report.orders_before, report.retained_before,
+                report.live_orders, report.released, report.epoch_after, report.fences_after, static_cast<int>(report.result));
 }
 
 bool restore_spot_ledger_opening(DurableSpotLedgerStore& store, bool& ready) {
@@ -1321,6 +1343,8 @@ int main(int argc, char* argv[]) {
     UserDataFillTap spot_ledger_tap{};
     bool spot_ledger_opening_ready = false;
     bool spot_ledger_rotation_checked = false;
+    bool spot_ledger_session_rotation_failed = false;
+    SessionRotationOutcome last_session_rotation_outcome = SessionRotationOutcome::NotDue;
     SpotLedgerReconcileGate spot_ledger_reconcile_gate;
     if (spot_ledger_requested()) {
         SpotSymbolIdentity btcusdt{};
@@ -1652,6 +1676,16 @@ int main(int argc, char* argv[]) {
                 exit_code = 2;
                 break;
             }
+        }
+        if (spot_ledger_store && spot_ledger_feeder && spot_ledger_opening_ready && spot_ledger_rotation_checked &&
+            !spot_ledger_session_rotation_failed && private_pipeline->recovery_result().ok() && private_pipeline->tracker().count() == 0) {
+            // Room for a long session, at a quiet point and after startup recovery registered every order (see spot_ledger_session_rotation.hpp).
+            const auto session = maintain_spot_ledger_in_session(*spot_ledger_store, *spot_ledger_feeder, wall_now_ms);
+            if (session.outcome != last_session_rotation_outcome) {
+                last_session_rotation_outcome = session.outcome;
+                print_spot_ledger_session_rotation(session);
+            }
+            if (session.outcome == SessionRotationOutcome::Failed) spot_ledger_session_rotation_failed = true;  // the gate closes on a Degraded store
         }
         if (spot_ledger_store && spot_ledger_feeder && spot_ledger_opening_ready &&
             spot_ledger_reconcile_gate.update(*spot_ledger_store,
