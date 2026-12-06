@@ -30,6 +30,8 @@
 #include <hengyuan/binance_private_rest.hpp>
 #include <hengyuan/durable_audit_sink.hpp>
 #include <hengyuan/owner_cancel_approval.hpp>
+#include <hengyuan/spot_ledger_projection.hpp>
+#include <hengyuan/spot_ledger_reconciler.hpp>
 #include <hengyuan/store_binding_writer.hpp>
 
 #include "binance_environment_test_hooks.hpp"
@@ -4227,4 +4229,89 @@ TEST_F(BoundCredentialsFixture, AZeroPolicyCeilingRefusesEveryNetworkMethodBefor
                   .outcome,
               SubmitOutcome::NetworkError);
     EXPECT_TRUE(server.requests().empty()) << "not one byte may have been sent";
+}
+
+// LEDGER-01: the ledger posts a BTCUSDT fill's commission as a balance change of the asset it was paid in. A BNB-discounted fill therefore moves a BNB
+// balance, and the account scope the harness declares has to carry BNB for the balance comparison to see it. This runs the real account parser with
+// and without BNB in the scope and compares the snapshots with the ledger's own figures -- the pair the harness builds with HY_SPOT_LEDGER=1 or without.
+namespace {
+
+std::string ledger_scope_account_body(std::string_view bnb, std::string_view btc, std::string_view usdt, std::string_view xrp) {
+    std::string body =
+        R"({"makerCommission":0,"takerCommission":0,"buyerCommission":0,"sellerCommission":0,)"
+        R"("canTrade":true,"canWithdraw":true,"canDeposit":true,"brokered":false,"updateTime":1762400000000,"accountType":"SPOT","balances":[)";
+    const auto entry = [&body](std::string_view asset, std::string_view free_text) {
+        if (body.back() != '[') body += ",";
+        body += R"({"asset":")";
+        body += asset;
+        body += R"(","free":")";
+        body += free_text;
+        body += R"(","locked":"0.00000000"})";
+    };
+    entry("BNB", bnb);
+    entry("BTC", btc);
+    entry("USDT", usdt);
+    entry("XRP", xrp);
+    body += R"(],"permissions":["SPOT"]})";
+    return body;
+}
+
+hy::CanonicalSpotExecution bnb_discounted_buy() {
+    hy::CanonicalSpotExecution e{};
+    e.event_time_ms = 1'700'000'000'001;
+    e.trade_id = 1;
+    e.exchange_order_id = 9001;
+    e.side = hy::OrderSide::Buy;
+    e.price_scale = 2;
+    e.qty_scale = 3;
+    e.quote_scale = 4;
+    e.commission_scale = 8;
+    e.last_price_ticks = 10'000;
+    e.last_fill_qty_ticks = 1'000;
+    e.cumulative_filled_qty_ticks = 1'000;
+    e.last_quote_qty_ticks = 1'000'000;
+    e.cumulative_quote_qty_ticks = 1'000'000;
+    e.commission_ticks = 100;  // 0.00000100 BNB
+    e.client_order_id = hy::make_client_order_id(1'700'000'000'000, 1, 0);
+    std::memcpy(e.symbol, "BTCUSDT", 8);
+    std::memcpy(e.base_asset, "BTC", 4);
+    std::memcpy(e.quote_asset, "USDT", 5);
+    std::memcpy(e.commission_asset, "BNB", 4);
+    return e;
+}
+
+}  // namespace
+
+TEST(LedgerAccountScope, ABnbDiscountedFillReconcilesOnlyWhenTheScopeCarriesBnb) {
+    // before the fill: 1000 BNB, 0 BTC, 10000 USDT (and 5 XRP, which no scope here keeps)
+    const std::string before = ledger_scope_account_body("1000.00000000", "0.00000000", "10000.00000000", "5.00000000");
+    // after a buy of 1.000 BTC for 100 USDT with 0.000001 BNB commission; the XRP balance moved too, and must not matter
+    const std::string after = ledger_scope_account_body("999.99999900", "1.00000000", "9900.00000000", "7.00000000");
+
+    hy::SpotLedgerProjection ledger;
+    ASSERT_EQ(ledger.apply(bnb_discounted_buy()), hy::LedgerApplyResult::Applied);
+
+    const auto compare = [&](const hy::AccountAssetScope& scope) {
+        hy::AccountSnapshot opening{}, current{};
+        EXPECT_EQ(parse_account_response(before, kAccountTs, opening, scope), PrivateRestError::None);
+        EXPECT_EQ(parse_account_response(after, kAccountTs + 1'000, current, scope), PrivateRestError::None);
+        return hy::reconcile_spot_ledger_balances(ledger, opening, current, 1);
+    };
+
+    hy::AccountAssetScope with_bnb;
+    ASSERT_TRUE(with_bnb.add("BTC"));
+    ASSERT_TRUE(with_bnb.add("USDT"));
+    ASSERT_TRUE(with_bnb.add("BNB"));
+    const auto kept = compare(with_bnb);
+    EXPECT_TRUE(kept.consistent()) << "total differences: " << kept.total;
+
+    hy::AccountAssetScope without_bnb;
+    ASSERT_TRUE(without_bnb.add("BTC"));
+    ASSERT_TRUE(without_bnb.add("USDT"));
+    const auto lost = compare(without_bnb);
+    EXPECT_FALSE(lost.consistent());
+    ASSERT_GE(lost.count, 1u);
+    EXPECT_STREQ(lost.discrepancies[0].subject, "BNB") << "the ledger moved BNB, a snapshot kept to BTC and USDT cannot show it";
+    EXPECT_EQ(lost.discrepancies[0].expected, -100);
+    EXPECT_EQ(lost.discrepancies[0].actual, 0);
 }
