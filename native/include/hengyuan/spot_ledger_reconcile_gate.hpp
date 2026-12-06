@@ -11,8 +11,18 @@
 //     comparison, so a mismatch that does not go away (a deposit, say) keeps it closed for the life of the process.
 //   * A comparison is made only at a quiet point -- no order of this process is still in flight -- and only for a snapshot not yet compared. A
 //     fill can reach the ledger a moment before or after the balance it changed reaches the snapshot; with an order in flight that gap would read
-//     as a mismatch. Between quiet points the previous verdict stands. A gap that does slip through (a fill between the snapshot and the
-//     comparison) only closes the gate until the next snapshot: the failure is in the safe direction.
+//     as a mismatch. Between quiet points the previous verdict stands.
+//   * A snapshot is compared only if its fetch began after the ledger last changed. The user-data stream is faster than the periodic account
+//     fetch, so a snapshot requested before a fill was booked still shows the balances from before it, and compared with a ledger that has the
+//     fill it reads as a mismatch (seen on Testnet, 2026-12-06: one transient block after a SELL, cleared by the next snapshot). The gate watches
+//     the ledger's event count, notes the steady-clock reading at which it changed, and defers a snapshot whose own stamp (the steady-clock reading
+//     its fetch started at, the same clock) is not later: a request that started after the ledger booked the fill is answered by an exchange that
+//     has already processed it. The exchange's event times are a different clock and are not used. The ledger's state when the gate first looks
+//     (a restart recovered it) counts as already seen. While deferring, the previous verdict stands, but not for long: a ledger change that no
+//     snapshot has answered for kReconcileMaxDeferMs closes the gate (SnapshotBehindLedger) until one does. The bound is looked at only at quiet
+//     points, like every comparison; with an order in flight the previous verdict stands.
+//   * The opposite gap (the snapshot already holds a fill the ledger has not received yet) is not detected here: it needs the order side's
+//     completion, which this gate does not have. It closes the gate only until the next snapshot, the safe direction.
 //   * The one snapshot that equals the opening snapshot, with nothing in the ledger, is the baseline itself and counts as consistent: without
 //     this the first order would wait for the second account snapshot.
 //   * The order side of reconcile_spot_ledger() is not used: the order tracker holds in-flight orders only (a completed order is released), so
@@ -30,11 +40,15 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 
 namespace hy {
 
 // One asset quantum: the exchange reports balances at 8 decimals (kBalanceScale), so one tick.
 inline constexpr std::int64_t kLedgerReconcileToleranceTicks = 1;
+
+// How long a ledger change may wait for a snapshot that was fetched after it (the account freshness window, ExposureLimits::freshness_max_age_ms).
+inline constexpr std::int64_t kReconcileMaxDeferMs = 30'000;
 
 enum class ReconcileGateState : std::uint8_t {
     Unverified,  // no comparison has come out consistent yet
@@ -48,6 +62,7 @@ enum class ReconcileGateReason : std::uint8_t {
     LedgerUnhealthy,    // the store is not Ready or an append was not confirmed durable
     OpeningUnreadable,  // the opening snapshot could not be read back
     BalanceMismatch,    // the comparison produced at least one difference
+    SnapshotBehindLedger,  // a ledger change has gone kReconcileMaxDeferMs without a snapshot fetched after it
 };
 
 [[nodiscard]] constexpr const char* reconcile_gate_state_name(ReconcileGateState state) noexcept {
@@ -66,6 +81,7 @@ enum class ReconcileGateReason : std::uint8_t {
         case ReconcileGateReason::LedgerUnhealthy: return "ledger_unhealthy";
         case ReconcileGateReason::OpeningUnreadable: return "opening_unreadable";
         case ReconcileGateReason::BalanceMismatch: return "balance_mismatch";
+        case ReconcileGateReason::SnapshotBehindLedger: return "snapshot_behind_ledger";
     }
     return "?";
 }
@@ -77,6 +93,8 @@ public:
     [[nodiscard]] ReconcileGateReason reason() const noexcept { return reason_; }
     [[nodiscard]] std::uint64_t comparisons() const noexcept { return comparisons_; }
     [[nodiscard]] std::size_t last_differences() const noexcept { return last_differences_; }
+    // Snapshots that were not compared because their fetch began before the ledger last changed (each counted once).
+    [[nodiscard]] std::uint64_t deferrals() const noexcept { return deferrals_; }
     // The first difference of the last comparison, for the operator to read (meaningful when last_differences() > 0). A ledger asset the account
     // scope does not carry (a commission paid in BNB when the scope is BTC and USDT) shows up here as that asset with actual 0.
     [[nodiscard]] LedgerDiscrepancyKind first_kind() const noexcept { return first_kind_; }
@@ -85,11 +103,13 @@ public:
     [[nodiscard]] std::int64_t first_actual() const noexcept { return first_actual_; }
 
     // `current` is the latest authoritative account snapshot (nullptr until there is one); `ledger_healthy` is the feeder's healthy();
-    // `no_order_in_flight` is the order tracker being empty. Returns true when the state or the reason changed (the caller prints that).
-    bool update(DurableSpotLedgerStore& store, const AccountSnapshot* current, bool ledger_healthy, bool no_order_in_flight) noexcept {
+    // `no_order_in_flight` is the order tracker being empty; `steady_now_ms` is the steady-clock reading of this loop pass -- the clock the snapshot's
+    // own stamp is read from. Returns true when the state or the reason changed (the caller prints that).
+    bool update(DurableSpotLedgerStore& store, const AccountSnapshot* current, bool ledger_healthy, bool no_order_in_flight,
+                std::int64_t steady_now_ms) noexcept {
         const ReconcileGateState before_state = state_;
         const ReconcileGateReason before_reason = reason_;
-        step(store, current, ledger_healthy, no_order_in_flight);
+        step(store, current, ledger_healthy, no_order_in_flight, steady_now_ms);
         return state_ != before_state || reason_ != before_reason;
     }
 
@@ -99,11 +119,13 @@ private:
         reason_ = reason;
     }
 
-    void step(DurableSpotLedgerStore& store, const AccountSnapshot* current, bool ledger_healthy, bool no_order_in_flight) noexcept {
+    void step(DurableSpotLedgerStore& store, const AccountSnapshot* current, bool ledger_healthy, bool no_order_in_flight,
+              std::int64_t steady_now_ms) noexcept {
         if (!ledger_healthy || store.status() != DurableLedgerStatus::Ready) {
             set(ReconcileGateState::Blocked, ReconcileGateReason::LedgerUnhealthy);
             return;
         }
+        observe_ledger_changes(store, steady_now_ms);
         if (!opening_loaded_) {
             if (store.opening_snapshot(opening_) != OpeningReadResult::Ok) {
                 set(ReconcileGateState::Blocked, ReconcileGateReason::OpeningUnreadable);
@@ -116,10 +138,24 @@ private:
         }
         if (current == nullptr) return;
         const std::int64_t stamp = current->timestamp_ms();
-        if (compared_any_ && stamp == last_stamp_) return;  // this snapshot has been compared
-        if (!no_order_in_flight) return;                    // compare at a quiet point
+        const bool already_compared = compared_any_ && stamp == last_stamp_;
+        if (!no_order_in_flight) return;  // compare at a quiet point
+        if (!already_compared && stamp <= last_change_ms_) {
+            // The snapshot was requested before the ledger booked its latest change: it may still show the balances from before it.
+            if (stamp != last_deferred_stamp_) {
+                last_deferred_stamp_ = stamp;
+                ++deferrals_;
+            }
+        }
+        if (already_compared || stamp <= last_change_ms_) {
+            if (change_pending_ && steady_now_ms - pending_since_ms_ > kReconcileMaxDeferMs) {
+                set(ReconcileGateState::Blocked, ReconcileGateReason::SnapshotBehindLedger);
+            }
+            return;
+        }
         compared_any_ = true;
         last_stamp_ = stamp;
+        change_pending_ = false;
         ++comparisons_;
         if (stamp == opening_.timestamp_ms() && store.projection().event_count() == 0) {
             last_differences_ = 0;
@@ -135,6 +171,24 @@ private:
             set(ReconcileGateState::Blocked, ReconcileGateReason::BalanceMismatch);
         } else {
             set(ReconcileGateState::Verified, ReconcileGateReason::None);
+        }
+    }
+
+    // The ledger's event count is the gate's view of "the ledger changed". The first look only records it (a ledger a restart recovered is not a
+    // change); every later difference stamps the steady-clock reading and starts the clock of the bound if no change is already waiting.
+    void observe_ledger_changes(const DurableSpotLedgerStore& store, std::int64_t steady_now_ms) noexcept {
+        const std::uint64_t events = static_cast<std::uint64_t>(store.projection().event_count());
+        if (!events_known_) {
+            events_known_ = true;
+            events_seen_ = events;
+            return;
+        }
+        if (events == events_seen_) return;
+        events_seen_ = events;
+        last_change_ms_ = steady_now_ms;
+        if (!change_pending_) {
+            change_pending_ = true;
+            pending_since_ms_ = steady_now_ms;
         }
     }
 
@@ -156,6 +210,13 @@ private:
     bool opening_loaded_{false};
     bool compared_any_{false};
     std::int64_t last_stamp_{0};
+    bool events_known_{false};
+    std::uint64_t events_seen_{0};
+    std::int64_t last_change_ms_{std::numeric_limits<std::int64_t>::min()};  // steady-clock reading when the ledger last changed
+    bool change_pending_{false};  // a change that no compared snapshot has answered yet
+    std::int64_t pending_since_ms_{0};
+    std::int64_t last_deferred_stamp_{0};
+    std::uint64_t deferrals_{0};
     std::uint64_t comparisons_{0};
     std::size_t last_differences_{0};
     LedgerDiscrepancyKind first_kind_{LedgerDiscrepancyKind::BalanceMismatch};

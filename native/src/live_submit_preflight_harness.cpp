@@ -383,8 +383,9 @@ const char* spot_ledger_rotation_outcome_name(StartupRotationOutcome outcome) no
 }
 
 void print_spot_ledger_reconcile_gate(const SpotLedgerReconcileGate& gate) {
-    std::printf("Spot ledger reconcile gate: %s (reason=%s comparisons=%" PRIu64 " differences=%zu)\n", reconcile_gate_state_name(gate.state()),
-                reconcile_gate_reason_name(gate.reason()), gate.comparisons(), gate.last_differences());
+    std::printf("Spot ledger reconcile gate: %s (reason=%s comparisons=%" PRIu64 " differences=%zu deferred=%" PRIu64 ")\n",
+                reconcile_gate_state_name(gate.state()), reconcile_gate_reason_name(gate.reason()), gate.comparisons(), gate.last_differences(),
+                gate.deferrals());
     if (gate.last_differences() > 0) {
         std::printf("Spot ledger reconcile gate first difference: kind=%d subject=%s expected=%" PRId64 " actual=%" PRId64 "\n",
                     static_cast<int>(gate.first_kind()), gate.first_subject(), gate.first_expected(), gate.first_actual());
@@ -1655,7 +1656,7 @@ int main(int argc, char* argv[]) {
         if (spot_ledger_store && spot_ledger_feeder && spot_ledger_opening_ready &&
             spot_ledger_reconcile_gate.update(*spot_ledger_store,
                                               private_pipeline->holder().has_snapshot() ? &private_pipeline->holder().view() : nullptr,
-                                              spot_ledger_feeder->healthy(), private_pipeline->tracker().count() == 0)) {
+                                              spot_ledger_feeder->healthy(), private_pipeline->tracker().count() == 0, steady_ms)) {
             print_spot_ledger_reconcile_gate(spot_ledger_reconcile_gate);
         }
         private_pipeline->reconcile_tick(reconcile_now, wall_now_ms);
