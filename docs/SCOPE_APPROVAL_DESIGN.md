@@ -51,7 +51,7 @@
 | `sides`、`order_types` | 位集；首份范围只允许限价单 |
 | `max_order_notional` | 单笔名义额上限（int64，计价资产最小单位的整数，不得浮点） |
 | `budget_notional` | 累计“可能已跨越”的名义额上限（§5） |
-| `max_exposure_notional` | 本范围下的总敞口上限，按 `ExposureLimits` 同样的口径在准入时检查 |
+| `max_exposure_notional` | 本范围下的总敞口上限，按 `ExposureLimits` 同样的口径在准入时检查。当前敞口是账户里该品种基础资产（可用加冻结）按风险参考价的估值加计价资产冻结额，含范围之外已有的存量持仓，所以上限必须高于存量持仓的估值，否则每笔买单都被拒 |
 | `max_price_deviation_bps` | 订单价格相对参考价的最大偏离；没有参考价则拒绝 |
 | `strategy_version` | 32 字节，由执行侧提供的策略构建与参数版本标识（D6） |
 | `key_id`、`sig_alg`、`signature` | 见下 |
