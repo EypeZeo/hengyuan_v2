@@ -21,7 +21,10 @@
 #include <hengyuan/order_fill_context.hpp>
 #include <hengyuan/spot_ledger_feed.hpp>
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <span>
 #include <string_view>
 
@@ -35,6 +38,8 @@ struct SpotLedgerFeederStats {
     std::uint64_t rejected{0};           // converted, but the projection refused it (gap, conflict, capacity of orders)
     std::uint64_t unconfirmed{0};        // the append was not confirmed durable
     std::uint64_t context_dropped{0};    // an order's context could not be retained (the feeder's table is full): its later fills cannot be converted
+    std::uint64_t evicted{0};            // orders released from the table: closed, nothing of them held by the ledger any more
+    std::uint64_t retired_refused{0};    // a fill of an order the ledger retired and the table released (a redelivery): not posted, not an anomaly
     SpotFeedResult last_conversion_failure{SpotFeedResult::Converted};
     LedgerAppendResult last_append_failure{LedgerAppendResult::Applied};
 };
@@ -66,15 +71,74 @@ public:
         return stats_.unconfirmed == 0 && store_.status() == DurableLedgerStatus::Ready;
     }
 
+    // Orders whose context the feeder holds (never more than kMaxInFlight).
+    [[nodiscard]] std::size_t retained() const noexcept { return cache_.count(); }
+
+    // The exchange order ids that may still receive fills, for closing a ledger epoch: every order `live` still tracks, and every retained order
+    // no report has closed yet. False (`count` and `out` not to be used) when one of those cannot be named -- an order `live` tracks that neither
+    // `live` nor a report gave an exchange id for (it may be one the ledger holds under an id this feeder never saw), or more ids than `out` holds.
+    // Orders `live` tracks that the feeder does not retain are resolved from `live` alone.
+    [[nodiscard]] bool collect_live_orders(std::span<std::int64_t> out, std::size_t& count) const noexcept {
+        count = 0;
+        bool complete = true;
+        live_.for_each([&](std::string_view coid, const OrderFillContextEntry& entry) {
+            std::int64_t id = entry.exchange_order_id;
+            if (id <= 0) {
+                if (const Meta* m = find_meta(coid); m != nullptr) id = m->exchange_order_id;
+            }
+            if (id <= 0 || !add_id(out, count, id)) complete = false;
+        });
+        for (std::size_t i = 0; i < meta_count_; ++i) {
+            if (!meta_[i].closed && meta_[i].exchange_order_id > 0 && !add_id(out, count, meta_[i].exchange_order_id)) complete = false;
+        }
+        return complete;
+    }
+
+    // Closed orders `live` does not track: what a rotation can still turn into room.
+    [[nodiscard]] std::size_t closed_untracked() const noexcept {
+        std::size_t n = 0;
+        for (std::size_t i = 0; i < meta_count_; ++i) {
+            if (meta_[i].closed && live_.find(std::string_view(meta_[i].coid)) == nullptr) ++n;
+        }
+        return n;
+    }
+
+    // Releases every retained order that is closed, is not tracked by `live`, and is not held by the ledger's current epoch (never posted, or
+    // retired by a rotation). A closed order the ledger still holds stays: a redelivery of one of its fills must still convert and be recognised.
+    // Returns how many were released.
+    std::size_t evict_closed() noexcept {
+        std::size_t released = 0;
+        for (std::size_t i = meta_count_; i-- > 0;) {
+            const Meta& m = meta_[i];
+            if (!m.closed) continue;
+            const std::string_view coid(m.coid);
+            if (live_.find(coid) != nullptr) continue;
+            if (m.exchange_order_id > 0 && store_.projection().has_order(m.exchange_order_id)) continue;
+            cache_.remove(coid);
+            meta_[i] = meta_[meta_count_ - 1];
+            meta_[meta_count_ - 1] = Meta{};
+            --meta_count_;
+            ++stats_.evicted;
+            ++released;
+        }
+        return released;
+    }
+
     void on_report(const UserDataWsEvent& ev) noexcept {
         if (ev.kind != UserDataEventKind::ExecutionReport) return;
         if (cache_.find(ev.coid.view()) == nullptr) {
             if (const auto* live = live_.find(ev.coid.view()); live != nullptr) retain(ev.coid.view(), *live);
         }
+        note_report(ev);
         if (ev.exec_type != ExecutionType::Trade || ev.trade_id < 0) return;
         ++stats_.trades_seen;
         const auto outcome = feed_user_data_fill(store_, cache_, symbols_, ev);
         if (outcome.conversion != SpotFeedResult::Converted) {
+            if (outcome.conversion == SpotFeedResult::UnknownOrder && ev.exchange_order_id > 0 &&
+                store_.projection().is_fenced(ev.exchange_order_id)) {
+                ++stats_.retired_refused;  // the order was closed and retired; this is a fill it already had, delivered again
+                return;
+            }
             ++stats_.not_converted;
             stats_.last_conversion_failure = outcome.conversion;
             return;
@@ -98,11 +162,51 @@ public:
 
 private:
     void retain(std::string_view coid, const OrderFillContextEntry& order) noexcept {
-        // The table holds kMaxInFlight orders and never evicts: a run that registers more orders than that loses the context of the rest. That is counted,
-        // never silent, and makes clean() false; an order already retained is not a drop.
+        // The table holds kMaxInFlight orders and releases one only through evict_closed() (spot_ledger_session_rotation.hpp calls it): a run that
+        // registers more orders than that, with none closed and released, loses the context of the rest. That is counted, never silent, and makes
+        // clean() false; an order already retained is not a drop.
         const bool kept = cache_.track(coid, order.symbol_id, order.side, order.price_scale, order.qty_scale,
                                        order.quote_scale, order.intended_qty_ticks, std::string_view(order.cancel_symbol));
-        if (!kept && cache_.find(coid) == nullptr) ++stats_.context_dropped;
+        if (!kept && cache_.find(coid) == nullptr) {
+            ++stats_.context_dropped;
+        } else if (kept && meta_count_ < meta_.size()) {
+            Meta& m = meta_[meta_count_++];
+            m = Meta{};
+            std::memcpy(m.coid, coid.data(), coid.size());
+        }
+    }
+
+    // What the reports say about an order: its exchange id, and that it is closed (a final status). Nothing else is inferred.
+    void note_report(const UserDataWsEvent& ev) noexcept {
+        Meta* m = find_meta(ev.coid.view());
+        if (m == nullptr) return;
+        if (ev.exchange_order_id > 0) m->exchange_order_id = ev.exchange_order_id;
+        if (ev.order_status_known && is_terminal(ev.order_status)) m->closed = true;
+    }
+
+    struct Meta {
+        char coid[kClientOrderIdLen + 1]{};
+        std::int64_t exchange_order_id{0};  // from the first report that carried one
+        bool closed{false};                 // a report with a final status was seen: no further fill is expected
+    };
+
+    [[nodiscard]] const Meta* find_meta(std::string_view coid) const noexcept {
+        for (std::size_t i = 0; i < meta_count_; ++i) {
+            if (std::string_view(meta_[i].coid) == coid) return &meta_[i];
+        }
+        return nullptr;
+    }
+    [[nodiscard]] Meta* find_meta(std::string_view coid) noexcept {
+        return const_cast<Meta*>(static_cast<const SpotLedgerFeeder*>(this)->find_meta(coid));
+    }
+
+    [[nodiscard]] static bool add_id(std::span<std::int64_t> out, std::size_t& count, std::int64_t id) noexcept {
+        for (std::size_t i = 0; i < count; ++i) {
+            if (out[i] == id) return true;
+        }
+        if (count >= out.size()) return false;
+        out[count++] = id;
+        return true;
     }
 
     static void track_trampoline(void* self, std::string_view coid, const OrderFillContextEntry& order) noexcept {
@@ -117,6 +221,8 @@ private:
     const OrderFillContext& live_;
     std::span<const SpotSymbolIdentity> symbols_;
     OrderFillContext cache_;
+    std::array<Meta, kMaxInFlight> meta_{};  // one per order in cache_, same life
+    std::size_t meta_count_{0};
     SpotLedgerFeederStats stats_{};
 };
 
