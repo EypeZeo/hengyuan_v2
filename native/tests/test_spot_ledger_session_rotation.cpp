@@ -248,6 +248,31 @@ TEST_F(SessionRotationTest, AnOrderNoReportHasClosedKeepsItsProgressAndGoesOnPos
     EXPECT_TRUE(feeder_->clean());
 }
 
+// The case the Testnet run of 2026-12-07 hit: an order that rests on the exchange the whole time, still in the live table (it is not resolved), while
+// the ledger fills up behind it. It must not stop the maintenance: it is carried, and its later fill still posts.
+TEST_F(SessionRotationTest, AnOrderRestingInTheLiveTableDoesNotStopTheRotationAndItsLaterFillStillPosts) {
+    const std::uint32_t resting = 1;
+    register_order(resting);
+    feeder_->on_report(status_only(resting, hy::OrderState::Accepted));  // new on the book, no fill; still tracked by the live table
+    fill_orders(2, static_cast<std::uint32_t>(hy::kLedgerRotationOrderThreshold) - 1);
+    ASSERT_NE(live_.find(coid(resting).view()), nullptr) << "it is still a live order";
+    ASSERT_EQ(store_->projection().order_count(), hy::kLedgerRotationOrderThreshold - 1) << "the resting order has not posted yet";
+    fill_orders(static_cast<std::uint32_t>(hy::kLedgerRotationOrderThreshold) + 1, 1);
+    ASSERT_EQ(store_->projection().order_count(), hy::kLedgerRotationOrderThreshold);
+
+    const auto report = hy::maintain_spot_ledger_in_session(*store_, *feeder_, kNow);
+    ASSERT_EQ(report.outcome, hy::SessionRotationOutcome::Rotated);
+    EXPECT_EQ(report.live_orders, 1u);
+    EXPECT_EQ(feeder_->retained(), 1u) << "only the resting order is kept";
+    EXPECT_FALSE(store_->projection().is_fenced(exchange_id(resting)));
+
+    feeder_->on_report(trade(resting, 7000, hy::OrderState::Filled));
+    EXPECT_EQ(feeder_->stats().retired_refused, 0u);
+    EXPECT_EQ(feeder_->stats().not_converted, 0u);
+    EXPECT_TRUE(store_->projection().has_order(exchange_id(resting))) << "its fill posted into the new epoch";
+    EXPECT_TRUE(feeder_->clean());
+}
+
 TEST_F(SessionRotationTest, ALiveOrderThatCannotBeNamedDefersTheRotationInsteadOfGuessing) {
     fill_orders(1, static_cast<std::uint32_t>(hy::kLedgerRotationOrderThreshold));
     // Registered, no report yet, and the live table has no exchange id for it: it may be an order the ledger holds under an id this feeder never saw.
@@ -311,9 +336,9 @@ TEST_F(SessionRotationTest, ARestartRecoversTheRotatedEpochAndTheLedgerStillBala
     EXPECT_TRUE(store_->projection().is_fenced(exchange_id(1)));
 }
 
-// The harness is the only caller. The decision above is tested in isolation; this pins that the harness asks only at a quiet point, after startup
+// The harness is the only caller. The decision above is tested in isolation; this pins that the harness asks after startup
 // rotation, with recovery complete, and does not retry a failed rotation. A textual guard, like the other source guards of this repo.
-TEST(SessionRotationWiring, TheHarnessMaintainsAtAQuietPointAfterStartupRotationAndDoesNotRetryAFailure) {
+TEST(SessionRotationWiring, TheHarnessMaintainsAfterStartupRotationEvenWithAnOrderWorkingAndDoesNotRetryAFailure) {
     const std::filesystem::path path = std::filesystem::path(HY_NATIVE_SOURCE_DIR) / "src" / "live_submit_preflight_harness.cpp";
     std::ifstream in(path, std::ios::binary);
     ASSERT_TRUE(in.good()) << path.string();
@@ -327,7 +352,7 @@ TEST(SessionRotationWiring, TheHarnessMaintainsAtAQuietPointAfterStartupRotation
     EXPECT_NE(before.find("spot_ledger_rotation_checked"), std::string::npos) << "after startup rotation";
     EXPECT_NE(before.find("!spot_ledger_session_rotation_failed"), std::string::npos);
     EXPECT_NE(before.find("recovery_result().ok()"), std::string::npos) << "only when startup recovery registered every recovered order";
-    EXPECT_NE(before.find("tracker().count() == 0"), std::string::npos) << "only at a quiet point";
+    EXPECT_EQ(before.find("tracker().count() == 0"), std::string::npos) << "not only at a quiet point: a resting order must not stop the maintenance";
     EXPECT_NE(after.find("SessionRotationOutcome::Failed"), std::string::npos);
     EXPECT_NE(after.find("spot_ledger_session_rotation_failed = true"), std::string::npos);
     // It runs before the gate looks at the ledger, so the gate sees a rotation in the same pass.
