@@ -14,8 +14,10 @@
 //     A rotation that fails leaves the ledger as rotate_epoch() leaves it (unchanged, or Degraded, which closes the reconcile gate); the caller does not
 //     retry a failed one.
 //
-// The caller picks the moment: a quiet point (no order of this process in flight), after startup rotation has run, on the thread that drains the
-// reports -- so no report can arrive between the decision and the rotation. The clock is the caller's, as for startup rotation.
+// The caller picks the moment: after startup rotation has run, on the thread that drains the reports -- so no report can arrive between the decision
+// and the rotation. It does not have to be a quiet point: an order still resting on the exchange is one of the live orders carried into the new epoch
+// (or, when it cannot be named yet, the reason to defer), so a session that always has an order working is maintained too. The clock is the caller's,
+// as for startup rotation.
 
 #pragma once
 

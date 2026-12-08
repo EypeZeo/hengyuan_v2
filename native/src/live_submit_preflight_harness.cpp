@@ -1678,8 +1678,9 @@ int main(int argc, char* argv[]) {
             }
         }
         if (spot_ledger_store && spot_ledger_feeder && spot_ledger_opening_ready && spot_ledger_rotation_checked &&
-            !spot_ledger_session_rotation_failed && private_pipeline->recovery_result().ok() && private_pipeline->tracker().count() == 0) {
-            // Room for a long session, at a quiet point and after startup recovery registered every order (see spot_ledger_session_rotation.hpp).
+            !spot_ledger_session_rotation_failed && private_pipeline->recovery_result().ok()) {
+            // Room for a long session, after startup recovery registered every order (see spot_ledger_session_rotation.hpp). Not only at a quiet point:
+            // an order resting on the exchange is carried into the new epoch, and one that cannot be named defers the rotation.
             const auto session = maintain_spot_ledger_in_session(*spot_ledger_store, *spot_ledger_feeder, wall_now_ms);
             if (session.outcome != last_session_rotation_outcome) {
                 last_session_rotation_outcome = session.outcome;
