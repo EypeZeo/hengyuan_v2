@@ -1691,7 +1691,7 @@ int main(int argc, char* argv[]) {
         if (spot_ledger_store && spot_ledger_feeder && spot_ledger_opening_ready &&
             spot_ledger_reconcile_gate.update(*spot_ledger_store,
                                               private_pipeline->holder().has_snapshot() ? &private_pipeline->holder().view() : nullptr,
-                                              spot_ledger_feeder->healthy(), private_pipeline->tracker().count() == 0, steady_ms)) {
+                                              spot_ledger_feeder->healthy(), steady_ms)) {
             print_spot_ledger_reconcile_gate(spot_ledger_reconcile_gate);
         }
         private_pipeline->reconcile_tick(reconcile_now, wall_now_ms);

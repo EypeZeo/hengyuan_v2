@@ -9,9 +9,11 @@
 //   * Fail closed. The gate starts Unverified. Only a comparison that came out consistent opens it; an unreadable opening snapshot, an
 //     unhealthy ledger store or an unconfirmed append closes it at once; a mismatch closes it. It opens again only through a later consistent
 //     comparison, so a mismatch that does not go away (a deposit, say) keeps it closed for the life of the process.
-//   * A comparison is made only at a quiet point -- no order of this process is still in flight -- and only for a snapshot not yet compared. A
-//     fill can reach the ledger a moment before or after the balance it changed reaches the snapshot; with an order in flight that gap would read
-//     as a mismatch. Between quiet points the previous verdict stands.
+//   * Every snapshot is compared once, whether or not an order of this process is still in flight. The comparison is on totals (free plus
+//     locked), so an order resting on the exchange moves balance between free and locked and changes no total: it cannot read as a mismatch. The
+//     comparison used to wait for a quiet point (no order in flight); a resting order can keep that from ever coming, and the previous verdict
+//     then stood unchecked for as long as the order rested. Now the first difference closes the gate at once, with no second snapshot as grace;
+//     the next consistent snapshot opens it again. The cost is the gap described in the last point but one.
 //   * A snapshot is compared only if its fetch began after the ledger last changed. The user-data stream is faster than the periodic account
 //     fetch, so a snapshot requested before a fill was booked still shows the balances from before it, and compared with a ledger that has the
 //     fill it reads as a mismatch (seen on Testnet, 2026-12-06: one transient block after a SELL, cleared by the next snapshot). The gate watches
@@ -19,10 +21,10 @@
 //     its fetch started at, the same clock) is not later: a request that started after the ledger booked the fill is answered by an exchange that
 //     has already processed it. The exchange's event times are a different clock and are not used. The ledger's state when the gate first looks
 //     (a restart recovered it) counts as already seen. While deferring, the previous verdict stands, but not for long: a ledger change that no
-//     snapshot has answered for kReconcileMaxDeferMs closes the gate (SnapshotBehindLedger) until one does. The bound is looked at only at quiet
-//     points, like every comparison; with an order in flight the previous verdict stands.
-//   * The opposite gap (the snapshot already holds a fill the ledger has not received yet) is not detected here: it needs the order side's
-//     completion, which this gate does not have. It closes the gate only until the next snapshot, the safe direction.
+//     snapshot has answered for kReconcileMaxDeferMs closes the gate (SnapshotBehindLedger) until one does. The bound is looked at on every call.
+//   * The opposite gap (the snapshot already holds a fill the ledger has not received yet) is not told apart from a real difference here: it
+//     needs the order side's completion, which this gate does not have. It closes the gate (BalanceMismatch) until the next snapshot, the safe
+//     direction; with an order in flight this can happen after any fill, and costs a short block, not a missed difference.
 //   * The one snapshot that equals the opening snapshot, with nothing in the ledger, is the baseline itself and counts as consistent: without
 //     this the first order would wait for the second account snapshot.
 //   * The order side of reconcile_spot_ledger() is not used: the order tracker holds in-flight orders only (a completed order is released), so
@@ -103,13 +105,12 @@ public:
     [[nodiscard]] std::int64_t first_actual() const noexcept { return first_actual_; }
 
     // `current` is the latest authoritative account snapshot (nullptr until there is one); `ledger_healthy` is the feeder's healthy();
-    // `no_order_in_flight` is the order tracker being empty; `steady_now_ms` is the steady-clock reading of this loop pass -- the clock the snapshot's
-    // own stamp is read from. Returns true when the state or the reason changed (the caller prints that).
-    bool update(DurableSpotLedgerStore& store, const AccountSnapshot* current, bool ledger_healthy, bool no_order_in_flight,
-                std::int64_t steady_now_ms) noexcept {
+    // `steady_now_ms` is the steady-clock reading of this loop pass -- the clock the snapshot's own stamp is read from. Returns true when the state
+    // or the reason changed (the caller prints that).
+    bool update(DurableSpotLedgerStore& store, const AccountSnapshot* current, bool ledger_healthy, std::int64_t steady_now_ms) noexcept {
         const ReconcileGateState before_state = state_;
         const ReconcileGateReason before_reason = reason_;
-        step(store, current, ledger_healthy, no_order_in_flight, steady_now_ms);
+        step(store, current, ledger_healthy, steady_now_ms);
         return state_ != before_state || reason_ != before_reason;
     }
 
@@ -119,8 +120,7 @@ private:
         reason_ = reason;
     }
 
-    void step(DurableSpotLedgerStore& store, const AccountSnapshot* current, bool ledger_healthy, bool no_order_in_flight,
-              std::int64_t steady_now_ms) noexcept {
+    void step(DurableSpotLedgerStore& store, const AccountSnapshot* current, bool ledger_healthy, std::int64_t steady_now_ms) noexcept {
         if (!ledger_healthy || store.status() != DurableLedgerStatus::Ready) {
             set(ReconcileGateState::Blocked, ReconcileGateReason::LedgerUnhealthy);
             return;
@@ -139,7 +139,6 @@ private:
         if (current == nullptr) return;
         const std::int64_t stamp = current->timestamp_ms();
         const bool already_compared = compared_any_ && stamp == last_stamp_;
-        if (!no_order_in_flight) return;  // compare at a quiet point
         if (!already_compared && stamp <= last_change_ms_) {
             // The snapshot was requested before the ledger booked its latest change: it may still show the balances from before it.
             if (stamp != last_deferred_stamp_) {
