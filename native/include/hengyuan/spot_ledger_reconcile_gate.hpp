@@ -25,6 +25,9 @@
 //   * The opposite gap (the snapshot already holds a fill the ledger has not received yet) is not told apart from a real difference here: it
 //     needs the order side's completion, which this gate does not have. It closes the gate (BalanceMismatch) until the next snapshot, the safe
 //     direction; with an order in flight this can happen after any fill, and costs a short block, not a missed difference.
+//   * When a comparison closes the gate on a difference, the gate can also say whether the difference could be fill(s) of orders still in flight that the
+//     ledger has not received (spot_ledger_inflight_bounds.hpp: a label for the operator, in the status line and in a counter). It never changes what
+//     the gate does: the gate is closed either way, and a deposit of the right size and sign carries the same label.
 //   * The one snapshot that equals the opening snapshot, with nothing in the ledger, is the baseline itself and counts as consistent: without
 //     this the first order would wait for the second account snapshot.
 //   * The order side of reconcile_spot_ledger() is not used: the order tracker holds in-flight orders only (a completed order is released), so
@@ -37,6 +40,7 @@
 
 #include <hengyuan/account_truth.hpp>
 #include <hengyuan/durable_spot_ledger.hpp>
+#include <hengyuan/spot_ledger_inflight_bounds.hpp>
 #include <hengyuan/spot_ledger_reconciler.hpp>
 
 #include <cstddef>
@@ -97,6 +101,11 @@ public:
     [[nodiscard]] std::size_t last_differences() const noexcept { return last_differences_; }
     // Snapshots that were not compared because their fetch began before the ledger last changed (each counted once).
     [[nodiscard]] std::uint64_t deferrals() const noexcept { return deferrals_; }
+    // The last comparison closed the gate on a difference that could be fills of orders in flight (a label only; see above). False when the last
+    // comparison was consistent, when no bounds source was given, or when the difference does not fit.
+    [[nodiscard]] bool last_mismatch_fits_in_flight_fill() const noexcept { return mismatch_in_flight_; }
+    // Comparisons that closed the gate on a difference carrying that label, in total.
+    [[nodiscard]] std::uint64_t in_flight_labelled_mismatches() const noexcept { return in_flight_labelled_; }
     // The first difference of the last comparison, for the operator to read (meaningful when last_differences() > 0). A ledger asset the account
     // scope does not carry (a commission paid in BNB when the scope is BTC and USDT) shows up here as that asset with actual 0.
     [[nodiscard]] LedgerDiscrepancyKind first_kind() const noexcept { return first_kind_; }
@@ -107,10 +116,12 @@ public:
     // `current` is the latest authoritative account snapshot (nullptr until there is one); `ledger_healthy` is the feeder's healthy();
     // `steady_now_ms` is the steady-clock reading of this loop pass -- the clock the snapshot's own stamp is read from. Returns true when the state
     // or the reason changed (the caller prints that).
-    bool update(DurableSpotLedgerStore& store, const AccountSnapshot* current, bool ledger_healthy, std::int64_t steady_now_ms) noexcept {
+    // `in_flight` (optional) is asked for the orders that may still fill, only when a comparison found a difference, to label it.
+    bool update(DurableSpotLedgerStore& store, const AccountSnapshot* current, bool ledger_healthy, std::int64_t steady_now_ms,
+                const InFlightBoundsSource& in_flight = InFlightBoundsSource{}) noexcept {
         const ReconcileGateState before_state = state_;
         const ReconcileGateReason before_reason = reason_;
-        step(store, current, ledger_healthy, steady_now_ms);
+        step(store, current, ledger_healthy, steady_now_ms, in_flight);
         return state_ != before_state || reason_ != before_reason;
     }
 
@@ -120,7 +131,8 @@ private:
         reason_ = reason;
     }
 
-    void step(DurableSpotLedgerStore& store, const AccountSnapshot* current, bool ledger_healthy, std::int64_t steady_now_ms) noexcept {
+    void step(DurableSpotLedgerStore& store, const AccountSnapshot* current, bool ledger_healthy, std::int64_t steady_now_ms,
+              const InFlightBoundsSource& in_flight) noexcept {
         if (!ledger_healthy || store.status() != DurableLedgerStatus::Ready) {
             set(ReconcileGateState::Blocked, ReconcileGateReason::LedgerUnhealthy);
             return;
@@ -156,6 +168,7 @@ private:
         last_stamp_ = stamp;
         change_pending_ = false;
         ++comparisons_;
+        mismatch_in_flight_ = false;
         if (stamp == opening_.timestamp_ms() && store.projection().event_count() == 0) {
             last_differences_ = 0;
             first_subject_[0] = '\0';
@@ -167,10 +180,20 @@ private:
         last_differences_ = report.total;
         remember_first(report);
         if (report.block_risk_increase()) {
+            label_mismatch(report, in_flight);
             set(ReconcileGateState::Blocked, ReconcileGateReason::BalanceMismatch);
         } else {
             set(ReconcileGateState::Verified, ReconcileGateReason::None);
         }
+    }
+
+    // Only a label: asks which orders could still fill, and whether the difference fits what they could account for.
+    void label_mismatch(const LedgerReconciliationReport& report, const InFlightBoundsSource& in_flight) noexcept {
+        if (!in_flight.valid()) return;
+        InFlightFillBounds bounds{};
+        if (!in_flight.fill(bounds)) return;
+        mismatch_in_flight_ = mismatch_could_be_in_flight_fill(report, bounds);
+        if (mismatch_in_flight_) ++in_flight_labelled_;
     }
 
     // The ledger's event count is the gate's view of "the ledger changed". The first look only records it (a ledger a restart recovered is not a
@@ -216,6 +239,8 @@ private:
     std::int64_t pending_since_ms_{0};
     std::int64_t last_deferred_stamp_{0};
     std::uint64_t deferrals_{0};
+    bool mismatch_in_flight_{false};
+    std::uint64_t in_flight_labelled_{0};
     std::uint64_t comparisons_{0};
     std::size_t last_differences_{0};
     LedgerDiscrepancyKind first_kind_{LedgerDiscrepancyKind::BalanceMismatch};

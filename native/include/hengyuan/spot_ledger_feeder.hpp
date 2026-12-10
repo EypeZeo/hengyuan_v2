@@ -20,6 +20,7 @@
 #include <hengyuan/binance_user_data_event.hpp>
 #include <hengyuan/order_fill_context.hpp>
 #include <hengyuan/spot_ledger_feed.hpp>
+#include <hengyuan/spot_ledger_inflight_bounds.hpp>
 
 #include <array>
 #include <cstddef>
@@ -92,6 +93,44 @@ public:
             if (!meta_[i].closed && meta_[i].exchange_order_id > 0 && !add_id(out, count, meta_[i].exchange_order_id)) complete = false;
         }
         return complete;
+    }
+
+    // The reconcile gate's way to ask what the orders that may still fill could account for (spot_ledger_inflight_bounds.hpp). The feeder must outlive it.
+    [[nodiscard]] InFlightBoundsSource bounds_source() const noexcept {
+        return InFlightBoundsSource{this, &SpotLedgerFeeder::bounds_trampoline};
+    }
+
+    // One bound per retained order no report has closed yet: its sides, assets and the quantity the ledger has not posted for it yet. `complete` is
+    // false when some order that may still fill cannot be bounded: one `live` tracks that the feeder does not retain, a quantity of 0 (unknown), a symbol
+    // the feeder has no identity for, or a scale beyond the balance scale. The return value is always true (the source contract); a caller reads `complete`.
+    bool collect_in_flight_bounds(InFlightFillBounds& out) const noexcept {
+        out = InFlightFillBounds{};
+        live_.for_each([&](std::string_view coid, const OrderFillContextEntry&) {
+            if (find_meta(coid) == nullptr) out.complete = false;
+        });
+        for (std::size_t i = 0; i < meta_count_; ++i) {
+            const Meta& m = meta_[i];
+            if (m.closed) continue;
+            const OrderFillContextEntry* entry = cache_.find(std::string_view(m.coid));
+            const SpotSymbolIdentity* identity = entry != nullptr ? find_identity(entry->symbol_id) : nullptr;
+            std::int64_t intended = 0;
+            if (entry == nullptr || identity == nullptr || entry->intended_qty_ticks <= 0 ||
+                !inflight_qty_to_balance_ticks(entry->intended_qty_ticks, entry->qty_scale, intended) || out.count >= out.orders.size()) {
+                out.complete = false;
+                continue;
+            }
+            std::int64_t posted = 0;
+            if (m.exchange_order_id > 0 && !posted_qty_balance_ticks(m.exchange_order_id, entry->qty_scale, posted)) {
+                out.complete = false;
+                continue;
+            }
+            InFlightFillBound& b = out.orders[out.count++];
+            std::memcpy(b.base, identity->base_asset, sizeof(b.base));
+            std::memcpy(b.quote, identity->quote_asset, sizeof(b.quote));
+            b.side = entry->side;
+            b.max_base_ticks = intended > posted ? intended - posted : 0;
+        }
+        return true;
     }
 
     // Closed orders `live` does not track: what a rotation can still turn into room.
@@ -182,6 +221,29 @@ private:
         if (m == nullptr) return;
         if (ev.exchange_order_id > 0) m->exchange_order_id = ev.exchange_order_id;
         if (ev.order_status_known && is_terminal(ev.order_status)) m->closed = true;
+    }
+
+    [[nodiscard]] const SpotSymbolIdentity* find_identity(std::uint32_t symbol_id) const noexcept {
+        for (const SpotSymbolIdentity& identity : symbols_) {
+            if (identity.symbol_id == symbol_id) return &identity;
+        }
+        return nullptr;
+    }
+
+    // What the ledger's current epoch holds for an order, in balance ticks; 0 for one it does not hold (never posted, or retired).
+    [[nodiscard]] bool posted_qty_balance_ticks(std::int64_t exchange_order_id, std::uint8_t qty_scale, std::int64_t& out) const noexcept {
+        out = 0;
+        const auto& projection = store_.projection();
+        for (std::size_t i = 0; i < projection.order_count(); ++i) {
+            SpotLedgerProjection::OrderView view{};
+            if (!projection.order_at(i, view) || view.exchange_order_id != exchange_order_id) continue;
+            return inflight_qty_to_balance_ticks(view.cumulative_filled_qty_ticks, qty_scale, out);
+        }
+        return true;
+    }
+
+    static bool bounds_trampoline(const void* self, InFlightFillBounds& out) noexcept {
+        return static_cast<const SpotLedgerFeeder*>(self)->collect_in_flight_bounds(out);
     }
 
     struct Meta {

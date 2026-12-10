@@ -225,4 +225,70 @@ TEST_F(SpotLedgerFeederTest, ReportsThatAreNotTradesAreIgnoredAndAnUnconfirmedAp
     EXPECT_FALSE(feeder_->clean());
 }
 
+// Slice 14: what the orders that may still fill could account for (spot_ledger_inflight_bounds.hpp), as the feeder reports it for the reconcile gate.
+TEST_F(SpotLedgerFeederTest, AnOrderTheLiveTableTracksAndTheFeederDoesNotRetainMakesTheBoundsIncomplete) {
+    hy::InFlightFillBounds bounds{};
+    ASSERT_TRUE(feeder_->collect_in_flight_bounds(bounds));  // the order SetUp tracked before any tap was installed
+    EXPECT_FALSE(bounds.complete);
+    EXPECT_EQ(bounds.count, 0u);
+}
+
+TEST_F(SpotLedgerFeederTest, ARetainedOrderGivesItsUnpostedQuantityInBalanceTicks) {
+    live_.remove(coid().view());
+    live_.set_track_tap(feeder_->track_tap());
+    ASSERT_TRUE(live_.track(coid(2).view(), 0, hy::OrderSide::Buy, 2, 3, 4, 3000, "BTCUSDT"));  // 3.000 BTC
+    hy::InFlightFillBounds bounds{};
+    ASSERT_TRUE(feeder_->collect_in_flight_bounds(bounds));
+    ASSERT_TRUE(bounds.complete);
+    ASSERT_EQ(bounds.count, 1u);
+    EXPECT_STREQ(bounds.orders[0].base, "BTC");
+    EXPECT_STREQ(bounds.orders[0].quote, "USDT");
+    EXPECT_EQ(bounds.orders[0].side, hy::OrderSide::Buy);
+    EXPECT_EQ(bounds.orders[0].max_base_ticks, 3 * kOne);
+
+    const auto tap = feeder_->tap();
+    drain({trade(1, 2)}, &tap);  // 1.000 BTC posted for it
+    ASSERT_TRUE(feeder_->collect_in_flight_bounds(bounds));
+    ASSERT_TRUE(bounds.complete);
+    ASSERT_EQ(bounds.count, 1u);
+    EXPECT_EQ(bounds.orders[0].max_base_ticks, 2 * kOne) << "what the ledger holds for it is taken off";
+}
+
+TEST_F(SpotLedgerFeederTest, AnOrderAFinalReportClosedIsNotInTheBoundsEvenWhileTheLiveTableStillTracksIt) {
+    live_.remove(coid().view());
+    live_.set_track_tap(feeder_->track_tap());
+    ASSERT_TRUE(live_.track(coid(2).view(), 0, hy::OrderSide::Buy, 2, 3, 4, 1000, "BTCUSDT"));
+    auto closing = trade(1, 2);
+    closing.order_status = hy::OrderState::Filled;
+    const auto tap = feeder_->tap();
+    drain({closing}, &tap);
+    hy::InFlightFillBounds bounds{};
+    ASSERT_TRUE(feeder_->collect_in_flight_bounds(bounds));
+    EXPECT_TRUE(bounds.complete);
+    EXPECT_EQ(bounds.count, 0u);
+}
+
+TEST_F(SpotLedgerFeederTest, AnOrderWhoseQuantityIsUnknownCannotBeBounded) {
+    live_.remove(coid().view());
+    live_.set_track_tap(feeder_->track_tap());
+    ASSERT_TRUE(live_.track(coid(2).view(), 0, hy::OrderSide::Sell, 2, 3, 4, 0, "BTCUSDT"));  // intended quantity 0 = unknown
+    hy::InFlightFillBounds bounds{};
+    ASSERT_TRUE(feeder_->collect_in_flight_bounds(bounds));
+    EXPECT_FALSE(bounds.complete);
+    EXPECT_EQ(bounds.count, 0u);
+}
+
+TEST_F(SpotLedgerFeederTest, TheBoundsSourceReachesTheSameAnswer) {
+    live_.remove(coid().view());
+    live_.set_track_tap(feeder_->track_tap());
+    ASSERT_TRUE(live_.track(coid(2).view(), 0, hy::OrderSide::Sell, 2, 3, 4, 1000, "BTCUSDT"));
+    const hy::InFlightBoundsSource source = feeder_->bounds_source();
+    ASSERT_TRUE(source.valid());
+    hy::InFlightFillBounds bounds{};
+    ASSERT_TRUE(source.fill(bounds));
+    ASSERT_EQ(bounds.count, 1u);
+    EXPECT_EQ(bounds.orders[0].side, hy::OrderSide::Sell);
+    EXPECT_EQ(bounds.orders[0].max_base_ticks, kOne);
+}
+
 }  // namespace

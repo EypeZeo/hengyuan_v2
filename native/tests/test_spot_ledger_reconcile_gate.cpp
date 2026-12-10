@@ -14,9 +14,12 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #ifdef _WIN32
@@ -479,6 +482,7 @@ TEST(ReconcileGateWiring, TheHarnessUpdatesTheGateEveryLoopAndOrdersWaitForIt) {
     EXPECT_EQ(after.find("tracker().count()"), std::string::npos) << "no quiet point: compared with orders in flight too";
     EXPECT_NE(after.find("holder().view()"), std::string::npos) << "against the authoritative snapshot";
     EXPECT_NE(after.find("steady_ms"), std::string::npos) << "the clock the snapshot stamps are read from";
+    EXPECT_NE(after.find("bounds_source()"), std::string::npos) << "the label asks the feeder which orders could still fill";
     const auto tick = src.find("private_pipeline->reconcile_tick(", at);
     ASSERT_NE(tick, std::string::npos);
     EXPECT_LT(tick - at, 900u) << "before the reconcile tick of the same loop pass";
@@ -490,6 +494,147 @@ TEST(ReconcileGateWiring, TheHarnessUpdatesTheGateEveryLoopAndOrdersWaitForIt) {
     const std::string around = src.substr(g > 200 ? g - 200 : 0, 600);
     EXPECT_NE(around.find("spot_ledger_opening_ready"), std::string::npos);
     EXPECT_NE(around.find("recovery().state() == RunState::Ready"), std::string::npos) << "in the same condition that lets service_order run";
+}
+
+// Slice 14: the label on a difference (spot_ledger_inflight_bounds.hpp). It never changes what the gate does: every case below ends Blocked.
+hy::InFlightFillBound bound(hy::OrderSide side, std::int64_t max_base_ticks, const char* base = "BTC", const char* quote = "USDT") {
+    hy::InFlightFillBound b{};
+    std::strncpy(b.base, base, sizeof(b.base) - 1);
+    std::strncpy(b.quote, quote, sizeof(b.quote) - 1);
+    b.side = side;
+    b.max_base_ticks = max_base_ticks;
+    return b;
+}
+
+hy::InFlightFillBounds bounds_of(std::initializer_list<hy::InFlightFillBound> orders, bool complete = true) {
+    hy::InFlightFillBounds out{};
+    for (const auto& o : orders) out.orders[out.count++] = o;
+    out.complete = complete;
+    return out;
+}
+
+hy::LedgerReconciliationReport report_of(std::initializer_list<std::tuple<const char*, std::int64_t, std::int64_t>> rows,
+                                         hy::LedgerDiscrepancyKind kind = hy::LedgerDiscrepancyKind::BalanceMismatch) {
+    hy::LedgerReconciliationReport report{};
+    for (const auto& [asset, expected, actual] : rows) hy::detail::recon_add(report, kind, asset, expected, actual);
+    return report;
+}
+
+hy::InFlightBoundsSource source_of(const hy::InFlightFillBounds& bounds) {
+    return hy::InFlightBoundsSource{&bounds, +[](const void* context, hy::InFlightFillBounds& out) noexcept {
+                                        out = *static_cast<const hy::InFlightFillBounds*>(context);
+                                        return true;
+                                    }};
+}
+
+TEST(InFlightBoundsTest, ABuyFillNotYetPostedFitsItsBaseQuantityAndTheQuoteGoingDown) {
+    const auto bounds = bounds_of({bound(hy::OrderSide::Buy, kOne)});
+    // BTC up by half of what the order could still fill, USDT down, a commission asset down
+    EXPECT_TRUE(hy::mismatch_could_be_in_flight_fill(
+        report_of({{"BTC", 0, kOne / 2}, {"USDT", 10'000 * kOne, 9'950 * kOne}, {"BNB", kOne, kOne - 100}}), bounds));
+    EXPECT_TRUE(hy::mismatch_could_be_in_flight_fill(report_of({{"BTC", 0, kOne}}), bounds)) << "exactly the unposted quantity";
+}
+
+TEST(InFlightBoundsTest, MoreThanTheOrderCouldStillFillIsNotExplained) {
+    const auto bounds = bounds_of({bound(hy::OrderSide::Buy, kOne)});
+    EXPECT_FALSE(hy::mismatch_could_be_in_flight_fill(report_of({{"BTC", 0, kOne + 1}}), bounds));
+}
+
+TEST(InFlightBoundsTest, TheWrongDirectionIsNotExplained) {
+    const auto buy = bounds_of({bound(hy::OrderSide::Buy, kOne)});
+    EXPECT_FALSE(hy::mismatch_could_be_in_flight_fill(report_of({{"BTC", kOne, 0}}), buy)) << "a BUY cannot lower the base asset";
+    EXPECT_FALSE(hy::mismatch_could_be_in_flight_fill(report_of({{"BTC", 0, kOne / 2}, {"USDT", 0, 100 * kOne}}), buy))
+        << "a BUY cannot raise the quote asset";
+    const auto sell = bounds_of({bound(hy::OrderSide::Sell, kOne)});
+    EXPECT_TRUE(hy::mismatch_could_be_in_flight_fill(report_of({{"BTC", kOne, kOne / 2}, {"USDT", 0, 50 * kOne}}), sell));
+    EXPECT_FALSE(hy::mismatch_could_be_in_flight_fill(report_of({{"BTC", 0, kOne / 2}}), sell)) << "a SELL cannot raise the base asset";
+}
+
+TEST(InFlightBoundsTest, AnAssetOfNoOrderCanOnlyHaveGoneDown) {
+    const auto bounds = bounds_of({bound(hy::OrderSide::Buy, kOne)});
+    EXPECT_FALSE(hy::mismatch_could_be_in_flight_fill(report_of({{"BTC", 0, kOne / 2}, {"ETH", 0, 5}}), bounds)) << "a deposit of ETH";
+    EXPECT_TRUE(hy::mismatch_could_be_in_flight_fill(report_of({{"BTC", 0, kOne / 2}, {"ETH", 5, 0}}), bounds));
+}
+
+TEST(InFlightBoundsTest, ADifferenceWithNothingOnABaseAssetIsNotAboutAFill) {
+    const auto bounds = bounds_of({bound(hy::OrderSide::Buy, kOne)});
+    EXPECT_FALSE(hy::mismatch_could_be_in_flight_fill(report_of({{"USDT", 10'000 * kOne, 9'900 * kOne}}), bounds));
+}
+
+TEST(InFlightBoundsTest, NoBoundsAnIncompleteSetOrAReportThatIsNotJustBalancesIsNeverExplained) {
+    const auto diff = report_of({{"BTC", 0, kOne / 2}});
+    EXPECT_FALSE(hy::mismatch_could_be_in_flight_fill(diff, bounds_of({})));
+    EXPECT_FALSE(hy::mismatch_could_be_in_flight_fill(diff, bounds_of({bound(hy::OrderSide::Buy, kOne)}, false)));
+    EXPECT_FALSE(hy::mismatch_could_be_in_flight_fill(report_of({{"BTC", 0, kOne / 2}}, hy::LedgerDiscrepancyKind::ArithmeticOverflow),
+                                                       bounds_of({bound(hy::OrderSide::Buy, kOne)})));
+    EXPECT_FALSE(hy::mismatch_could_be_in_flight_fill(hy::LedgerReconciliationReport{}, bounds_of({bound(hy::OrderSide::Buy, kOne)})));
+    hy::LedgerReconciliationReport truncated = diff;
+    truncated.total = truncated.count + 1;
+    EXPECT_FALSE(hy::mismatch_could_be_in_flight_fill(truncated, bounds_of({bound(hy::OrderSide::Buy, kOne)})));
+}
+
+TEST(InFlightBoundsTest, OrdersOfBothSidesOnOneBaseAssetAllowBothDirections) {
+    const auto bounds = bounds_of({bound(hy::OrderSide::Buy, kOne), bound(hy::OrderSide::Sell, 2 * kOne)});
+    EXPECT_TRUE(hy::mismatch_could_be_in_flight_fill(report_of({{"BTC", 5 * kOne, 3 * kOne}, {"USDT", 0, 1}}), bounds));
+    EXPECT_FALSE(hy::mismatch_could_be_in_flight_fill(report_of({{"BTC", 5 * kOne, 3 * kOne - 1}}), bounds));
+    EXPECT_TRUE(hy::mismatch_could_be_in_flight_fill(report_of({{"BTC", 0, kOne}}), bounds));
+}
+
+TEST(InFlightBoundsTest, QuantityTicksBecomeBalanceTicksOrFail) {
+    std::int64_t out = 0;
+    EXPECT_TRUE(hy::inflight_qty_to_balance_ticks(1000, 3, out));
+    EXPECT_EQ(out, kOne);
+    EXPECT_TRUE(hy::inflight_qty_to_balance_ticks(5, 8, out));
+    EXPECT_EQ(out, 5);
+    EXPECT_FALSE(hy::inflight_qty_to_balance_ticks(1, 9, out)) << "a scale beyond the balance scale";
+    EXPECT_FALSE(hy::inflight_qty_to_balance_ticks(-1, 3, out));
+    EXPECT_FALSE(hy::inflight_qty_to_balance_ticks(std::numeric_limits<std::int64_t>::max(), 3, out)) << "overflow";
+}
+
+class ReconcileGateLabelTest : public ReconcileGateTest {};
+
+// The snapshot already holds a fill the ledger has not received: the gate closes (as in slice 13), and with the order's bound it says what that looks like.
+TEST_F(ReconcileGateLabelTest, ASnapshotAheadOfTheLedgerIsLabelledAndStillBlocks) {
+    auto store = make_store();
+    hy::SpotLedgerReconcileGate gate;
+    const auto baseline = opening();
+    const auto bounds = bounds_of({bound(hy::OrderSide::Buy, kOne)});
+    const auto source = source_of(bounds);
+    ASSERT_TRUE(gate.update(*store, &baseline, true, seen_before(baseline), source));
+
+    const auto ahead = after_fills(2'000, 1);
+    EXPECT_TRUE(gate.update(*store, &ahead, true, seen_before(ahead), source));
+    EXPECT_EQ(gate.state(), hy::ReconcileGateState::Blocked);
+    EXPECT_EQ(gate.reason(), hy::ReconcileGateReason::BalanceMismatch);
+    EXPECT_TRUE(gate.last_mismatch_fits_in_flight_fill());
+    EXPECT_EQ(gate.in_flight_labelled_mismatches(), 1u);
+
+    ASSERT_EQ(store->append_execution(fill(9001, 1)), hy::LedgerAppendResult::Applied);
+    const auto caught_up = after_fills(3'000, 1);
+    EXPECT_TRUE(gate.update(*store, &caught_up, true, seen_before(caught_up), source));
+    EXPECT_EQ(gate.state(), hy::ReconcileGateState::Verified);
+    EXPECT_FALSE(gate.last_mismatch_fits_in_flight_fill()) << "cleared by a consistent comparison";
+    EXPECT_EQ(gate.in_flight_labelled_mismatches(), 1u) << "the total stays";
+}
+
+TEST_F(ReconcileGateLabelTest, ADifferenceThatDoesNotFitBlocksWithoutTheLabelAndSoDoesOneWithNoSource) {
+    auto store = make_store();
+    hy::SpotLedgerReconcileGate gate;
+    const auto baseline = opening();
+    const auto too_small = bounds_of({bound(hy::OrderSide::Buy, kOne / 2)});
+    ASSERT_TRUE(gate.update(*store, &baseline, true, seen_before(baseline), source_of(too_small)));
+
+    const auto ahead = after_fills(2'000, 1);  // a whole BTC, the order could account for half
+    EXPECT_TRUE(gate.update(*store, &ahead, true, seen_before(ahead), source_of(too_small)));
+    EXPECT_EQ(gate.state(), hy::ReconcileGateState::Blocked);
+    EXPECT_FALSE(gate.last_mismatch_fits_in_flight_fill());
+    EXPECT_EQ(gate.in_flight_labelled_mismatches(), 0u);
+
+    hy::SpotLedgerReconcileGate bare;
+    ASSERT_TRUE(bare.update(*store, &baseline, true, seen_before(baseline)));
+    EXPECT_TRUE(bare.update(*store, &ahead, true, seen_before(ahead)));
+    EXPECT_EQ(bare.state(), hy::ReconcileGateState::Blocked);
+    EXPECT_FALSE(bare.last_mismatch_fits_in_flight_fill());
 }
 
 }  // namespace
