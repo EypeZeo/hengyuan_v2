@@ -414,6 +414,17 @@ if(HY_BUILD_TESTS)
             "-DSCRATCH_ROOT=${CMAKE_CURRENT_BINARY_DIR}"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_kill_switch_latency_smoke.cmake")
 
+    # Latency probe for the durable spot ledger (LEDGER-01, the number P2-004's budget still needs): a measuring tool run by hand on the target
+    # host. The ctest entry is only a smoke run (it checks the report is complete, never how large a number is).
+    add_executable(spot_ledger_append_latency_probe tests/helpers/spot_ledger_append_latency_probe.cpp)
+    target_link_libraries(spot_ledger_append_latency_probe PRIVATE hengyuan_core)
+    hengyuan_set_warnings(spot_ledger_append_latency_probe)
+    add_test(NAME SpotLedgerAppendLatencyProbeSmoke
+        COMMAND ${CMAKE_COMMAND}
+            "-DPROBE=$<TARGET_FILE:spot_ledger_append_latency_probe>"
+            "-DSCRATCH_ROOT=${CMAKE_CURRENT_BINARY_DIR}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_spot_ledger_append_latency_smoke.cmake")
+
     add_executable(test_spot_ledger_projection tests/test_spot_ledger_projection.cpp)
     target_link_libraries(test_spot_ledger_projection PRIVATE hengyuan_core GTest::gtest_main)
     hengyuan_set_warnings(test_spot_ledger_projection)
