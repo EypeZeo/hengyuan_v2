@@ -2,6 +2,7 @@
 #include <gtest/gtest.h>
 #include <hengyuan/durable_spot_ledger.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstring>
@@ -392,6 +393,238 @@ TEST_F(DurableSpotLedgerTest, SecondWriterCannotRecoverTheSameWal) {
     auto second = make_store();
     EXPECT_FALSE(second->recover());
     EXPECT_EQ(second->status(), hy::DurableLedgerStatus::Corrupt);
+}
+
+// ---- The tip and the checkpoint are two-slot files overwritten in place (durable_anchor_file.hpp). ----
+
+constexpr std::size_t kAnchorSlot = hy::DurableAnchorFile::kSlotSize;
+constexpr std::size_t kAnchorSize = hy::DurableAnchorFile::kFileSize;
+
+std::vector<unsigned char> read_file_bytes(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    return std::vector<unsigned char>((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+}
+
+void write_file_bytes(const std::string& path, const std::vector<unsigned char>& bytes) {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+}
+
+// Damages one byte inside the record of `slot`, the way a torn sector write would leave it.
+void tear_slot(const std::string& path, std::size_t slot) {
+    auto bytes = read_file_bytes(path);
+    ASSERT_EQ(bytes.size(), kAnchorSize);
+    bytes[slot * kAnchorSlot + 20] ^= 0x5A;
+    write_file_bytes(path, bytes);
+}
+
+bool slot_equal(const std::vector<unsigned char>& a, const std::vector<unsigned char>& b, std::size_t slot) {
+    return std::equal(a.begin() + static_cast<std::ptrdiff_t>(slot * kAnchorSlot), a.begin() + static_cast<std::ptrdiff_t>((slot + 1) * kAnchorSlot),
+                      b.begin() + static_cast<std::ptrdiff_t>(slot * kAnchorSlot));
+}
+
+TEST_F(DurableSpotLedgerTest, EveryAppendOverwritesTheOtherSlotOfBothAnchorsAndNeverTheNewestOne) {
+    const auto tip = hy::DurableSpotLedgerStore::wal_tip_path(config().audit_log_path);
+    const auto checkpoint = hy::DurableSpotLedgerStore::checkpoint_path(config().audit_log_path);
+    auto store = make_store();
+    ASSERT_TRUE(store->recover());
+    auto event = make_event();
+    auto tip_before = read_file_bytes(tip);
+    auto checkpoint_before = read_file_bytes(checkpoint);
+    ASSERT_EQ(tip_before.size(), kAnchorSize);
+    ASSERT_EQ(checkpoint_before.size(), kAnchorSize);
+    // Creation put the first record in slot 0, slot 1 is empty.
+    EXPECT_FALSE(slot_equal(tip_before, std::vector<unsigned char>(kAnchorSize, 0), 0));
+    EXPECT_TRUE(slot_equal(tip_before, std::vector<unsigned char>(kAnchorSize, 0), 1));
+
+    std::size_t expected_slot = 1;
+    for (std::int64_t i = 1; i <= 4; ++i) {
+        event.trade_id = i;
+        event.cumulative_filled_qty_ticks = i * event.last_fill_qty_ticks;
+        event.cumulative_quote_qty_ticks = i * event.last_quote_qty_ticks;
+        ASSERT_EQ(store->append_execution(event), hy::LedgerAppendResult::Applied);
+        const auto tip_after = read_file_bytes(tip);
+        const auto checkpoint_after = read_file_bytes(checkpoint);
+        ASSERT_EQ(tip_after.size(), kAnchorSize);
+        ASSERT_EQ(checkpoint_after.size(), kAnchorSize);
+        const std::size_t other = 1 - expected_slot;
+        EXPECT_FALSE(slot_equal(tip_before, tip_after, expected_slot)) << "append " << i;
+        EXPECT_TRUE(slot_equal(tip_before, tip_after, other)) << "append " << i;
+        EXPECT_FALSE(slot_equal(checkpoint_before, checkpoint_after, expected_slot)) << "append " << i;
+        EXPECT_TRUE(slot_equal(checkpoint_before, checkpoint_after, other)) << "append " << i;
+        tip_before = tip_after;
+        checkpoint_before = checkpoint_after;
+        expected_slot = other;
+    }
+    store.reset();
+    auto recovered = make_store();
+    ASSERT_TRUE(recovered->recover());
+    EXPECT_EQ(recovered->projection().event_count(), 4u);
+}
+
+TEST_F(DurableSpotLedgerTest, ATornNewestSlotFallsBackToTheOtherOneAndIsRepaired) {
+    auto store = make_store();
+    ASSERT_TRUE(store->recover());
+    auto event = make_event();
+    for (std::int64_t i = 1; i <= 3; ++i) {
+        event.trade_id = i;
+        event.cumulative_filled_qty_ticks = i * event.last_fill_qty_ticks;
+        event.cumulative_quote_qty_ticks = i * event.last_quote_qty_ticks;
+        ASSERT_EQ(store->append_execution(event), hy::LedgerAppendResult::Applied);
+    }
+    store.reset();
+    // Creation wrote sequence 0 to slot 0, then the appends alternated 1, 0, 1: sequence 3 is in slot 1, the newest. Tear it.
+    const auto tip = hy::DurableSpotLedgerStore::wal_tip_path(config().audit_log_path);
+    const auto checkpoint = hy::DurableSpotLedgerStore::checkpoint_path(config().audit_log_path);
+    tear_slot(tip, 1);
+    tear_slot(checkpoint, 1);
+
+    auto recovered = make_store();
+    ASSERT_TRUE(recovered->recover());  // the tip is one frame behind (sequence 2 of 3 frames), the checkpoint any distance behind
+    EXPECT_EQ(recovered->projection().event_count(), 3u);
+    EXPECT_EQ(recovered->wal_sequence(), 3u);
+    event.trade_id = 4;
+    event.cumulative_filled_qty_ticks = 4 * event.last_fill_qty_ticks;
+    event.cumulative_quote_qty_ticks = 4 * event.last_quote_qty_ticks;
+    ASSERT_EQ(recovered->append_execution(event), hy::LedgerAppendResult::Applied);
+    recovered.reset();
+
+    auto again = make_store();
+    ASSERT_TRUE(again->recover());
+    EXPECT_EQ(again->projection().event_count(), 4u);
+}
+
+TEST_F(DurableSpotLedgerTest, ATornOlderSlotIsHarmless) {
+    auto store = make_store();
+    ASSERT_TRUE(store->recover());
+    auto event = make_event();
+    for (std::int64_t i = 1; i <= 3; ++i) {
+        event.trade_id = i;
+        event.cumulative_filled_qty_ticks = i * event.last_fill_qty_ticks;
+        event.cumulative_quote_qty_ticks = i * event.last_quote_qty_ticks;
+        ASSERT_EQ(store->append_execution(event), hy::LedgerAppendResult::Applied);
+    }
+    store.reset();
+    tear_slot(hy::DurableSpotLedgerStore::wal_tip_path(config().audit_log_path), 0);
+    tear_slot(hy::DurableSpotLedgerStore::checkpoint_path(config().audit_log_path), 0);
+    auto recovered = make_store();
+    ASSERT_TRUE(recovered->recover());
+    EXPECT_EQ(recovered->projection().event_count(), 3u);
+    // The torn slot is the one the next write replaces, and it must still leave a valid newest record behind.
+    event.trade_id = 4;
+    event.cumulative_filled_qty_ticks = 4 * event.last_fill_qty_ticks;
+    event.cumulative_quote_qty_ticks = 4 * event.last_quote_qty_ticks;
+    ASSERT_EQ(recovered->append_execution(event), hy::LedgerAppendResult::Applied);
+    recovered.reset();
+    auto again = make_store();
+    ASSERT_TRUE(again->recover());
+    EXPECT_EQ(again->projection().event_count(), 4u);
+}
+
+TEST_F(DurableSpotLedgerTest, AnAnchorWithNoValidSlotFailsClosedAndIsLeftAsFound) {
+    {
+        auto store = make_store();
+        ASSERT_TRUE(store->recover());
+        ASSERT_EQ(store->append_execution(make_event()), hy::LedgerAppendResult::Applied);
+    }
+    const auto tip = hy::DurableSpotLedgerStore::wal_tip_path(config().audit_log_path);
+    const auto checkpoint = hy::DurableSpotLedgerStore::checkpoint_path(config().audit_log_path);
+    for (const auto& path : {tip, checkpoint}) {
+        const auto original = read_file_bytes(path);
+        tear_slot(path, 0);
+        tear_slot(path, 1);
+        const auto damaged = read_file_bytes(path);
+        auto corrupt = make_store();
+        EXPECT_FALSE(corrupt->recover()) << path;
+        EXPECT_EQ(corrupt->status(), hy::DurableLedgerStatus::Corrupt) << path;
+        corrupt.reset();
+        EXPECT_EQ(read_file_bytes(path), damaged) << path;  // evidence: recovery must not have replaced it
+        write_file_bytes(path, original);                   // restore for the next anchor
+    }
+    auto healthy = make_store();
+    EXPECT_TRUE(healthy->recover());
+}
+
+TEST_F(DurableSpotLedgerTest, AnAnchorOfAnyOtherSizeFailsClosedAndIsLeftAsFound) {
+    {
+        auto store = make_store();
+        ASSERT_TRUE(store->recover());
+        ASSERT_EQ(store->append_execution(make_event()), hy::LedgerAppendResult::Applied);
+    }
+    const auto tip = hy::DurableSpotLedgerStore::wal_tip_path(config().audit_log_path);
+    const auto checkpoint = hy::DurableSpotLedgerStore::checkpoint_path(config().audit_log_path);
+    for (const auto& path : {tip, checkpoint}) {
+        const auto original = read_file_bytes(path);
+        ASSERT_EQ(original.size(), kAnchorSize);
+        // The previous format: one bare record, no slots. A shorter, a longer and an empty file are no better.
+        for (const std::size_t size : {std::size_t{93}, kAnchorSize - 1, kAnchorSize + 1, std::size_t{0}}) {
+            std::vector<unsigned char> resized(original.begin(), original.begin() + static_cast<std::ptrdiff_t>(std::min(size, original.size())));
+            resized.resize(size, 0);
+            write_file_bytes(path, resized);
+            auto corrupt = make_store();
+            EXPECT_FALSE(corrupt->recover()) << path << " size " << size;
+            EXPECT_EQ(corrupt->status(), hy::DurableLedgerStatus::Corrupt) << path << " size " << size;
+            corrupt.reset();
+            EXPECT_EQ(read_file_bytes(path), resized) << path << " size " << size;
+        }
+        write_file_bytes(path, original);
+    }
+    auto healthy = make_store();
+    EXPECT_TRUE(healthy->recover());
+}
+
+TEST_F(DurableSpotLedgerTest, AWalTipTwoFramesBehindIsStillRefused) {
+    const auto tip = hy::DurableSpotLedgerStore::wal_tip_path(config().audit_log_path);
+    std::vector<unsigned char> early;
+    {
+        auto store = make_store();
+        ASSERT_TRUE(store->recover());
+        auto event = make_event();
+        ASSERT_EQ(store->append_execution(event), hy::LedgerAppendResult::Applied);
+        early = read_file_bytes(tip);  // slots hold sequence 0 and 1
+        for (std::int64_t i = 2; i <= 3; ++i) {
+            event.trade_id = i;
+            event.cumulative_filled_qty_ticks = i * event.last_fill_qty_ticks;
+            event.cumulative_quote_qty_ticks = i * event.last_quote_qty_ticks;
+            ASSERT_EQ(store->append_execution(event), hy::LedgerAppendResult::Applied);
+        }
+    }
+    write_file_bytes(tip, early);  // a copy of the anchor from two appends ago: the WAL is two frames ahead of it
+    auto stale = make_store();
+    EXPECT_FALSE(stale->recover());
+    EXPECT_EQ(stale->status(), hy::DurableLedgerStatus::Corrupt);
+}
+
+TEST_F(DurableSpotLedgerTest, ARetriedCheckpointOfTheSameSequenceKeepsAValidSlotAndTheNextAppendsStillRecover) {
+    auto store = make_store();
+    ASSERT_TRUE(store->recover());
+    auto event = make_event();
+    ASSERT_EQ(store->append_execution(event), hy::LedgerAppendResult::Applied);
+    hy::DurableSpotLedgerTestHooks::crash_at(hy::LedgerCrashPoint::AfterCheckpoint);
+    event.trade_id = 2;
+    event.cumulative_filled_qty_ticks = 2 * event.last_fill_qty_ticks;
+    event.cumulative_quote_qty_ticks = 2 * event.last_quote_qty_ticks;
+    ASSERT_EQ(store->append_execution(event), hy::LedgerAppendResult::CrashInjected);  // sequence 2 is in the checkpoint already
+    ASSERT_TRUE(store->retry_checkpoint());                                             // and is written again, into the other slot
+    event.trade_id = 3;
+    event.cumulative_filled_qty_ticks = 3 * event.last_fill_qty_ticks;
+    event.cumulative_quote_qty_ticks = 3 * event.last_quote_qty_ticks;
+    ASSERT_EQ(store->append_execution(event), hy::LedgerAppendResult::Applied);
+    store.reset();
+    auto recovered = make_store();
+    ASSERT_TRUE(recovered->recover());
+    EXPECT_EQ(recovered->projection().event_count(), 3u);
+    // Whichever slot is torn, the other still carries a record the recovery accepts.
+    recovered.reset();
+    const auto checkpoint = hy::DurableSpotLedgerStore::checkpoint_path(config().audit_log_path);
+    const auto original = read_file_bytes(checkpoint);
+    for (std::size_t slot = 0; slot < 2; ++slot) {
+        tear_slot(checkpoint, slot);
+        auto again = make_store();
+        EXPECT_TRUE(again->recover()) << "slot " << slot;
+        again.reset();
+        write_file_bytes(checkpoint, original);
+    }
 }
 
 }  // namespace
