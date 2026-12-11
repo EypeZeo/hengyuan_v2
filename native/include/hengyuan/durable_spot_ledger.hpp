@@ -9,6 +9,7 @@
 
 #pragma once
 
+#include <hengyuan/durable_anchor_file.hpp>
 #include <hengyuan/durable_log_store.hpp>
 #include <hengyuan/key_ring.hpp>
 #include <hengyuan/secure_wipe.hpp>
@@ -200,13 +201,9 @@ public:
         if (wal_->log_size() > kSpotLedgerFrameSize * kLedgerMaxEvents || !wal_->read_whole_log(log)) {
             return fail_recovery(DurableLedgerStatus::CapacityExceeded);
         }
-        std::vector<std::byte> wal_tip_raw, checkpoint_raw;
-        if ((wal_tip_existed && !wal_->read_tip_anchor(wal_tip_raw)) || !checkpoint_->read_tip_anchor(checkpoint_raw)) {
-            return fail_recovery(DurableLedgerStatus::Corrupt);
-        }
         Tip wal_tip{}, checkpoint{};
-        if ((wal_tip_existed && !decode_tip(wal_tip_raw, kSpotLedgerWalTipMagic, wal_tip)) ||
-            !decode_tip(checkpoint_raw, kSpotLedgerCheckpointMagic, checkpoint)) {
+        if ((wal_tip_existed && !load_anchor(wal_tip_, kSpotLedgerWalTipMagic, wal_tip)) ||
+            !load_anchor(checkpoint_anchor_, kSpotLedgerCheckpointMagic, checkpoint)) {
             return fail_recovery(DurableLedgerStatus::Corrupt);
         }
 
@@ -425,7 +422,7 @@ private:
 
     // Points wal_ and checkpoint_ at an epoch's files. Opens nothing; an epoch already selected keeps its objects (and the locks they hold).
     [[nodiscard]] bool select_epoch(std::uint64_t epoch) noexcept {
-        if (wal_ && checkpoint_ && epoch_ == epoch) return true;
+        if (wal_ && checkpoint_ && wal_tip_ && checkpoint_anchor_ && epoch_ == epoch) return true;
         try {
             const auto tag = ".ledger" + epoch_tag(epoch);
             auto wal = std::make_unique<DurableLogStore>(config_.audit_log_path + tag + ".wal", config_.audit_log_path + tag + ".lock",
@@ -433,8 +430,12 @@ private:
             auto checkpoint = std::make_unique<DurableLogStore>(config_.audit_log_path + tag + ".projection",
                                                                  config_.audit_log_path + tag + ".projection.lock",
                                                                  config_.audit_log_path + tag + ".checkpoint");
+            auto wal_tip = std::make_unique<Anchor>(wal_tip_path(config_.audit_log_path, epoch));
+            auto checkpoint_anchor = std::make_unique<Anchor>(checkpoint_path(config_.audit_log_path, epoch));
             wal_ = std::move(wal);
             checkpoint_ = std::move(checkpoint);
+            wal_tip_ = std::move(wal_tip);
+            checkpoint_anchor_ = std::move(checkpoint_anchor);
             epoch_ = epoch;
             return true;
         } catch (...) {
@@ -553,11 +554,9 @@ private:
         const auto previous = epoch - 1;
         const auto tip_path = wal_tip_path(config_.audit_log_path, previous);
         if (!exists(tip_path)) return true;
-        const auto tag = ".ledger" + epoch_tag(previous);
-        DurableLogStore store(config_.audit_log_path + tag + ".wal", config_.audit_log_path + tag + ".lock", tip_path);
-        std::vector<std::byte> raw;
         Tip tip{};
-        if (!store.read_tip_anchor(raw) || !decode_tip(raw, kSpotLedgerWalTipMagic, tip)) return false;
+        std::size_t slot = 0;
+        if (!newest_anchor_record(tip_path, kSpotLedgerWalTipMagic, tip, slot)) return false;
         return tip.sequence == seed.prev_sequence && tip.frame_mac == seed.prev_wal_mac;
     }
 
@@ -786,18 +785,71 @@ private:
     }
 
     [[nodiscard]] bool write_wal_tip(std::uint64_t sequence, const std::array<std::byte, kMacLen>& frame_mac) noexcept {
-        return write_tip(*wal_, kSpotLedgerWalTipMagic, sequence, 0, frame_mac);
+        return write_tip(wal_tip_, kSpotLedgerWalTipMagic, sequence, 0, frame_mac);
     }
 
     [[nodiscard]] bool write_checkpoint() noexcept {
         if (status_ == DurableLedgerStatus::Corrupt || status_ == DurableLedgerStatus::CapacityExceeded) return false;
-        const bool ok = write_tip(*checkpoint_, kSpotLedgerCheckpointMagic, projected_sequence_, projection_.state_hash(), projected_mac_);
+        const bool ok = write_tip(checkpoint_anchor_, kSpotLedgerCheckpointMagic, projected_sequence_, projection_.state_hash(), projected_mac_);
         status_ = ok ? DurableLedgerStatus::Ready : DurableLedgerStatus::Degraded;
         return ok;
     }
 
-    [[nodiscard]] bool write_tip(DurableLogStore& store, std::string_view magic, std::uint64_t sequence,
-                                 std::uint64_t state_hash, const std::array<std::byte, kMacLen>& frame_mac) const noexcept {
+    // An anchor of the ledger: a two-slot file overwritten in place (durable_anchor_file.hpp), and which slot holds the newest valid record, so the next
+    // write goes to the other one.
+    struct Anchor {
+        explicit Anchor(std::string path) : file(std::move(path)) {}
+        DurableAnchorFile file;
+        std::size_t newest_slot{0};
+    };
+
+    // The newest valid record of the anchor file at `path`: of the two slots, the one that decodes under `magic` with the higher sequence. False when
+    // the file is missing, is not exactly the anchor size, or neither slot holds a valid record. `slot` says which one it was.
+    [[nodiscard]] bool newest_anchor_record(const std::string& path, std::string_view magic, Tip& out, std::size_t& slot) const noexcept {
+        DurableAnchorFile::Image image{};
+        if (!DurableAnchorFile::read_image(path, image)) return false;
+        bool found = false;
+        for (std::size_t i = 0; i < DurableAnchorFile::kSlots; ++i) {
+            Tip candidate{};
+            const auto raw = std::span<const std::byte>(image.data() + i * DurableAnchorFile::kSlotSize, kSpotLedgerTipSize);
+            if (!decode_tip(raw, magic, candidate)) continue;
+            if (!found || candidate.sequence > out.sequence) {
+                out = candidate;
+                slot = i;
+                found = true;
+            }
+        }
+        return found;
+    }
+
+    // Reads the anchor's newest valid record and opens the file for the writes that follow.
+    [[nodiscard]] bool load_anchor(const std::unique_ptr<Anchor>& anchor, std::string_view magic, Tip& out) noexcept {
+        if (!anchor || !newest_anchor_record(anchor->file.path(), magic, out, anchor->newest_slot)) return false;
+        return anchor->file.open_existing();
+    }
+
+    // Writes one record of an anchor. A file that does not exist yet is created with it (atomically); an existing one that is not open yet is read
+    // first, so the newest valid slot is known and is never the one overwritten; an open one has its other slot overwritten in place.
+    [[nodiscard]] bool write_anchor(const std::unique_ptr<Anchor>& anchor, std::string_view magic,
+                                    std::span<const std::byte> record) noexcept {
+        if (!anchor) return false;
+        if (!anchor->file.is_open()) {
+            if (!exists(anchor->file.path())) {
+                if (!anchor->file.create_with(record)) return false;
+                anchor->newest_slot = 0;
+                return true;
+            }
+            Tip ignored{};
+            if (!load_anchor(anchor, magic, ignored)) return false;
+        }
+        const std::size_t target = anchor->newest_slot == 0 ? 1 : 0;
+        if (!anchor->file.write_slot(target, record)) return false;
+        anchor->newest_slot = target;
+        return true;
+    }
+
+    [[nodiscard]] bool write_tip(const std::unique_ptr<Anchor>& anchor, std::string_view magic, std::uint64_t sequence,
+                                 std::uint64_t state_hash, const std::array<std::byte, kMacLen>& frame_mac) noexcept {
         std::array<std::byte, kSpotLedgerTipSize> tip{};
         auto* p = tip.data();
         write_magic(p, magic);
@@ -808,7 +860,7 @@ private:
         detail::write_u32_le(p, config_.key_id);
         const auto mac = mac_for(std::span<const std::byte>(tip.data(), tip.size() - kMacLen));
         detail::write_bytes(p, mac.data(), mac.size());
-        return p == tip.data() + tip.size() && store.write_tip_anchor(tip);
+        return p == tip.data() + tip.size() && write_anchor(anchor, magic, tip);
     }
 
     [[nodiscard]] bool decode_tip(std::span<const std::byte> raw, std::string_view magic, Tip& out) const noexcept {
@@ -858,6 +910,8 @@ private:
     KeyRing& keys_;
     std::unique_ptr<DurableLogStore> wal_;         // the current epoch's WAL and checkpoint (see select_epoch)
     std::unique_ptr<DurableLogStore> checkpoint_;
+    std::unique_ptr<Anchor> wal_tip_;               // the WAL tip and the checkpoint themselves: in-place two-slot files
+    std::unique_ptr<Anchor> checkpoint_anchor_;
     std::uint64_t epoch_{0};
     std::array<std::byte, kMacLen> genesis_mac_{};  // epoch 0: zeros; later: the epoch's seed MAC
     DurableLogStore opening_;  // only its tip-anchor file is used (atomic replace); the log and lock are never opened
