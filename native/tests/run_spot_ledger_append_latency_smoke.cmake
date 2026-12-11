@@ -53,6 +53,47 @@ if(leftovers)
     message(FATAL_ERROR "The latency probe left scratch files behind: ${leftovers}")
 endif()
 
+# The primitives mode prints its own block and cleans up as well.
+set(prim_prefix "${scratch_root}/slat-prim-${run_id}")
+execute_process(
+    COMMAND "${probe_path}" 1 10 "${prim_prefix}" primitives
+    RESULT_VARIABLE prim_result
+    OUTPUT_VARIABLE prim_stdout
+    ERROR_VARIABLE prim_stderr
+    TIMEOUT 120)
+if(NOT "${prim_result}" STREQUAL "0")
+    message(FATAL_ERROR "The latency probe in primitives mode returned '${prim_result}', expected 0.\n${prim_stdout}${prim_stderr}")
+endif()
+foreach(expected
+        "primitives (each n=10)"
+        "wal_append_fsync_us: n=10 "
+        "tip_anchor_replace_us: n=10 "
+        "anchor_inplace_slot_us: n=10 "
+        "wal_plus_inplace_slot_us: n=10 "
+        "wal_append_8_frames_us: n=10 ")
+    string(FIND "${prim_stdout}" "${expected}" at)
+    if(at EQUAL -1)
+        message(FATAL_ERROR "The primitives output lacks '${expected}'.\n${prim_stdout}")
+    endif()
+endforeach()
+set(prim_leftovers "")
+foreach(attempt RANGE 50)
+    file(GLOB prim_leftovers "${prim_prefix}*")
+    if(NOT prim_leftovers)
+        break()
+    endif()
+    execute_process(COMMAND "${CMAKE_COMMAND}" -E sleep 0.1)
+endforeach()
+if(prim_leftovers)
+    message(FATAL_ERROR "The latency probe left primitive scratch files behind: ${prim_leftovers}")
+endif()
+
+# A fourth argument that is not 'primitives' must be refused.
+execute_process(COMMAND "${probe_path}" 1 5 "${prefix}" nonsense RESULT_VARIABLE word_result OUTPUT_QUIET ERROR_QUIET TIMEOUT 30)
+if("${word_result}" STREQUAL "0")
+    message(FATAL_ERROR "The latency probe accepted an unknown fourth argument.")
+endif()
+
 # A bad argument must be refused, not measured.
 execute_process(COMMAND "${probe_path}" 0 10 "${prefix}" RESULT_VARIABLE bad_result OUTPUT_QUIET ERROR_QUIET TIMEOUT 30)
 if("${bad_result}" STREQUAL "0")
