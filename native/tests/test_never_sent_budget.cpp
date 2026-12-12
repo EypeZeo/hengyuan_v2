@@ -1,6 +1,7 @@
 // Q23 S6: class A closure append failures and the opt-in Q19 cost benchmark.
 #include <gtest/gtest.h>
 
+#include "durable_log_store_test_hooks.hpp"
 #include "test_helpers/never_sent_fixture.hpp"
 #include "test_helpers/temp_directory.hpp"
 
@@ -44,18 +45,17 @@ std::array<std::byte, 24> make_plaintext_key() {
 enum class ClosureFault : std::uint8_t {
     None = 0,
     ActiveKeyUnavailable = 1,
-    TipTemporaryPathBlocked = 2,
+    TipAnchorWriteFails = 2,  // AUDIT-TIP-01: the next anchor write fails; it used to be a directory at <tip>.tmp, which an in-place write never touches
 };
 
 struct ClosureFaultState {
     DurableAuditSink* sink{nullptr};
     KeyRing* key_ring{nullptr};
     std::array<std::byte, 24> plaintext_key{};
-    std::string tip_temporary_path;
     ClosureFault fault{ClosureFault::None};
     RetireStatus retire_status{RetireStatus::NotFound};
     KeyRingAddStatus restore_status{KeyRingAddStatus::TableFull};
-    bool tip_obstacle_created{false};
+    bool tip_fault_armed{false};
 };
 
 AuditAppendResult append_to_real_sink(void* user_data, const AuditRecord& rec, std::int64_t now_ms) noexcept {
@@ -72,12 +72,13 @@ ClosureAppendResult append_to_real_sink_with_fault(void* user_data, const never_
     auto& state = *static_cast<ClosureFaultState*>(user_data);
     if (state.fault == ClosureFault::ActiveKeyUnavailable) {
         state.retire_status = state.key_ring->retire(kKeyId);
-    } else if (state.fault == ClosureFault::TipTemporaryPathBlocked) {
-        std::error_code ec;
-        state.tip_obstacle_created = std::filesystem::create_directory(state.tip_temporary_path, ec);
+    } else if (state.fault == ClosureFault::TipAnchorWriteFails) {
+        DurableLogStoreTestHooks::fail_next_anchor_writes(1);
+        state.tip_fault_armed = true;
     }
 
     const NeverSentAppend appended = state.sink->append_never_sent(target, rec, now_ms);
+    DurableLogStoreTestHooks::fail_next_anchor_writes(0);  // whatever the seam did not consume must not reach the next call
 
     if (state.fault == ClosureFault::ActiveKeyUnavailable && state.retire_status == RetireStatus::Retired) {
         WrappedKeyRecord wrapped{};
@@ -210,22 +211,19 @@ TEST_F(NeverSentBudgetTest, FailedClosureWhoseFrameLandedClosesTheOrderOnRestart
     const std::string path = log_path("closure-frame-landed.log");
     open_sink(path);
     prepare_class_a_refusal();
-    fault_state_.fault = ClosureFault::TipTemporaryPathBlocked;
-    fault_state_.tip_temporary_path = path + ".tip.tmp";
+    fault_state_.fault = ClosureFault::TipAnchorWriteFails;
 
     const OrchestratorResult result = orchestrate_submit(ctx_);
     EXPECT_EQ(result.gate, OrchestratorGate::OperatorNotConfirmed);
     EXPECT_EQ(result.closure, ClosureAppendStatus::Failed);
     EXPECT_EQ(result.order.state, OrderState::Intent);
-    EXPECT_TRUE(fault_state_.tip_obstacle_created);
+    EXPECT_TRUE(fault_state_.tip_fault_armed);
     EXPECT_TRUE(sink_->fenced());
     EXPECT_EQ(sink_->write_format_version(), kFrameFormatVersion);
     ASSERT_EQ(std::filesystem::file_size(path), 2 * kOrderEventFrameSize)
         << "the closure frame reached the log before the tip-anchor write failed";
 
     sink_.reset();
-    std::error_code ec;
-    ASSERT_TRUE(std::filesystem::remove(fault_state_.tip_temporary_path, ec)) << ec.message();
     open_sink(path, NeverSentWrites::Disabled);
     EXPECT_EQ(sink_->recovery_status(), RecoveryScanStatus::Clean);
     EXPECT_EQ(sink_->recovered_never_sent(), 1u);

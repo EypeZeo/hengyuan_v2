@@ -146,6 +146,18 @@ std::vector<std::byte> read_whole(const std::string& path) {
     return out;
 }
 
+// AUDIT-TIP-01: `<log>.tip` is a two-slot file; what verify_audit_log() takes, and what an archive stores, is ONE record of it -- the newest that
+// authenticates under `ring`.
+std::vector<std::byte> newest_tip_record(const std::string& tip_path, const KeyRing& ring) {
+    const std::vector<std::byte> file = read_whole(tip_path);
+    detail::SelectedTipAnchor selected{};
+    if (!detail::select_tip_anchor(file, ring, /*preferred_key_id=*/0, selected)) {
+        ADD_FAILURE() << "no record of " << tip_path << " authenticates";
+        return {};
+    }
+    return std::vector<std::byte>(selected.record.begin(), selected.record.end());
+}
+
 void write_whole(const std::string& path, std::span<const std::byte> bytes) {
     std::ofstream out(path, std::ios::binary | std::ios::trunc);
     out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
@@ -864,7 +876,8 @@ TEST(DurableAuditArchive, RawSegmentArchivePreservesTheAnchorIdentityAndLogBytes
     fx.append_intent(1000, "COID-0000000000000001");
     fx.close_writer();
     const std::vector<std::byte> log = read_whole(fx.path);
-    const std::vector<std::byte> anchor = read_whole(fx.path + ".tip");
+    ASSERT_EQ(read_whole(fx.path + ".tip").size(), DurableAnchorFile::kFileSize);
+    const std::vector<std::byte> anchor = newest_tip_record(fx.path + ".tip", *fx.ring);  // the archive keeps the one record, not the file
     const std::vector<std::byte> identity = read_whole(fx.path + ".storeid.tip");
     ASSERT_EQ(anchor.size(), kTipAnchorSize);
     ASSERT_EQ(identity.size(), kStoreIdentitySize);
@@ -977,7 +990,7 @@ TEST(DurableAuditArchive, OrdinaryExportsReserveTheMigrationPathForS7Preparation
     const std::vector<std::byte> source_anchor = read_whole(fx.path + ".tip");
     const std::vector<std::byte> source_identity = read_whole(fx.path + ".storeid.tip");
     ASSERT_FALSE(source_log.empty());
-    ASSERT_EQ(source_anchor.size(), kTipAnchorSize);
+    ASSERT_EQ(source_anchor.size(), DurableAnchorFile::kFileSize);
     ASSERT_EQ(source_identity.size(), kStoreIdentitySize);
     ASSERT_FALSE(std::filesystem::exists(migration_path));
 
@@ -1518,7 +1531,7 @@ TEST(DurableAuditExportPure, EmitStopsWhenTheCallbackReturnsFalse) {
     fx.append_one(1001, "COID-0000000000000001", OrderState::Accepted, 0);
     fx.close_writer();
     const std::vector<std::byte> log = read_whole(fx.path);
-    const std::vector<std::byte> anchor = read_whole(fx.path + ".tip");
+    const std::vector<std::byte> anchor = newest_tip_record(fx.path + ".tip", *fx.ring);
 
     KeyRing reader_ring(std::span<const std::byte, kKekSize>(fx.kek.data(), fx.kek.size()));
     WrappedKeyRecord rec{};
@@ -1543,7 +1556,7 @@ TEST(DurableAuditExportPure, EmitStopsOnTheManifestLineItselfWithoutEmittingAnyF
     fx.append_intent(1000, "COID-0000000000000001");
     fx.close_writer();
     const std::vector<std::byte> log = read_whole(fx.path);
-    const std::vector<std::byte> anchor = read_whole(fx.path + ".tip");
+    const std::vector<std::byte> anchor = newest_tip_record(fx.path + ".tip", *fx.ring);
 
     KeyRing reader_ring(std::span<const std::byte, kKekSize>(fx.kek.data(), fx.kek.size()));
     WrappedKeyRecord rec{};
@@ -1630,4 +1643,69 @@ TEST(DurableAuditExportPure, StatusNamesAreAllDistinctAndUnknownIsAQuestionMark)
     unique_names.erase(std::unique(unique_names.begin(), unique_names.end()), unique_names.end());
     EXPECT_EQ(names.size(), unique_names.size()) << "two enumerators share a name";
     EXPECT_STREQ(export_status_name(static_cast<ExportStatus>(250)), "?");
+}
+
+// --- AUDIT-TIP-01: the tip is a two-slot file; the export takes the newest record that authenticates ----------------------------------------------
+
+TEST(DurableAuditExport, ATwoSlotTipIsReadByItsNewestRecordAndATornNewestSlotFallsBackToTheOlderOne) {
+    SinkFixture fx;
+    fx.append_intent(1000, "COID-0000000000000001");
+    fx.append_intent(1001, "COID-0000000000000002");
+    fx.append_intent(1002, "COID-0000000000000003");
+    fx.close_writer();
+    const std::string tip = fx.path + ".tip";
+    std::vector<std::byte> image = read_whole(tip);
+    ASSERT_EQ(image.size(), DurableAnchorFile::kFileSize);
+
+    const ExportFileResult whole = export_audit_log_file(fx.path, fx.out_path(), *fx.ring);
+    ASSERT_EQ(whole.status, ExportStatus::Ok) << export_status_name(whole.status);
+    ASSERT_TRUE(whole.verification.tip_anchor_sequence.has_value());
+    EXPECT_EQ(whole.verification.tip_anchor_sequence.value(), 2U) << "frame 2 is in slot 0, frame 1 in slot 1: the newest wins, not the first";
+    std::filesystem::remove(fx.out_path());
+
+    // A crash in the middle of frame 2's anchor write: slot 0 is torn, slot 1 still holds frame 1's record.
+    image[10] = static_cast<std::byte>(static_cast<unsigned>(image[10]) ^ 0x01U);
+    write_whole(tip, image);
+    const ExportFileResult torn = export_audit_log_file(fx.path, fx.out_path(), *fx.ring);
+    ASSERT_EQ(torn.status, ExportStatus::Ok) << export_status_name(torn.status);
+    ASSERT_TRUE(torn.verification.tip_anchor_sequence.has_value());
+    EXPECT_EQ(torn.verification.tip_anchor_sequence.value(), 1U);
+    std::filesystem::remove(fx.out_path());
+
+    ExportOptions strict;
+    strict.require_complete_source = true;
+    EXPECT_EQ(export_audit_log_file(fx.path, fx.out_path(), *fx.ring, strict).status, ExportStatus::ArchiveSourceIncomplete)
+        << "an archive of the log must not be cut from an anchor one frame behind it";
+    EXPECT_EQ(archive_audit_log_file(fx.path, fx.raw_archive_path(), *fx.ring, 1'800'000'000'000).status,
+              ExportStatus::ArchiveSourceIncomplete);
+    EXPECT_FALSE(std::filesystem::exists(fx.raw_archive_path()));
+
+    // No slot authenticates: the anchor is invalid, not "absent".
+    image[DurableAnchorFile::kSlotSize + 10] =
+        static_cast<std::byte>(static_cast<unsigned>(image[DurableAnchorFile::kSlotSize + 10]) ^ 0x01U);
+    write_whole(tip, image);
+    EXPECT_EQ(export_audit_log_file(fx.path, fx.out_path(), *fx.ring).status, ExportStatus::AnchorInvalid);
+
+    // A file of neither layout's size is not a tip either.
+    write_whole(tip, std::span<const std::byte>(image.data(), DurableAnchorFile::kFileSize - 1));
+    EXPECT_EQ(export_audit_log_file(fx.path, fx.out_path(), *fx.ring).status, ExportStatus::AnchorInvalid);
+}
+
+TEST(DurableAuditExport, ALegacySingleRecordTipStillExportsAndArchivesTheSameOneRecord) {
+    SinkFixture fx;
+    fx.append_intent(1000, "COID-0000000000000001");
+    fx.close_writer();
+    const std::vector<std::byte> record = newest_tip_record(fx.path + ".tip", *fx.ring);
+    ASSERT_EQ(record.size(), kTipAnchorSize);
+    write_whole(fx.path + ".tip", record);  // the file every store written before AUDIT-TIP-01 has
+
+    const ExportFileResult exported = export_audit_log_file(fx.path, fx.out_path(), *fx.ring);
+    ASSERT_EQ(exported.status, ExportStatus::Ok) << export_status_name(exported.status);
+    ASSERT_TRUE(exported.verification.tip_anchor_sequence.has_value());
+    EXPECT_EQ(exported.verification.tip_anchor_sequence.value(), 0U);
+
+    ASSERT_EQ(archive_audit_log_file(fx.path, fx.raw_archive_path(), *fx.ring, 1'800'000'000'000).status, ExportStatus::Ok);
+    const std::vector<std::byte> bundle = read_whole(fx.raw_archive_path());
+    ASSERT_GE(bundle.size(), audit_archive::kHeaderSize + kTipAnchorSize);
+    EXPECT_TRUE(std::equal(record.begin(), record.end(), bundle.begin() + static_cast<std::ptrdiff_t>(audit_archive::kHeaderSize)));
 }

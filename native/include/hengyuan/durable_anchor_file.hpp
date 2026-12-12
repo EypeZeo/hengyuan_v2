@@ -16,6 +16,11 @@
 // overwritten in place at a fixed size, so no metadata changes with a write and flushing the data is enough (fdatasync on Linux, FlushFileBuffers on
 // Windows).
 //
+// AUDIT-TIP-01: DurableAuditSink keeps its main tip anchor in this file too. Its tip used to be a 77-byte file replaced whole on every append; stores
+// written that way are still read (the caller sees a file of another size and says what that means), and replace_with() is how the first write
+// after such a read turns the file into this layout: it is create_with() that is allowed to replace what is there. last_write_status() tells a
+// caller which kind of failure the last write or publish was (DiskFull or not), as DurableLogStore::last_write_status() does.
+//
 // THREAD OWNERSHIP: single writer, like every durable-log class here. No internal synchronization.
 
 #pragma once
@@ -23,6 +28,7 @@
 #include <hengyuan/durable_log_store.hpp>
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -84,37 +90,24 @@ public:
 
     // Creates the anchor with `record` in slot 0 and slot 1 empty, atomically: a temporary file is written and flushed, then renamed to the final
     // name. Fails, touching nothing, when the file or the temporary already exists. The anchor is open afterwards.
-    [[nodiscard]] bool create_with(std::span<const std::byte> record) noexcept {
-        if (open_ || record.empty() || record.size() > kSlotSize) return false;
-        Image image{};
-        for (std::size_t i = 0; i < record.size(); ++i) image[i] = record[i];
-        HANDLE h = CreateFileA(tmp_path_.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (h == INVALID_HANDLE_VALUE) return false;
-        DWORD written = 0;
-        const bool wrote = WriteFile(h, image.data(), static_cast<DWORD>(image.size()), &written, nullptr) != 0 && written == image.size() &&
-                           FlushFileBuffers(h) != 0;
-        CloseHandle(h);
-        if (!wrote) {
-            DeleteFileA(tmp_path_.c_str());
-            return false;
-        }
-        // No MOVEFILE_REPLACE_EXISTING: an existing anchor is never replaced by a creation.
-        if (MoveFileExA(tmp_path_.c_str(), path_.c_str(), MOVEFILE_WRITE_THROUGH) == 0) {
-            DeleteFileA(tmp_path_.c_str());
-            return false;
-        }
-        return open_existing();
-    }
+    [[nodiscard]] bool create_with(std::span<const std::byte> record) noexcept { return publish(record, /*replace=*/false); }
+
+    // The same, except that it replaces a file already there and a leftover temporary (what a crash in the middle of an earlier publish leaves). For the
+    // one caller that knows the file at `path` is an older layout of the same anchor.
+    [[nodiscard]] bool replace_with(std::span<const std::byte> record) noexcept { return publish(record, /*replace=*/true); }
 
     // Overwrites slot `slot` with `record` in place and flushes. The caller picked a slot that does not hold the newest valid record.
     [[nodiscard]] bool write_slot(std::size_t slot, std::span<const std::byte> record) noexcept {
         if (!open_ || slot >= kSlots || record.empty() || record.size() > kSlotSize) return false;
+        last_write_status_ = IoWriteStatus::Ok;
+        if (take_test_write_failure()) return false;
         LARGE_INTEGER pos{};
         pos.QuadPart = static_cast<LONGLONG>(slot * kSlotSize);
-        if (!SetFilePointerEx(handle_, pos, nullptr, FILE_BEGIN)) return false;
+        if (!SetFilePointerEx(handle_, pos, nullptr, FILE_BEGIN)) return note_failure();
         DWORD written = 0;
-        return WriteFile(handle_, record.data(), static_cast<DWORD>(record.size()), &written, nullptr) != 0 && written == record.size() &&
-               FlushFileBuffers(handle_) != 0;
+        if (WriteFile(handle_, record.data(), static_cast<DWORD>(record.size()), &written, nullptr) == 0) return note_failure();
+        if (written != record.size()) return note_short_write();
+        return FlushFileBuffers(handle_) != 0 || note_failure();
     }
 
     void close() noexcept {
@@ -126,6 +119,50 @@ public:
     }
 
 private:
+    [[nodiscard]] bool publish(std::span<const std::byte> record, bool replace) noexcept {
+        if (open_ || record.empty() || record.size() > kSlotSize) return false;
+        last_write_status_ = IoWriteStatus::Ok;
+        if (take_test_write_failure()) return false;
+        Image image{};
+        for (std::size_t i = 0; i < record.size(); ++i) image[i] = record[i];
+        HANDLE h = CreateFileA(tmp_path_.c_str(), GENERIC_WRITE, 0, nullptr, replace ? CREATE_ALWAYS : CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return note_failure();
+        DWORD written = 0;
+        bool wrote = WriteFile(h, image.data(), static_cast<DWORD>(image.size()), &written, nullptr) != 0;
+        if (!wrote) {
+            note_failure();
+        } else if (written != image.size()) {
+            wrote = false;
+            note_short_write();
+        } else if (FlushFileBuffers(h) == 0) {
+            wrote = false;
+            note_failure();
+        }
+        CloseHandle(h);
+        if (!wrote) {
+            DeleteFileA(tmp_path_.c_str());
+            return false;
+        }
+        // Without `replace`, no MOVEFILE_REPLACE_EXISTING: an existing anchor is never replaced by a creation.
+        const DWORD flags = MOVEFILE_WRITE_THROUGH | (replace ? MOVEFILE_REPLACE_EXISTING : 0);
+        if (MoveFileExA(tmp_path_.c_str(), path_.c_str(), flags) == 0) {
+            note_failure();
+            DeleteFileA(tmp_path_.c_str());
+            return false;
+        }
+        return open_existing();
+    }
+
+    bool note_failure() noexcept {
+        const DWORD err = GetLastError();
+        last_write_status_ = (err == ERROR_DISK_FULL || err == ERROR_HANDLE_DISK_FULL) ? IoWriteStatus::DiskFull : IoWriteStatus::OtherError;
+        return false;
+    }
+    bool note_short_write() noexcept {
+        last_write_status_ = IoWriteStatus::OtherError;  // a short write has no Win32 error to classify
+        return false;
+    }
+
     HANDLE handle_{INVALID_HANDLE_VALUE};
 #else
     [[nodiscard]] static bool read_image(const std::string& path, Image& out) noexcept {
@@ -160,52 +197,27 @@ private:
         return true;
     }
 
-    [[nodiscard]] bool create_with(std::span<const std::byte> record) noexcept {
-        if (open_ || record.empty() || record.size() > kSlotSize) return false;
-        if (::access(path_.c_str(), F_OK) == 0) return false;  // an existing anchor is never replaced by a creation
-        Image image{};
-        for (std::size_t i = 0; i < record.size(); ++i) image[i] = record[i];
-        const int fd = ::open(tmp_path_.c_str(), O_CREAT | O_EXCL | O_WRONLY, 0600);
-        if (fd < 0) return false;
-        std::size_t total = 0;
-        bool ok = true;
-        while (ok && total < image.size()) {
-            const ssize_t n = detail::retry_on_eintr([&] { return ::write(fd, image.data() + total, image.size() - total); });
-            if (n <= 0) {
-                ok = false;
-                break;
-            }
-            total += static_cast<std::size_t>(n);
-        }
-        if (ok && detail::retry_on_eintr([&] { return ::fsync(fd); }) != 0) ok = false;
-        ::close(fd);
-        if (!ok || ::rename(tmp_path_.c_str(), path_.c_str()) != 0) {
-            ::unlink(tmp_path_.c_str());
-            return false;
-        }
-        // The rename is a directory change: it must be durable before the anchor counts as created.
-        const int dir_fd = ::open(dir_.c_str(), O_RDONLY);
-        if (dir_fd < 0) return false;
-        const bool dir_ok = detail::retry_on_eintr([&] { return ::fsync(dir_fd); }) == 0;
-        ::close(dir_fd);
-        return dir_ok && open_existing();
-    }
+    [[nodiscard]] bool create_with(std::span<const std::byte> record) noexcept { return publish(record, /*replace=*/false); }
+    [[nodiscard]] bool replace_with(std::span<const std::byte> record) noexcept { return publish(record, /*replace=*/true); }
 
     [[nodiscard]] bool write_slot(std::size_t slot, std::span<const std::byte> record) noexcept {
         if (!open_ || slot >= kSlots || record.empty() || record.size() > kSlotSize) return false;
+        last_write_status_ = IoWriteStatus::Ok;
+        if (take_test_write_failure()) return false;
         std::size_t total = 0;
         while (total < record.size()) {
             const ssize_t n = detail::retry_on_eintr([&] {
                 return ::pwrite(fd_, record.data() + total, record.size() - total, static_cast<off_t>(slot * kSlotSize + total));
             });
-            if (n <= 0) return false;
+            if (n <= 0) return note_failure(n == 0 ? 0 : errno);
             total += static_cast<std::size_t>(n);
         }
 #if defined(__linux__)
-        return detail::retry_on_eintr([&] { return ::fdatasync(fd_); }) == 0;
+        const int rc = detail::retry_on_eintr([&] { return ::fdatasync(fd_); });
 #else
-        return detail::retry_on_eintr([&] { return ::fsync(fd_); }) == 0;
+        const int rc = detail::retry_on_eintr([&] { return ::fsync(fd_); });
 #endif
+        return rc == 0 || note_failure(errno);
     }
 
     void close() noexcept {
@@ -217,12 +229,85 @@ private:
     }
 
 private:
+    [[nodiscard]] bool publish(std::span<const std::byte> record, bool replace) noexcept {
+        if (open_ || record.empty() || record.size() > kSlotSize) return false;
+        last_write_status_ = IoWriteStatus::Ok;
+        if (take_test_write_failure()) return false;
+        if (!replace && ::access(path_.c_str(), F_OK) == 0) return false;  // an existing anchor is never replaced by a creation
+        Image image{};
+        for (std::size_t i = 0; i < record.size(); ++i) image[i] = record[i];
+        const int fd = ::open(tmp_path_.c_str(), O_CREAT | (replace ? O_TRUNC : O_EXCL) | O_WRONLY, 0600);
+        if (fd < 0) return note_failure(errno);
+        std::size_t total = 0;
+        bool ok = true;
+        int err = 0;
+        while (ok && total < image.size()) {
+            const ssize_t n = detail::retry_on_eintr([&] { return ::write(fd, image.data() + total, image.size() - total); });
+            if (n <= 0) {
+                ok = false;
+                err = n == 0 ? 0 : errno;
+                break;
+            }
+            total += static_cast<std::size_t>(n);
+        }
+        if (ok && detail::retry_on_eintr([&] { return ::fsync(fd); }) != 0) {
+            ok = false;
+            err = errno;
+        }
+        ::close(fd);
+        if (!ok) {
+            ::unlink(tmp_path_.c_str());
+            return note_failure(err);
+        }
+        if (::rename(tmp_path_.c_str(), path_.c_str()) != 0) {
+            err = errno;
+            ::unlink(tmp_path_.c_str());
+            return note_failure(err);
+        }
+        // The rename is a directory change: it must be durable before the anchor counts as created.
+        const int dir_fd = ::open(dir_.c_str(), O_RDONLY);
+        if (dir_fd < 0) return note_failure(errno);
+        const bool dir_ok = detail::retry_on_eintr([&] { return ::fsync(dir_fd); }) == 0;
+        err = errno;
+        ::close(dir_fd);
+        if (!dir_ok) return note_failure(err);
+        return open_existing();
+    }
+
+    bool note_failure(int err) noexcept {
+        last_write_status_ = (err == ENOSPC || err == EDQUOT) ? IoWriteStatus::DiskFull : IoWriteStatus::OtherError;
+        return false;
+    }
+
     int fd_{-1};
     std::string dir_;
 #endif
+public:
+    // DiskFull when the most recent write_slot()/create_with()/replace_with() ran out of space, OtherError for any other failure, Ok after a success.
+    [[nodiscard]] IoWriteStatus last_write_status() const noexcept { return last_write_status_; }
+
+private:
+    // Test seam: the next N write_slot()/create_with()/replace_with() calls -- on any instance -- fail with OtherError before touching the disk, the way a
+    // write the OS refuses would. Process-wide; driven by DurableLogStoreTestHooks, a class defined only under native/tests/ (the friend declaration is
+    // unconditional and literal-identical across every TU, like DurableLogStore's truncate seam). It replaces the obstacle the tests used to put at
+    // <tip>.tmp: an in-place write never creates that file.
+    friend class DurableLogStoreTestHooks;
+    static inline std::atomic<std::uint32_t> test_fail_writes_{0};
+    bool take_test_write_failure() noexcept {
+        std::uint32_t n = test_fail_writes_.load(std::memory_order_relaxed);
+        while (n > 0) {
+            if (test_fail_writes_.compare_exchange_weak(n, n - 1, std::memory_order_relaxed)) {
+                last_write_status_ = IoWriteStatus::OtherError;
+                return true;
+            }
+        }
+        return false;
+    }
+
     std::string path_;
     std::string tmp_path_;
     bool open_{false};
+    IoWriteStatus last_write_status_{IoWriteStatus::Ok};
 };
 
 }  // namespace hy

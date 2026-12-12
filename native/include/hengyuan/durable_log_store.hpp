@@ -376,7 +376,10 @@ public:
         return true;
     }
     bool read_tip_anchor(std::vector<std::byte>& out) noexcept {
-        HANDLE h = CreateFileA(tip_path_.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+        // FILE_SHARE_WRITE as well (AUDIT-TIP-01): the writer of an in-place tip (DurableAnchorFile) keeps it open for writing for the life of the
+        // sink, and a re-scan by the SAME sink (prepare_cancel_handoff) reads the tip with that handle still open. A read that overlaps a write is
+        // not a hazard here: the caller authenticates every record it takes from what it read.
+        HANDLE h = CreateFileA(tip_path_.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
                                 FILE_ATTRIBUTE_NORMAL, nullptr);
         if (h == INVALID_HANDLE_VALUE) return false;
         LARGE_INTEGER size{};
