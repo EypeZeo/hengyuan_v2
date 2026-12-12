@@ -5,6 +5,7 @@
 // closes it at once, one quantum of difference is tolerated and two are not, and the harness asks the gate before it lets an order out.
 #include <gtest/gtest.h>
 #include <hengyuan/durable_spot_ledger.hpp>
+#include <hengyuan/spot_ledger_order_side.hpp>
 #include <hengyuan/spot_ledger_reconcile_gate.hpp>
 #include <hengyuan/spot_ledger_reconciler.hpp>
 
@@ -635,6 +636,246 @@ TEST_F(ReconcileGateLabelTest, ADifferenceThatDoesNotFitBlocksWithoutTheLabelAnd
     EXPECT_TRUE(bare.update(*store, &ahead, true, seen_before(ahead)));
     EXPECT_EQ(bare.state(), hy::ReconcileGateState::Blocked);
     EXPECT_FALSE(bare.last_mismatch_fits_in_flight_fill());
+}
+
+// The order side (spot_ledger_order_side.hpp): what the exchange's own record of an order says next to what the ledger posted for it.
+hy::OrderSideEntry order_entry(hy::OrderSide side, std::int64_t exchange_filled, std::int64_t ledger_filled, const char* base = "BTC",
+                               const char* quote = "USDT") {
+    hy::OrderSideEntry e{};
+    std::strncpy(e.base, base, sizeof(e.base) - 1);
+    std::strncpy(e.quote, quote, sizeof(e.quote) - 1);
+    e.side = side;
+    e.exchange_filled_ticks = exchange_filled;
+    e.ledger_filled_ticks = ledger_filled;
+    return e;
+}
+
+hy::OrderSideEvidence evidence_of(std::initializer_list<hy::OrderSideEntry> orders, bool complete = true) {
+    hy::OrderSideEvidence out{};
+    for (const auto& o : orders) out.orders[out.count++] = o;
+    out.complete = complete;
+    return out;
+}
+
+hy::OrderSideSource order_source_of(const hy::OrderSideEvidence& evidence) {
+    return hy::OrderSideSource{&evidence, +[](const void* context, hy::OrderSideEvidence& out) noexcept {
+                                   out = *static_cast<const hy::OrderSideEvidence*>(context);
+                                   return true;
+                               }};
+}
+
+TEST(OrderSideTest, FillsTheExchangeHasAndTheLedgerLacksExplainADifferenceThatFitsThem) {
+    const auto evidence = evidence_of({order_entry(hy::OrderSide::Buy, kOne, 0)});
+    EXPECT_EQ(hy::classify_against_order_side(report_of({{"BTC", 0, kOne}, {"USDT", 10'000 * kOne, 9'900 * kOne}, {"BNB", kOne, kOne - 100}}), evidence),
+              hy::OrderSideVerdict::LedgerBehindFits);
+}
+
+TEST(OrderSideTest, TheUnpostedQuantityIsWhatTheExchangeConfirmedNotWhatTheOrderWasSentWith) {
+    // The order was sent for 1 BTC (the in-flight bound would allow a whole BTC); the exchange says half of it is filled and the ledger holds none.
+    const auto evidence = evidence_of({order_entry(hy::OrderSide::Buy, kOne / 2, 0)});
+    EXPECT_EQ(hy::classify_against_order_side(report_of({{"BTC", 0, kOne / 2}}), evidence), hy::OrderSideVerdict::LedgerBehindFits);
+    EXPECT_EQ(hy::classify_against_order_side(report_of({{"BTC", 0, kOne}}), evidence), hy::OrderSideVerdict::LedgerBehindNoFit);
+    // Part of the fills is already in the ledger: only the difference between the two counts.
+    const auto partly = evidence_of({order_entry(hy::OrderSide::Buy, 2 * kOne, kOne)});
+    EXPECT_EQ(hy::classify_against_order_side(report_of({{"BTC", 0, kOne}}), partly), hy::OrderSideVerdict::LedgerBehindFits);
+    EXPECT_EQ(hy::classify_against_order_side(report_of({{"BTC", 0, 2 * kOne}}), partly), hy::OrderSideVerdict::LedgerBehindNoFit);
+}
+
+TEST(OrderSideTest, OrdersThatAgreeWithTheLedgerMeanTheDifferenceIsNotAnUnpostedFill) {
+    // A difference that LOOKS like a fill of the order, but the exchange has nothing more filled than the ledger holds: a deposit of the same size.
+    const auto evidence = evidence_of({order_entry(hy::OrderSide::Buy, kOne, kOne)});
+    EXPECT_EQ(hy::classify_against_order_side(report_of({{"BTC", 0, kOne}}), evidence), hy::OrderSideVerdict::OrdersAgree);
+}
+
+TEST(OrderSideTest, MoreInTheLedgerThanTheExchangeSaysIsNeverExplained) {
+    const auto evidence = evidence_of({order_entry(hy::OrderSide::Buy, 0, kOne), order_entry(hy::OrderSide::Buy, kOne, 0, "ETH")});
+    EXPECT_EQ(hy::classify_against_order_side(report_of({{"ETH", 0, kOne}}), evidence), hy::OrderSideVerdict::LedgerAheadOfOrders);
+}
+
+TEST(OrderSideTest, ADifferenceBeyondWhatTheUnpostedFillsAccountForIsNotExplained) {
+    const auto buy = evidence_of({order_entry(hy::OrderSide::Buy, kOne, 0)});
+    EXPECT_EQ(hy::classify_against_order_side(report_of({{"BTC", 0, kOne + 1}}), buy), hy::OrderSideVerdict::LedgerBehindNoFit);
+    EXPECT_EQ(hy::classify_against_order_side(report_of({{"BTC", kOne, 0}}), buy), hy::OrderSideVerdict::LedgerBehindNoFit) << "a BUY cannot lower the base";
+    EXPECT_EQ(hy::classify_against_order_side(report_of({{"BTC", 0, kOne / 2}, {"ETH", 0, 5}}), buy), hy::OrderSideVerdict::LedgerBehindNoFit)
+        << "a deposit of ETH next to the fill";
+    EXPECT_EQ(hy::classify_against_order_side(report_of({{"BTC", 0, kOne / 2}, {"USDT", 0, 100 * kOne}}), buy), hy::OrderSideVerdict::LedgerBehindNoFit)
+        << "a BUY cannot raise the quote asset";
+    EXPECT_EQ(hy::classify_against_order_side(report_of({{"USDT", 10'000 * kOne, 9'900 * kOne}}), buy), hy::OrderSideVerdict::LedgerBehindNoFit)
+        << "nothing on the base asset";
+    EXPECT_EQ(hy::classify_against_order_side(report_of({{"BTC", 0, kOne}}, hy::LedgerDiscrepancyKind::ArithmeticOverflow), buy),
+              hy::OrderSideVerdict::LedgerBehindNoFit);
+    const auto sell = evidence_of({order_entry(hy::OrderSide::Sell, kOne, 0)});
+    EXPECT_EQ(hy::classify_against_order_side(report_of({{"BTC", kOne, kOne / 2}, {"USDT", 0, 50 * kOne}}), sell), hy::OrderSideVerdict::LedgerBehindFits);
+    EXPECT_EQ(hy::classify_against_order_side(report_of({{"BTC", 0, kOne / 2}}), sell), hy::OrderSideVerdict::LedgerBehindNoFit);
+}
+
+TEST(OrderSideTest, UnpostedFillsOfOrdersOnBothSidesAreSummedPerDirection) {
+    const auto evidence = evidence_of({order_entry(hy::OrderSide::Buy, kOne, 0), order_entry(hy::OrderSide::Sell, 2 * kOne, 0)});
+    EXPECT_EQ(hy::classify_against_order_side(report_of({{"BTC", 5 * kOne, 3 * kOne}, {"USDT", 0, 1}}), evidence), hy::OrderSideVerdict::LedgerBehindFits);
+    EXPECT_EQ(hy::classify_against_order_side(report_of({{"BTC", 5 * kOne, 3 * kOne - 1}}), evidence), hy::OrderSideVerdict::LedgerBehindNoFit);
+}
+
+TEST(OrderSideTest, IncompleteEvidenceOrNothingToBoundIsNoEvidence) {
+    const auto diff = report_of({{"BTC", 0, kOne}});
+    EXPECT_EQ(hy::classify_against_order_side(diff, evidence_of({order_entry(hy::OrderSide::Buy, kOne, 0)}, false)), hy::OrderSideVerdict::NoEvidence);
+    EXPECT_EQ(hy::classify_against_order_side(diff, evidence_of({})), hy::OrderSideVerdict::NoEvidence);
+    EXPECT_EQ(hy::classify_against_order_side(hy::LedgerReconciliationReport{}, evidence_of({order_entry(hy::OrderSide::Buy, kOne, 0)})),
+              hy::OrderSideVerdict::NoEvidence);
+    hy::LedgerReconciliationReport truncated = diff;
+    truncated.total = truncated.count + 1;
+    EXPECT_EQ(hy::classify_against_order_side(truncated, evidence_of({order_entry(hy::OrderSide::Buy, kOne, 0)})), hy::OrderSideVerdict::NoEvidence);
+    EXPECT_EQ(hy::classify_against_order_side(diff, evidence_of({order_entry(hy::OrderSide::Buy, -1, 0)})), hy::OrderSideVerdict::NoEvidence);
+    EXPECT_FALSE(hy::OrderSideSource{}.valid());
+    hy::OrderSideEvidence unused{};
+    EXPECT_FALSE(hy::OrderSideSource{}.fill(unused));
+}
+
+class ReconcileGateOrderSideTest : public ReconcileGateTest {};
+
+// The snapshot already holds a fill the ledger has not received, and the exchange's order record says so: the gate still closes, with a reason of its own.
+TEST_F(ReconcileGateOrderSideTest, ALedgerBehindTheExchangesOrdersClosesTheGateAsLedgerBehindOrdersAndNeverOpensItBeforeTheLedgerCatchesUp) {
+    auto store = make_store();
+    hy::SpotLedgerReconcileGate gate;
+    const auto baseline = opening();
+    const auto evidence = evidence_of({order_entry(hy::OrderSide::Buy, kOne, 0)});
+    const auto source = order_source_of(evidence);
+    ASSERT_TRUE(gate.update(*store, &baseline, true, seen_before(baseline), hy::InFlightBoundsSource{}, source));
+    EXPECT_EQ(gate.order_side_queries(), 0u) << "a consistent comparison asks nothing";
+
+    const auto ahead = after_fills(2'000, 1);
+    EXPECT_TRUE(gate.update(*store, &ahead, true, seen_before(ahead), hy::InFlightBoundsSource{}, source));
+    EXPECT_EQ(gate.state(), hy::ReconcileGateState::Blocked);
+    EXPECT_TRUE(gate.blocks_risk_increase());
+    EXPECT_EQ(gate.reason(), hy::ReconcileGateReason::LedgerBehindOrders);
+    EXPECT_STREQ(hy::reconcile_gate_reason_name(gate.reason()), "ledger_behind_orders");
+    EXPECT_EQ(gate.last_order_side_verdict(), hy::OrderSideVerdict::LedgerBehindFits);
+    EXPECT_EQ(gate.order_side_queries(), 1u);
+
+    ASSERT_EQ(store->append_execution(fill(9001, 1)), hy::LedgerAppendResult::Applied);
+    const auto caught_up = after_fills(3'000, 1);
+    EXPECT_TRUE(gate.update(*store, &caught_up, true, seen_before(caught_up), hy::InFlightBoundsSource{}, source));
+    EXPECT_EQ(gate.state(), hy::ReconcileGateState::Verified);
+    EXPECT_EQ(gate.reason(), hy::ReconcileGateReason::None);
+    EXPECT_EQ(gate.last_order_side_verdict(), hy::OrderSideVerdict::NoEvidence);
+    EXPECT_EQ(gate.order_side_queries(), 1u) << "the consistent comparison asked nothing";
+}
+
+TEST_F(ReconcileGateOrderSideTest, ALagThatOutlastsTheBoundBecomesAFillTheStreamNeverDelivered) {
+    auto store = make_store();
+    hy::SpotLedgerReconcileGate gate;
+    const auto baseline = opening();
+    const auto evidence = evidence_of({order_entry(hy::OrderSide::Buy, kOne, 0)});
+    const auto source = order_source_of(evidence);
+    ASSERT_TRUE(gate.update(*store, &baseline, true, seen_before(baseline), hy::InFlightBoundsSource{}, source));
+
+    const auto ahead = after_fills(2'000, 1);
+    const std::int64_t began = seen_before(ahead);
+    ASSERT_TRUE(gate.update(*store, &ahead, true, began, hy::InFlightBoundsSource{}, source));
+    ASSERT_EQ(gate.reason(), hy::ReconcileGateReason::LedgerBehindOrders);
+
+    EXPECT_FALSE(gate.update(*store, &ahead, true, began + hy::kReconcileMaxDeferMs, hy::InFlightBoundsSource{}, source)) << "at the bound, not past it";
+    EXPECT_TRUE(gate.update(*store, &ahead, true, began + hy::kReconcileMaxDeferMs + 1, hy::InFlightBoundsSource{}, source))
+        << "the bound is looked at on every call, with no new snapshot";
+    EXPECT_EQ(gate.state(), hy::ReconcileGateState::Blocked);
+    EXPECT_EQ(gate.reason(), hy::ReconcileGateReason::FillNotDelivered);
+    EXPECT_STREQ(hy::reconcile_gate_reason_name(gate.reason()), "fill_not_delivered");
+
+    // A later snapshot that still shows the same lag does not start a new episode: it stays escalated.
+    const auto later = after_fills(60'000, 1);
+    EXPECT_FALSE(gate.update(*store, &later, true, seen_before(later), hy::InFlightBoundsSource{}, source));
+    EXPECT_EQ(gate.reason(), hy::ReconcileGateReason::FillNotDelivered);
+
+    ASSERT_EQ(store->append_execution(fill(9001, 1)), hy::LedgerAppendResult::Applied);
+    const auto caught_up = after_fills(70'000, 1);
+    EXPECT_TRUE(gate.update(*store, &caught_up, true, seen_before(caught_up), hy::InFlightBoundsSource{}, source));
+    EXPECT_EQ(gate.state(), hy::ReconcileGateState::Verified);
+}
+
+TEST_F(ReconcileGateOrderSideTest, AnEpisodeOfLagBeginsAgainAfterADifferenceThatWasSomethingElse) {
+    auto store = make_store();
+    hy::SpotLedgerReconcileGate gate;
+    const auto baseline = opening();
+    auto evidence = evidence_of({order_entry(hy::OrderSide::Buy, kOne, 0)});
+    const auto source = order_source_of(evidence);
+    ASSERT_TRUE(gate.update(*store, &baseline, true, seen_before(baseline), hy::InFlightBoundsSource{}, source));
+
+    const auto ahead = after_fills(2'000, 1);
+    ASSERT_TRUE(gate.update(*store, &ahead, true, seen_before(ahead), hy::InFlightBoundsSource{}, source));
+    ASSERT_EQ(gate.reason(), hy::ReconcileGateReason::LedgerBehindOrders);
+
+    // The next snapshot shows a deposit as well: it does not fit, so it is the plain mismatch.
+    const auto deposit = snapshot(20'000, 10'000 * kOne - 100 * kOne, kOne, kOne - 100 + kOne);
+    EXPECT_TRUE(gate.update(*store, &deposit, true, seen_before(deposit), hy::InFlightBoundsSource{}, source));
+    EXPECT_EQ(gate.reason(), hy::ReconcileGateReason::BalanceMismatch);
+    EXPECT_EQ(gate.last_order_side_verdict(), hy::OrderSideVerdict::LedgerBehindNoFit);
+
+    // Well after the first episode would have run out, the lag shows again: a new episode, not an escalated one.
+    const auto ahead_again = after_fills(50'000, 1);
+    EXPECT_TRUE(gate.update(*store, &ahead_again, true, seen_before(ahead_again), hy::InFlightBoundsSource{}, source));
+    EXPECT_EQ(gate.reason(), hy::ReconcileGateReason::LedgerBehindOrders);
+}
+
+TEST_F(ReconcileGateOrderSideTest, OrdersThatAgreeLeaveTheDifferenceAPlainMismatchWhateverItLooksLike) {
+    auto store = make_store();
+    hy::SpotLedgerReconcileGate gate;
+    const auto baseline = opening();
+    const auto evidence = evidence_of({order_entry(hy::OrderSide::Buy, 0, 0)});
+    const auto source = order_source_of(evidence);
+    ASSERT_TRUE(gate.update(*store, &baseline, true, seen_before(baseline), hy::InFlightBoundsSource{}, source));
+
+    const auto ahead = after_fills(2'000, 1);  // a whole BTC more than the ledger, and no order has a fill the ledger lacks
+    EXPECT_TRUE(gate.update(*store, &ahead, true, seen_before(ahead), hy::InFlightBoundsSource{}, source));
+    EXPECT_EQ(gate.state(), hy::ReconcileGateState::Blocked);
+    EXPECT_EQ(gate.reason(), hy::ReconcileGateReason::BalanceMismatch);
+    EXPECT_EQ(gate.last_order_side_verdict(), hy::OrderSideVerdict::OrdersAgree);
+}
+
+TEST_F(ReconcileGateOrderSideTest, NoSourceAnIncompleteAnswerOrALedgerAheadOfTheOrdersAreAllThePlainMismatch) {
+    auto store = make_store();
+    const auto baseline = opening();
+    const auto ahead = after_fills(2'000, 1);
+
+    hy::SpotLedgerReconcileGate bare;
+    ASSERT_TRUE(bare.update(*store, &baseline, true, seen_before(baseline)));
+    EXPECT_TRUE(bare.update(*store, &ahead, true, seen_before(ahead)));
+    EXPECT_EQ(bare.reason(), hy::ReconcileGateReason::BalanceMismatch);
+    EXPECT_EQ(bare.order_side_queries(), 0u);
+
+    const auto incomplete = evidence_of({order_entry(hy::OrderSide::Buy, kOne, 0)}, false);
+    hy::SpotLedgerReconcileGate unanswered;
+    ASSERT_TRUE(unanswered.update(*store, &baseline, true, seen_before(baseline), hy::InFlightBoundsSource{}, order_source_of(incomplete)));
+    EXPECT_TRUE(unanswered.update(*store, &ahead, true, seen_before(ahead), hy::InFlightBoundsSource{}, order_source_of(incomplete)));
+    EXPECT_EQ(unanswered.reason(), hy::ReconcileGateReason::BalanceMismatch);
+    EXPECT_EQ(unanswered.last_order_side_verdict(), hy::OrderSideVerdict::NoEvidence);
+    EXPECT_EQ(unanswered.order_side_queries(), 1u);
+
+    const auto behind_ledger = evidence_of({order_entry(hy::OrderSide::Buy, 0, kOne)});
+    hy::SpotLedgerReconcileGate ledger_ahead;
+    ASSERT_TRUE(ledger_ahead.update(*store, &baseline, true, seen_before(baseline), hy::InFlightBoundsSource{}, order_source_of(behind_ledger)));
+    EXPECT_TRUE(ledger_ahead.update(*store, &ahead, true, seen_before(ahead), hy::InFlightBoundsSource{}, order_source_of(behind_ledger)));
+    EXPECT_EQ(ledger_ahead.reason(), hy::ReconcileGateReason::BalanceMismatch);
+    EXPECT_EQ(ledger_ahead.last_order_side_verdict(), hy::OrderSideVerdict::LedgerAheadOfOrders);
+}
+
+TEST_F(ReconcileGateOrderSideTest, ASnapshotThatIsDeferredOrConsistentIsNeverPutToTheExchange) {
+    auto store = make_store();
+    hy::SpotLedgerReconcileGate gate;
+    const auto baseline = opening();
+    const auto evidence = evidence_of({order_entry(hy::OrderSide::Buy, kOne, 0)});
+    const auto source = order_source_of(evidence);
+    ASSERT_TRUE(gate.update(*store, &baseline, true, seen_before(baseline), hy::InFlightBoundsSource{}, source));
+    ASSERT_EQ(store->append_execution(fill(9001, 1)), hy::LedgerAppendResult::Applied);
+
+    // Requested before the ledger booked the fill: deferred, nothing compared, nothing asked.
+    const auto stale = after_fills(1'500, 0);
+    (void)gate.update(*store, &stale, true, 2'000, hy::InFlightBoundsSource{}, source);
+    EXPECT_EQ(gate.order_side_queries(), 0u);
+
+    const auto consistent = after_fills(3'000, 1);
+    (void)gate.update(*store, &consistent, true, seen_before(consistent), hy::InFlightBoundsSource{}, source);
+    EXPECT_EQ(gate.comparisons(), 2u) << "the baseline and this one; the deferred snapshot was not compared";
+    EXPECT_EQ(gate.state(), hy::ReconcileGateState::Verified);
+    EXPECT_EQ(gate.order_side_queries(), 0u);
 }
 
 }  // namespace

@@ -291,6 +291,15 @@ public:
         }
     }
 
+    // Read-only walk over the tracked records, for a caller that only needs to look (LEDGER-01's order-side probe builds its expectations from them).
+    // Same thread rule as the rest of the table: the thread that owns it, which in the preflight harness is the one loop that runs both halves.
+    template <typename Fn>
+    void for_each_active_record(Fn&& fn) const {
+        for (std::size_t i = 0; i < kMaxInFlight; ++i) {
+            if (slots_[i].active) fn(slots_[i].record);
+        }
+    }
+
     // Lets poll_once() record that a query was just attempted for a still-
     // tracked (not untracked) order, without exposing a general-purpose mutator.
     void note_polled(std::string_view coid, ReconcileTime now) noexcept {

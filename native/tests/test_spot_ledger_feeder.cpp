@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: proprietary
 #include <gtest/gtest.h>
+#include <hengyuan/order_tracker.hpp>
 #include <hengyuan/spot_ledger_feeder.hpp>
+#include <hengyuan/spot_ledger_order_side_probe.hpp>
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -289,6 +292,158 @@ TEST_F(SpotLedgerFeederTest, TheBoundsSourceReachesTheSameAnswer) {
     ASSERT_EQ(bounds.count, 1u);
     EXPECT_EQ(bounds.orders[0].side, hy::OrderSide::Sell);
     EXPECT_EQ(bounds.orders[0].max_base_ticks, kOne);
+}
+
+// The order-side probe (spot_ledger_order_side_probe.hpp): the exchange's record of each order that may still fill, next to what the ledger posted.
+struct FakeOrderQuery {
+    hy::QueryResult result{};
+    int calls{0};
+    static hy::QueryResult answer(const hy::OrderExpectation&, void* user_data) {
+        auto* self = static_cast<FakeOrderQuery*>(user_data);
+        ++self->calls;
+        return self->result;
+    }
+    hy::QueryPort port() { return hy::QueryPort{&FakeOrderQuery::answer, this}; }
+};
+
+hy::QueryResult found(std::int64_t exchange_order_id, std::int64_t filled_qty_ticks) {
+    hy::QueryResult r{};
+    r.outcome = hy::QueryOutcome::Found;
+    r.exchange_order_id = exchange_order_id;
+    r.filled_qty_ticks = filled_qty_ticks;
+    return r;
+}
+
+class OrderSideProbeTest : public SpotLedgerFeederTest {
+protected:
+    // The order SetUp tracked, tracked by the reconcile table as the order path would have, with the exchange id the stream gave it.
+    void track_in_reconcile(std::uint8_t qty_scale = 3) {
+        hy::OrderRecord rec{};
+        rec.client_order_id = coid();
+        rec.symbol_id = 0;
+        rec.side = hy::OrderSide::Buy;
+        rec.intended_price_ticks = 10'000;
+        rec.intended_qty_ticks = 5'000;
+        rec.exchange_order_id = 9001;
+        rec.rules_snapshot_at_submit.qty_scale = qty_scale;
+        rec.state = hy::OrderState::Submitting;
+        rec.transition_to(hy::OrderState::Accepted);
+        ASSERT_TRUE(tracker_.track(hy::InFlightHandle{0, 1}, rec, hy::ReconcileTime{std::chrono::milliseconds{0}}));
+    }
+    // One fill of 1.000 BTC posted for the order; the report says it is still open.
+    void post_one_fill() {
+        const auto tap = feeder_->tap();
+        drain({trade(1)}, &tap);
+        ASSERT_EQ(feeder_->stats().posted, 1u);
+    }
+
+    hy::OrderTracker tracker_;
+    FakeOrderQuery query_;
+};
+
+TEST_F(OrderSideProbeTest, ItSetsWhatTheExchangeSaysTheOrderFilledNextToWhatTheLedgerPosted) {
+    post_one_fill();
+    track_in_reconcile();
+    query_.result = found(9001, 2'000);  // 2.000 BTC on the exchange, 1.000 posted
+    hy::SpotLedgerOrderSideProbe probe(*feeder_, tracker_, query_.port());
+
+    hy::OrderSideEvidence evidence{};
+    ASSERT_TRUE(probe.source().fill(evidence));
+    ASSERT_TRUE(evidence.complete);
+    ASSERT_EQ(evidence.count, 1u);
+    EXPECT_STREQ(evidence.orders[0].base, "BTC");
+    EXPECT_STREQ(evidence.orders[0].quote, "USDT");
+    EXPECT_EQ(evidence.orders[0].side, hy::OrderSide::Buy);
+    EXPECT_EQ(evidence.orders[0].exchange_filled_ticks, 2 * kOne);
+    EXPECT_EQ(evidence.orders[0].ledger_filled_ticks, kOne);
+    EXPECT_EQ(query_.calls, 1);
+    EXPECT_EQ(probe.rounds(), 1u);
+    EXPECT_EQ(probe.queries(), 1u);
+    EXPECT_EQ(probe.unanswered(), 0u);
+}
+
+TEST_F(OrderSideProbeTest, AnOrderTheExchangeDidNotAnswerMakesTheEvidenceIncomplete) {
+    post_one_fill();
+    track_in_reconcile();
+    hy::SpotLedgerOrderSideProbe probe(*feeder_, tracker_, query_.port());
+    for (const hy::QueryOutcome outcome : {hy::QueryOutcome::Inconclusive, hy::QueryOutcome::NotSent}) {
+        query_.result = hy::QueryResult{};
+        query_.result.outcome = outcome;
+        hy::OrderSideEvidence evidence{};
+        ASSERT_TRUE(probe.source().fill(evidence));
+        EXPECT_FALSE(evidence.complete) << static_cast<int>(outcome);
+        EXPECT_EQ(evidence.count, 0u);
+    }
+    EXPECT_EQ(probe.unanswered(), 2u);
+}
+
+TEST_F(OrderSideProbeTest, AnOrderTheReconcileTableDoesNotHoldCannotBeAskedAboutAndNothingIsSent) {
+    post_one_fill();  // the feeder retains the order and no report has closed it; the tracker is empty
+    query_.result = found(9001, 2'000);
+    hy::SpotLedgerOrderSideProbe probe(*feeder_, tracker_, query_.port());
+    hy::OrderSideEvidence evidence{};
+    ASSERT_TRUE(probe.source().fill(evidence));
+    EXPECT_FALSE(evidence.complete);
+    EXPECT_EQ(query_.calls, 0);
+}
+
+TEST_F(OrderSideProbeTest, AnOrderTheFeederDoesNotRetainMakesItIncompleteAndAClosedOrderIsNotAsked) {
+    track_in_reconcile();
+    query_.result = found(9001, 2'000);
+    hy::SpotLedgerOrderSideProbe probe(*feeder_, tracker_, query_.port());
+    hy::OrderSideEvidence evidence{};
+    ASSERT_TRUE(probe.source().fill(evidence));
+    EXPECT_FALSE(evidence.complete) << "the live table tracks an order the feeder has not retained: it cannot be covered";
+    EXPECT_EQ(query_.calls, 0);
+
+    auto filled = trade(1);
+    filled.order_status = hy::OrderState::Filled;  // a final status: no further fill is expected
+    const auto tap = feeder_->tap();
+    drain({filled}, &tap);
+    ASSERT_TRUE(probe.source().fill(evidence));
+    EXPECT_TRUE(evidence.complete);
+    EXPECT_EQ(evidence.count, 0u);
+    EXPECT_EQ(query_.calls, 0);
+}
+
+TEST_F(OrderSideProbeTest, MoreOrdersThanTheQueryBudgetIsNotStartedAndAScaleThatDisagreesIsNotAnswered) {
+    post_one_fill();
+    track_in_reconcile();
+    query_.result = found(9001, 2'000);
+    hy::SpotLedgerOrderSideProbe none_allowed(*feeder_, tracker_, query_.port(), 0);
+    hy::OrderSideEvidence evidence{};
+    ASSERT_TRUE(none_allowed.source().fill(evidence));
+    EXPECT_FALSE(evidence.complete);
+    EXPECT_EQ(query_.calls, 0);
+
+    hy::OrderTracker other;
+    hy::OrderRecord rec{};
+    rec.client_order_id = coid();
+    rec.exchange_order_id = 9001;
+    rec.rules_snapshot_at_submit.qty_scale = 4;  // the feeder retained scale 3
+    rec.state = hy::OrderState::Submitting;
+    rec.transition_to(hy::OrderState::Accepted);
+    ASSERT_TRUE(other.track(hy::InFlightHandle{0, 1}, rec, hy::ReconcileTime{std::chrono::milliseconds{0}}));
+    hy::SpotLedgerOrderSideProbe mismatched(*feeder_, other, query_.port());
+    ASSERT_TRUE(mismatched.source().fill(evidence));
+    EXPECT_FALSE(evidence.complete);
+    EXPECT_EQ(mismatched.unanswered(), 1u);
+}
+
+TEST_F(OrderSideProbeTest, WithoutAQueryPortTheEvidenceIsIncompleteAndTheExchangeIdFromTheRecordIsUsedWhenTheAnswerHasNone) {
+    post_one_fill();
+    track_in_reconcile();
+    hy::SpotLedgerOrderSideProbe unwired(*feeder_, tracker_, hy::QueryPort{});
+    hy::OrderSideEvidence evidence{};
+    ASSERT_TRUE(unwired.source().fill(evidence));
+    EXPECT_FALSE(evidence.complete);
+
+    query_.result = found(0, 1'000);  // the answer names no exchange id: the tracked record's is used
+    hy::SpotLedgerOrderSideProbe probe(*feeder_, tracker_, query_.port());
+    ASSERT_TRUE(probe.source().fill(evidence));
+    ASSERT_TRUE(evidence.complete);
+    EXPECT_EQ(evidence.orders[0].exchange_filled_ticks, kOne);
+    EXPECT_EQ(evidence.orders[0].ledger_filled_ticks, kOne);
 }
 
 }  // namespace
