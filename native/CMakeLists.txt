@@ -425,6 +425,17 @@ if(HY_BUILD_TESTS)
             "-DSCRATCH_ROOT=${CMAKE_CURRENT_BINARY_DIR}"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_spot_ledger_append_latency_smoke.cmake")
 
+    # Latency probe for the durable order audit chain (audit P2-004, segment budget): a measuring tool run by hand on the target host. The ctest
+    # entry is only a smoke run (it checks the report is complete, never how large a number is).
+    add_executable(audit_append_latency_probe tests/helpers/audit_append_latency_probe.cpp)
+    target_link_libraries(audit_append_latency_probe PRIVATE hengyuan_core)
+    hengyuan_set_warnings(audit_append_latency_probe)
+    add_test(NAME AuditAppendLatencyProbeSmoke
+        COMMAND ${CMAKE_COMMAND}
+            "-DPROBE=$<TARGET_FILE:audit_append_latency_probe>"
+            "-DSCRATCH_ROOT=${CMAKE_CURRENT_BINARY_DIR}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_audit_append_latency_smoke.cmake")
+
     add_executable(test_spot_ledger_projection tests/test_spot_ledger_projection.cpp)
     target_link_libraries(test_spot_ledger_projection PRIVATE hengyuan_core GTest::gtest_main)
     hengyuan_set_warnings(test_spot_ledger_projection)
