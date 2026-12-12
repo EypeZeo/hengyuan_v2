@@ -144,6 +144,18 @@ gh pr merge <N> --merge --match-head-commit <完整 head SHA>
 
 纯文档 PR 同步后只重跑几分钟的 CodeQL 与四个 gate；碰了 native 或 recorder 的 PR 会重跑相应的 CI。可选的仓库设置（均由 Owner 决定，默认关）：Settings → General → “Always suggest updating pull request branches”（在界面里显示同步按钮）、“Allow auto-merge”（`gh pr merge --auto`，检查全绿后自动合并）。
 
+### 5.1 必需检查一直不上报（`BLOCKED`，没有失败项）
+
+症状：`gh pr view <N> --json mergeStateStatus,statusCheckRollup` 里 `mergeStateStatus` 是 `BLOCKED`，四个 gate 都是 `SUCCESS`，没有任何 `FAILURE`，但规则集要求的某几项根本没有出现在 `statusCheckRollup` 里（页面上显示 “Expected — Waiting for status to be reported”）。CodeQL 的五项（`Analyze (actions)`、`Analyze (c-cpp)`、`Analyze (javascript-typescript)`、`Analyze (python)`、`CodeQL`）属于这一类：它们来自仓库设置里的 CodeQL 默认设置，不是仓库里的 workflow，PR 页面和 `gh` 都没有办法在这里重跑它们。
+
+2026-12-11 实测（PR #366，只改了 TODOLIST 的 `.md` 与 `.html`）：head `0ab306d` 上这五项一直没有出现，四个 gate 与 L2 都已成功；推了一个空提交（`git commit --allow-empty -m "ci: retrigger the required checks"`，不改任何文件）之后，新 head 上五项出现并全部通过，状态变为 `CLEAN`。第一次为什么没有触发没有查明，不要把这条当成“纯文档 PR 不会跑 CodeQL”的结论：此前的纯文档 PR 也拿到过这五项。
+
+处理顺序：
+
+1. 先确认不是在等：看一次 `statusCheckRollup`，没有失败项、没有未完成项，却缺这五项，才算本节的情形。不要为此轮询。
+2. 在 PR 分支上推一个空提交，只做一次。空提交会换 head，之前读到的 head SHA 作废，合并时用 `--match-head-commit` 或 API 的 `sha` 要重新读。
+3. 空提交之后五项仍然不出现，停下来交给 Owner：Settings → Code security 里 CodeQL 默认设置的状态由 Owner 看。不要自己把这五项从规则集里移除，不要 `--admin`，不要反复推空提交。
+
 ## 6. 合并守卫（`main-merge-guard.yml`）的定位
 
 守卫仍保留，作为纵深防御：它在每次推送到 `master` 后核对“这次推送是否对应一个已合并且检查全绿的 PR”。规则集生效后，直接推送与红色合并都被平台拦下，守卫的 revert 分支基本不会触发；万一触发，它用 `GITHUB_TOKEN` 直接推 `master` 的 revert 也会被“必须经 PR”拦下（规则集没有绕过名单）。所以守卫变红就是警报：用 PR 手动回退（这一点按规则语义推断，没有为实测而故意触发守卫回滚）。守卫读的是 PR 头提交的 GraphQL `statusCheckRollup.state`，只认 `SUCCESS`（汇总为 null 时也放行）；含跳过 job 的汇总实测为 `SUCCESS`——#139 合并时守卫日志是 `Attempt 1: PR #139 rollup=SUCCESS`，所以纯文档 PR 不会被误判。守卫本身不需要改。
