@@ -2,6 +2,9 @@
 #include <gtest/gtest.h>
 #include <hengyuan/durable_kill_switch.hpp>
 
+#include "durable_log_store_test_hooks.hpp"
+
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -134,6 +137,30 @@ protected:
     static std::string read_text(const std::string& path) {
         std::ifstream in(path, std::ios::binary);
         return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+    }
+
+    static constexpr std::size_t kSlotBytes = hy::DurableAnchorFile::kSlotSize;
+
+    static std::string slot_of(const std::string& image, std::size_t slot) { return image.substr(slot * kSlotBytes, kSlotBytes); }
+
+    static bool is_empty_slot(const std::string& slot) {
+        return std::all_of(slot.begin(), slot.end(), [](char c) { return c == '\0'; });
+    }
+
+    // Flips one bit of the record's MAC: the slot still holds bytes, none of which authenticate any more.
+    static void damage_slot(std::string& image, std::size_t slot) {
+        char& last = image[slot * kSlotBytes + hy::kDurableKillSwitchRecordSize - 1];
+        last = static_cast<char>(last ^ 0x01);
+    }
+
+    // Leaves the tip as the first transition makes it: slot 0 = revision 0 Normal, slot 1 = revision 1 Triggered (the newest), no store open.
+    void make_two_records() {
+        auto store = make_store();
+        hy::KillSwitch kill;
+        ASSERT_TRUE(store->recover(kill));
+        kill.trigger();
+        ASSERT_EQ(kill.revision(), 1u);
+        ASSERT_EQ(kill.persistence_health(), hy::KillPersistenceHealth::Ready);
     }
 
     std::filesystem::path directory_;
@@ -287,6 +314,39 @@ TEST_F(DurableKillSwitchTest, DefaultRestartOfPersistedArmedStateRetiresItsTrade
     EXPECT_FALSE(restarted.trade_scope_epoch().has_value());
 }
 
+TEST_F(DurableKillSwitchTest, ARetiredScopeRepublishedAtTheSameRevisionIsTheRecordARestartPicks) {
+    {
+        auto store = make_store();
+        hy::KillSwitch kill;
+        ASSERT_TRUE(store->recover(kill));
+        kill.trigger();
+        ASSERT_EQ(kill.reset_persistent(kill.revision(), []() noexcept { return true; }), hy::PersistentResetResult::Applied);
+        kill.arm();
+        ASSERT_EQ(kill.revision(), 3u);
+        ASSERT_EQ(kill.snapshot().scope_epoch.value, 1u);
+    }
+    {
+        auto config = this->config();
+        config.allow_normal_start = false;  // retires the scope of the Armed record: revision 3 is written again, with scope epoch 3
+        hy::DurableKillSwitchStore store(config, *keys_);
+        hy::KillSwitch kill;
+        ASSERT_TRUE(store.recover(kill));
+        ASSERT_EQ(kill.revision(), 3u);
+        ASSERT_EQ(kill.snapshot().scope_epoch.value, 3u);
+    }
+    // Both slots now hold revision 3; only the retired scope tells them apart, and which slot holds which does not matter: put the newer record in
+    // slot 1. allow_normal_start = true adds no restriction of its own.
+    const auto image = read_text(tip_path());
+    ASSERT_EQ(image.size(), hy::DurableAnchorFile::kFileSize);
+    write_text(tip_path(), slot_of(image, 1) + slot_of(image, 0));
+    auto store = make_store();
+    hy::KillSwitch kill;
+    ASSERT_TRUE(store->recover(kill));
+    EXPECT_EQ(kill.state(), hy::KillState::Armed);
+    EXPECT_EQ(kill.revision(), 3u);
+    EXPECT_EQ(kill.snapshot().scope_epoch.value, 3u);
+}
+
 TEST_F(DurableKillSwitchTest, DurableResetPreservesTheNewScopeAndRejectsClaimsFromTheOldScope) {
     auto store = make_store();
     hy::KillSwitch kill;
@@ -331,13 +391,13 @@ TEST_F(DurableKillSwitchTest, WriteFailureLatchesUntilAnExplicitDurableReset) {
         hy::KillSwitch kill;
         ASSERT_TRUE(store->recover(kill));
 
-        std::filesystem::remove(tip_path());
-        std::filesystem::create_directory(tip_path());  // rename(temp -> tip) must now fail
-        kill.trigger();
+        {
+            const hy::AnchorWriteFailureSeamGuard refuse_next_write(1);  // the in-place write of the trigger is refused
+            kill.trigger();
+        }
         EXPECT_EQ(kill.state(), hy::KillState::Latched);
         EXPECT_EQ(kill.persistence_health(), hy::KillPersistenceHealth::Degraded);
 
-        std::filesystem::remove_all(tip_path());
         EXPECT_EQ(kill.reset_persistent(kill.revision(), []() noexcept { return true; }),
                   hy::PersistentResetResult::Applied);
         EXPECT_EQ(kill.state(), hy::KillState::Normal);
@@ -381,6 +441,177 @@ TEST_F(DurableKillSwitchTest, StaleTemporaryFileBlocksFreshNormalInitialization)
     EXPECT_EQ(kill.state(), hy::KillState::Latched);
     EXPECT_FALSE(std::filesystem::exists(tip_path()));
     EXPECT_EQ(read_text(tmp_path()), "uncertain previous migration");
+}
+
+TEST_F(DurableKillSwitchTest, EveryTransitionOverwritesTheOtherSlotAndNeverTheNewestOne) {
+    auto store = make_store();
+    hy::KillSwitch kill;
+    ASSERT_TRUE(store->recover(kill));
+
+    const auto first = read_text(tip_path());
+    ASSERT_EQ(first.size(), hy::DurableAnchorFile::kFileSize) << "the tip is one two-slot file";
+    EXPECT_FALSE(is_empty_slot(slot_of(first, 0)));
+    EXPECT_TRUE(is_empty_slot(slot_of(first, 1)));
+
+    kill.trigger();
+    const auto second = read_text(tip_path());
+    ASSERT_EQ(second.size(), hy::DurableAnchorFile::kFileSize);
+    EXPECT_EQ(slot_of(second, 0), slot_of(first, 0)) << "the newest record is never the one overwritten";
+    EXPECT_FALSE(is_empty_slot(slot_of(second, 1)));
+
+    kill.latch();
+    const auto third = read_text(tip_path());
+    EXPECT_EQ(slot_of(third, 1), slot_of(second, 1));
+    EXPECT_NE(slot_of(third, 0), slot_of(second, 0));
+    EXPECT_FALSE(std::filesystem::exists(tmp_path())) << "an in-place write leaves no temporary file";
+}
+
+TEST_F(DurableKillSwitchTest, TheFirstWriteAfterARestartNeverOverwritesTheNewestSlot) {
+    make_two_records();
+    const auto before = read_text(tip_path());
+    ASSERT_EQ(before.size(), hy::DurableAnchorFile::kFileSize);
+
+    auto store = make_store();
+    hy::KillSwitch kill;
+    ASSERT_TRUE(store->recover(kill));
+    ASSERT_EQ(kill.state(), hy::KillState::Triggered);
+    ASSERT_EQ(kill.revision(), 1u);
+    kill.latch();
+    ASSERT_EQ(kill.revision(), 2u);
+
+    const auto after = read_text(tip_path());
+    EXPECT_EQ(slot_of(after, 1), slot_of(before, 1)) << "slot 1 held the newest record when the process started";
+    EXPECT_NE(slot_of(after, 0), slot_of(before, 0));
+}
+
+TEST_F(DurableKillSwitchTest, ASingleRecordTipOfTheOlderLayoutIsReadAndThenReplacedByTheTwoSlotFile) {
+    make_two_records();
+    const auto image = read_text(tip_path());
+    const auto legacy = slot_of(image, 1).substr(0, hy::kDurableKillSwitchRecordSize);  // revision 1, Triggered
+    write_text(tip_path(), legacy);
+
+    auto store = make_store();
+    hy::KillSwitch kill;
+    ASSERT_TRUE(store->recover(kill));
+    EXPECT_EQ(kill.state(), hy::KillState::Triggered);
+    EXPECT_EQ(kill.revision(), 1u);
+    EXPECT_EQ(read_text(tip_path()), legacy) << "reading the older layout does not rewrite it";
+
+    kill.latch();
+    const auto converted = read_text(tip_path());
+    ASSERT_EQ(converted.size(), hy::DurableAnchorFile::kFileSize);
+    EXPECT_FALSE(is_empty_slot(slot_of(converted, 0)));
+    EXPECT_TRUE(is_empty_slot(slot_of(converted, 1)));
+    EXPECT_FALSE(std::filesystem::exists(tmp_path()));
+
+    store.reset();
+    auto again = make_store();
+    hy::KillSwitch restarted;
+    ASSERT_TRUE(again->recover(restarted));
+    EXPECT_EQ(restarted.state(), hy::KillState::Latched);
+    EXPECT_EQ(restarted.revision(), 2u);
+}
+
+TEST_F(DurableKillSwitchTest, ATornNewestSlotRecoversTheOlderRecordAsLatchedWithARetiredScopeEvenWhenNormalStartIsAllowed) {
+    make_two_records();
+    auto image = read_text(tip_path());
+    damage_slot(image, 1);  // the revision 1 Triggered record no longer authenticates; revision 0 Normal does
+    write_text(tip_path(), image);
+    const auto slot_zero = slot_of(image, 0);
+
+    {
+        auto store = make_store();  // allow_normal_start = true: only the lost record can restrict this recovery
+        hy::KillSwitch kill;
+        ASSERT_TRUE(store->recover(kill));
+        EXPECT_EQ(kill.state(), hy::KillState::Latched) << "an older Normal record must not be what a torn newer slot falls back to";
+        EXPECT_EQ(kill.revision(), 1u);
+        EXPECT_EQ(kill.snapshot().scope_epoch.value, 1u);
+        EXPECT_FALSE(kill.can_open());
+        EXPECT_FALSE(kill.trade_scope_epoch().has_value());
+        EXPECT_EQ(kill.persistence_health(), hy::KillPersistenceHealth::Ready);
+    }
+
+    const auto repaired = read_text(tip_path());
+    EXPECT_EQ(slot_of(repaired, 0), slot_zero) << "the authentic record was not touched";
+    EXPECT_FALSE(is_empty_slot(slot_of(repaired, 1)));
+    EXPECT_NE(slot_of(repaired, 1), slot_of(image, 1)) << "the torn slot was the one overwritten";
+
+    auto again = make_store();
+    hy::KillSwitch restarted;
+    ASSERT_TRUE(again->recover(restarted));
+    EXPECT_EQ(restarted.state(), hy::KillState::Latched);
+    EXPECT_EQ(restarted.revision(), 1u) << "once repaired, a restart does not advance the revision again";
+}
+
+TEST_F(DurableKillSwitchTest, ARottedOlderSlotNextToAnAuthenticNewestOneIsTreatedTheSameWay) {
+    make_two_records();
+    auto image = read_text(tip_path());
+    damage_slot(image, 0);  // revision 0 Normal is gone; revision 1 Triggered is intact
+    write_text(tip_path(), image);
+
+    auto store = make_store();
+    hy::KillSwitch kill;
+    ASSERT_TRUE(store->recover(kill));
+    EXPECT_EQ(kill.state(), hy::KillState::Latched);
+    EXPECT_EQ(kill.revision(), 2u);
+    EXPECT_EQ(kill.snapshot().scope_epoch.value, 2u);
+    EXPECT_EQ(kill.trigger_count(), 1u);
+
+    const auto repaired = read_text(tip_path());
+    EXPECT_EQ(slot_of(repaired, 1), slot_of(image, 1)) << "the authentic newest record was not touched";
+    EXPECT_NE(slot_of(repaired, 0), slot_of(image, 0));
+}
+
+TEST_F(DurableKillSwitchTest, BytesAfterTheRecordInASlotAreNotAnAuthenticSlot) {
+    {
+        auto store = make_store();
+        hy::KillSwitch kill;
+        ASSERT_TRUE(store->recover(kill));
+        ASSERT_EQ(kill.state(), hy::KillState::Normal);
+    }
+    auto image = read_text(tip_path());
+    ASSERT_EQ(image.size(), hy::DurableAnchorFile::kFileSize);
+    image[kSlotBytes + 100] = 'x';  // slot 1 was empty; it now holds something that is not a record
+    write_text(tip_path(), image);
+
+    auto store = make_store();
+    hy::KillSwitch kill;
+    ASSERT_TRUE(store->recover(kill));
+    EXPECT_EQ(kill.state(), hy::KillState::Latched);
+    EXPECT_EQ(kill.revision(), 1u);
+}
+
+TEST_F(DurableKillSwitchTest, NoAuthenticSlotFailsClosedAndLeavesTheFileUntouched) {
+    make_two_records();
+    auto image = read_text(tip_path());
+    damage_slot(image, 0);
+    damage_slot(image, 1);
+    write_text(tip_path(), image);
+
+    auto store = make_store();
+    hy::KillSwitch kill;
+    EXPECT_FALSE(store->recover(kill));
+    EXPECT_EQ(kill.state(), hy::KillState::Latched);
+    EXPECT_EQ(kill.persistence_health(), hy::KillPersistenceHealth::Corrupt);
+    EXPECT_EQ(kill.reset_persistent(0, []() noexcept { return true; }), hy::PersistentResetResult::Unavailable);
+    EXPECT_EQ(read_text(tip_path()), image);
+}
+
+TEST_F(DurableKillSwitchTest, AnAllZeroTipAndATipOfAnotherSizeFailClosed) {
+    for (const std::size_t size : {hy::DurableAnchorFile::kFileSize, hy::DurableAnchorFile::kFileSize - 24}) {
+        const std::string zeros(size, '\0');
+        write_text(tip_path(), zeros);
+        {
+            auto store = make_store();
+            hy::KillSwitch kill;
+            EXPECT_FALSE(store->recover(kill)) << size;
+            EXPECT_EQ(kill.state(), hy::KillState::Latched);
+            EXPECT_EQ(kill.persistence_health(), hy::KillPersistenceHealth::Corrupt);
+        }
+        EXPECT_EQ(read_text(tip_path()), zeros) << size;
+        std::error_code ec;
+        std::filesystem::remove(tip_path(), ec);
+    }
 }
 
 TEST_F(DurableKillSwitchTest, AnotherAccountsStoreCannotBeRecoveredOrReset) {
