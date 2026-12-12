@@ -28,6 +28,11 @@
 //   * When a comparison closes the gate on a difference, the gate can also say whether the difference could be fill(s) of orders still in flight that the
 //     ledger has not received (spot_ledger_inflight_bounds.hpp: a label for the operator, in the status line and in a counter). It never changes what
 //     the gate does: the gate is closed either way, and a deposit of the right size and sign carries the same label.
+//   * The order side (spot_ledger_order_side.hpp), when a source is given: on a difference the gate asks the exchange what each order that may still fill
+//     has filled and sets it against what the ledger posted. If the exchange shows fills the ledger lacks and the difference fits them, the reason is
+//     LedgerBehindOrders (a ledger that is behind, expected to end when the stream delivers); if that is still so after kReconcileMaxDeferMs, it is
+//     FillNotDelivered (a fill the stream never delivered). Every other outcome -- the orders agree, the ledger is ahead of them, the difference does
+//     not fit, no answer -- is BalanceMismatch, as before. All of them block; none lets anything through, and the ledger is not written from them.
 //   * The one snapshot that equals the opening snapshot, with nothing in the ledger, is the baseline itself and counts as consistent: without
 //     this the first order would wait for the second account snapshot.
 //   * The order side of reconcile_spot_ledger() is not used: the order tracker holds in-flight orders only (a completed order is released), so
@@ -41,6 +46,7 @@
 #include <hengyuan/account_truth.hpp>
 #include <hengyuan/durable_spot_ledger.hpp>
 #include <hengyuan/spot_ledger_inflight_bounds.hpp>
+#include <hengyuan/spot_ledger_order_side.hpp>
 #include <hengyuan/spot_ledger_reconciler.hpp>
 
 #include <cstddef>
@@ -69,6 +75,8 @@ enum class ReconcileGateReason : std::uint8_t {
     OpeningUnreadable,  // the opening snapshot could not be read back
     BalanceMismatch,    // the comparison produced at least one difference
     SnapshotBehindLedger,  // a ledger change has gone kReconcileMaxDeferMs without a snapshot fetched after it
+    LedgerBehindOrders,    // the exchange's order records show fills the ledger has not received, and the difference fits them
+    FillNotDelivered,      // ... and it has stayed so for kReconcileMaxDeferMs: a fill the stream did not deliver
 };
 
 [[nodiscard]] constexpr const char* reconcile_gate_state_name(ReconcileGateState state) noexcept {
@@ -88,6 +96,8 @@ enum class ReconcileGateReason : std::uint8_t {
         case ReconcileGateReason::OpeningUnreadable: return "opening_unreadable";
         case ReconcileGateReason::BalanceMismatch: return "balance_mismatch";
         case ReconcileGateReason::SnapshotBehindLedger: return "snapshot_behind_ledger";
+        case ReconcileGateReason::LedgerBehindOrders: return "ledger_behind_orders";
+        case ReconcileGateReason::FillNotDelivered: return "fill_not_delivered";
     }
     return "?";
 }
@@ -106,6 +116,10 @@ public:
     [[nodiscard]] bool last_mismatch_fits_in_flight_fill() const noexcept { return mismatch_in_flight_; }
     // Comparisons that closed the gate on a difference carrying that label, in total.
     [[nodiscard]] std::uint64_t in_flight_labelled_mismatches() const noexcept { return in_flight_labelled_; }
+    // What the order side said about the last difference (OrderSideVerdict::NoEvidence when no source was given or the last comparison was consistent),
+    // and how many times a source was asked.
+    [[nodiscard]] OrderSideVerdict last_order_side_verdict() const noexcept { return order_side_verdict_; }
+    [[nodiscard]] std::uint64_t order_side_queries() const noexcept { return order_side_asked_; }
     // The first difference of the last comparison, for the operator to read (meaningful when last_differences() > 0). A ledger asset the account
     // scope does not carry (a commission paid in BNB when the scope is BTC and USDT) shows up here as that asset with actual 0.
     [[nodiscard]] LedgerDiscrepancyKind first_kind() const noexcept { return first_kind_; }
@@ -117,11 +131,13 @@ public:
     // `steady_now_ms` is the steady-clock reading of this loop pass -- the clock the snapshot's own stamp is read from. Returns true when the state
     // or the reason changed (the caller prints that).
     // `in_flight` (optional) is asked for the orders that may still fill, only when a comparison found a difference, to label it.
+    // `order_side` (optional) is asked, in the same circumstance, what the exchange says each of them has filled; it may block (a REST query).
     bool update(DurableSpotLedgerStore& store, const AccountSnapshot* current, bool ledger_healthy, std::int64_t steady_now_ms,
-                const InFlightBoundsSource& in_flight = InFlightBoundsSource{}) noexcept {
+                const InFlightBoundsSource& in_flight = InFlightBoundsSource{},
+                const OrderSideSource& order_side = OrderSideSource{}) noexcept {
         const ReconcileGateState before_state = state_;
         const ReconcileGateReason before_reason = reason_;
-        step(store, current, ledger_healthy, steady_now_ms, in_flight);
+        step(store, current, ledger_healthy, steady_now_ms, in_flight, order_side);
         return state_ != before_state || reason_ != before_reason;
     }
 
@@ -132,7 +148,7 @@ private:
     }
 
     void step(DurableSpotLedgerStore& store, const AccountSnapshot* current, bool ledger_healthy, std::int64_t steady_now_ms,
-              const InFlightBoundsSource& in_flight) noexcept {
+              const InFlightBoundsSource& in_flight, const OrderSideSource& order_side) noexcept {
         if (!ledger_healthy || store.status() != DurableLedgerStatus::Ready) {
             set(ReconcileGateState::Blocked, ReconcileGateReason::LedgerUnhealthy);
             return;
@@ -147,6 +163,11 @@ private:
             if (state_ == ReconcileGateState::Blocked && reason_ == ReconcileGateReason::OpeningUnreadable) {
                 set(ReconcileGateState::Unverified, ReconcileGateReason::NotYetCompared);
             }
+        }
+        // A ledger that has been behind the exchange's orders for longer than a stream needs to deliver is not waiting for the stream any more. Looked at
+        // on every call, like the bound on a snapshot that is behind the ledger.
+        if (reason_ == ReconcileGateReason::LedgerBehindOrders && steady_now_ms - lag_since_ms_ > kReconcileMaxDeferMs) {
+            set(ReconcileGateState::Blocked, ReconcileGateReason::FillNotDelivered);
         }
         if (current == nullptr) return;
         const std::int64_t stamp = current->timestamp_ms();
@@ -169,6 +190,7 @@ private:
         change_pending_ = false;
         ++comparisons_;
         mismatch_in_flight_ = false;
+        order_side_verdict_ = OrderSideVerdict::NoEvidence;
         if (stamp == opening_.timestamp_ms() && store.projection().event_count() == 0) {
             last_differences_ = 0;
             first_subject_[0] = '\0';
@@ -181,9 +203,33 @@ private:
         remember_first(report);
         if (report.block_risk_increase()) {
             label_mismatch(report, in_flight);
-            set(ReconcileGateState::Blocked, ReconcileGateReason::BalanceMismatch);
+            block_on_difference(report, order_side, steady_now_ms);
         } else {
             set(ReconcileGateState::Verified, ReconcileGateReason::None);
+        }
+    }
+
+    // The difference closes the gate; the order side only chooses the reason. A report that is not a balance difference at all (a missing snapshot, a
+    // baseline) is not put to the exchange.
+    void block_on_difference(const LedgerReconciliationReport& report, const OrderSideSource& order_side, std::int64_t steady_now_ms) noexcept {
+        OrderSideVerdict verdict = OrderSideVerdict::NoEvidence;
+        if (order_side.valid() && report.balances_checked) {
+            ++order_side_asked_;
+            OrderSideEvidence evidence{};
+            if (order_side.fill(evidence)) verdict = classify_against_order_side(report, evidence);
+        }
+        order_side_verdict_ = verdict;
+        if (verdict != OrderSideVerdict::LedgerBehindFits) {
+            set(ReconcileGateState::Blocked, ReconcileGateReason::BalanceMismatch);
+            return;
+        }
+        // An episode of lag keeps the time it began at; once it has escalated it stays escalated until a comparison comes out consistent.
+        if (reason_ == ReconcileGateReason::FillNotDelivered) return;
+        if (reason_ != ReconcileGateReason::LedgerBehindOrders) lag_since_ms_ = steady_now_ms;
+        if (steady_now_ms - lag_since_ms_ > kReconcileMaxDeferMs) {
+            set(ReconcileGateState::Blocked, ReconcileGateReason::FillNotDelivered);
+        } else {
+            set(ReconcileGateState::Blocked, ReconcileGateReason::LedgerBehindOrders);
         }
     }
 
@@ -241,6 +287,9 @@ private:
     std::uint64_t deferrals_{0};
     bool mismatch_in_flight_{false};
     std::uint64_t in_flight_labelled_{0};
+    OrderSideVerdict order_side_verdict_{OrderSideVerdict::NoEvidence};
+    std::uint64_t order_side_asked_{0};
+    std::int64_t lag_since_ms_{0};  // steady-clock reading at which the current LedgerBehindOrders episode began
     std::uint64_t comparisons_{0};
     std::size_t last_differences_{0};
     LedgerDiscrepancyKind first_kind_{LedgerDiscrepancyKind::BalanceMismatch};

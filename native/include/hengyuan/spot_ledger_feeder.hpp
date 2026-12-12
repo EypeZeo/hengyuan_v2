@@ -21,6 +21,7 @@
 #include <hengyuan/order_fill_context.hpp>
 #include <hengyuan/spot_ledger_feed.hpp>
 #include <hengyuan/spot_ledger_inflight_bounds.hpp>
+#include <hengyuan/spot_ledger_order_side.hpp>
 
 #include <array>
 #include <cstddef>
@@ -130,6 +131,47 @@ public:
             b.side = entry->side;
             b.max_base_ticks = intended > posted ? intended - posted : 0;
         }
+        return true;
+    }
+
+    // The order side (spot_ledger_order_side.hpp). The orders that may still fill, as a source of evidence has to cover them: retained and not closed by
+    // a report. `complete` is false when `live` tracks an order the feeder does not retain (that one cannot be covered either).
+    [[nodiscard]] std::size_t open_orders(bool& complete) const noexcept {
+        complete = true;
+        live_.for_each([&](std::string_view coid, const OrderFillContextEntry&) {
+            if (find_meta(coid) == nullptr) complete = false;
+        });
+        std::size_t open = 0;
+        for (std::size_t i = 0; i < meta_count_; ++i) {
+            if (!meta_[i].closed) ++open;
+        }
+        return open;
+    }
+    [[nodiscard]] bool may_still_fill(std::string_view coid) const noexcept {
+        const Meta* m = find_meta(coid);
+        return m != nullptr && !m->closed;
+    }
+
+    // One order's line of the evidence: what the exchange's own record says it filled (`exchange_filled_qty_ticks`, in `qty_scale`; the exchange order id
+    // is the one that record carries) next to what the ledger's current epoch holds for it, both in balance ticks. False when the feeder does not retain
+    // the order, has no identity for its symbol, the scales disagree with the ones it retained, or a quantity does not convert.
+    [[nodiscard]] bool order_side_entry(std::string_view coid, std::int64_t exchange_order_id, std::int64_t exchange_filled_qty_ticks,
+                                        std::uint8_t qty_scale, OrderSideEntry& out) const noexcept {
+        out = OrderSideEntry{};
+        const OrderFillContextEntry* entry = cache_.find(coid);
+        const SpotSymbolIdentity* identity = entry != nullptr ? find_identity(entry->symbol_id) : nullptr;
+        if (entry == nullptr || identity == nullptr || exchange_order_id <= 0 || entry->qty_scale != qty_scale) return false;
+        std::int64_t exchange_ticks = 0;
+        std::int64_t posted_ticks = 0;
+        if (!inflight_qty_to_balance_ticks(exchange_filled_qty_ticks, qty_scale, exchange_ticks) ||
+            !posted_qty_balance_ticks(exchange_order_id, qty_scale, posted_ticks)) {
+            return false;
+        }
+        std::memcpy(out.base, identity->base_asset, sizeof(out.base));
+        std::memcpy(out.quote, identity->quote_asset, sizeof(out.quote));
+        out.side = entry->side;
+        out.exchange_filled_ticks = exchange_ticks;
+        out.ledger_filled_ticks = posted_ticks;
         return true;
     }
 

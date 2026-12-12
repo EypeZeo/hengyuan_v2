@@ -90,6 +90,7 @@
 #include <hengyuan/env_loader.hpp>
 #include <hengyuan/durable_kill_switch.hpp>
 #include <hengyuan/spot_ledger_feeder.hpp>
+#include <hengyuan/spot_ledger_order_side_probe.hpp>
 #include <hengyuan/spot_ledger_reconcile_gate.hpp>
 #include <hengyuan/spot_ledger_session_rotation.hpp>
 #include <hengyuan/spot_ledger_startup_rotation.hpp>
@@ -391,9 +392,10 @@ void print_spot_ledger_reconcile_gate(const SpotLedgerReconcileGate& gate) {
                 gate.deferrals());
     if (gate.last_differences() > 0) {
         std::printf("Spot ledger reconcile gate first difference: kind=%d subject=%s expected=%" PRId64 " actual=%" PRId64
-                    " could_be_in_flight_fill=%s labelled=%" PRIu64 "\n",
+                    " could_be_in_flight_fill=%s labelled=%" PRIu64 " order_side=%s order_side_queries=%" PRIu64 "\n",
                     static_cast<int>(gate.first_kind()), gate.first_subject(), gate.first_expected(), gate.first_actual(),
-                    gate.last_mismatch_fits_in_flight_fill() ? "yes" : "no", gate.in_flight_labelled_mismatches());
+                    gate.last_mismatch_fits_in_flight_fill() ? "yes" : "no", gate.in_flight_labelled_mismatches(),
+                    order_side_verdict_name(gate.last_order_side_verdict()), gate.order_side_queries());
     }
 }
 
@@ -1439,6 +1441,10 @@ int main(int argc, char* argv[]) {
 
     auto private_pipeline = std::make_unique<PrivatePipeline>(
         parts, pipeline_cfg, [&ws_factory](std::uint64_t generation) { return ws_factory(generation); });
+    // The reconcile gate's order side: on a difference it asks the exchange, through the read-only order query, what each order that may still fill has
+    // filled. Same thread as the pipeline's two halves (see the loop below).
+    std::optional<SpotLedgerOrderSideProbe> spot_ledger_order_side;
+    if (spot_ledger_feeder) spot_ledger_order_side.emplace(*spot_ledger_feeder, private_pipeline->tracker(), QueryPort{&query_order_adapter, &client});
 
     // Bind the scratch store, or recheck the existing persistent binding, against the exchange's account UID.
     const EnsureBindingStatus binding_status =
@@ -1693,7 +1699,8 @@ int main(int argc, char* argv[]) {
         if (spot_ledger_store && spot_ledger_feeder && spot_ledger_opening_ready &&
             spot_ledger_reconcile_gate.update(*spot_ledger_store,
                                               private_pipeline->holder().has_snapshot() ? &private_pipeline->holder().view() : nullptr,
-                                              spot_ledger_feeder->healthy(), steady_ms, spot_ledger_feeder->bounds_source())) {
+                                              spot_ledger_feeder->healthy(), steady_ms, spot_ledger_feeder->bounds_source(),
+                                              spot_ledger_order_side ? spot_ledger_order_side->source() : OrderSideSource{})) {
             print_spot_ledger_reconcile_gate(spot_ledger_reconcile_gate);
         }
         private_pipeline->reconcile_tick(reconcile_now, wall_now_ms);
