@@ -1,5 +1,7 @@
 // Subprocess helper for S7 migration crash-window tests. Each action uses a
 // fresh fixture directory containing audit.log and its ordinary sidecars.
+#include "../durable_log_store_test_hooks.hpp"
+
 #include <hengyuan/durable_audit_archive.hpp>
 #include <hengyuan/durable_audit_sink.hpp>
 
@@ -112,6 +114,12 @@ bool source_verification(const Fixture& fixture, const KeyRing& ring, AuditLogVe
     std::vector<std::byte> identity;
     if (!read_bytes(fixture.log, log) || !read_bytes(fixture.anchor(), anchor) || !read_bytes(fixture.identity(), identity)) {
         return false;
+    }
+    if (anchor.size() == DurableAnchorFile::kFileSize) {
+        // AUDIT-TIP-01: verify_audit_log() takes one record; the tip file holds two slots. Reduce it the way the offline export does.
+        detail::SelectedTipAnchor selected{};
+        if (!detail::select_tip_anchor(anchor, ring, /*preferred_key_id=*/0, selected)) return false;
+        anchor.assign(selected.record.begin(), selected.record.end());
     }
     ExportOptions options{};
     options.require_complete_source = require_complete;
@@ -238,15 +246,14 @@ int crash_stale_anchor(const Fixture& fixture, TestKeys& keys) {
     if (!current_file_size(fixture.log, size_before) || size_before != kOrderEventFrameSize) {
         return fail("crash-stale-anchor", "seed log size is not one complete frame"), 1;
     }
-    std::error_code error;
-    if (!fs::create_directory(fixture.temporary_anchor(), error) || error) {
-        return fail("crash-stale-anchor", "could not create the empty temporary-anchor directory"), 1;
-    }
 
     const auto sink = open_required(fixture, keys.ring);
     if (!sink->is_open() || sink->fenced() || sink->write_format_version() != kFrameFormatVersionV6) {
         return fail("crash-stale-anchor", "valid S7 migration did not open as a v6 writer"), 1;
     }
+    // The next anchor write fails: the v6 frame is fsynced, its anchor is not. (AUDIT-TIP-01: the anchor is overwritten in place, so the empty
+    // directory at <tip>.tmp that this used to plant no longer stands in its way; the seam fails the write itself.)
+    DurableLogStoreTestHooks::fail_next_anchor_writes(1);
     const AuditAppendResult append = sink->append_durable(make_intent(kOrderB, kFrameTimeMs + 2), kFrameTimeMs + 2);
     if (append.status != AuditAppendResult::Status::Failed || append.acked() || !sink->fenced()) {
         return fail("crash-stale-anchor", "the blocked anchor update did not fail and fence the writer"), 1;
@@ -330,11 +337,6 @@ int recover_partial(const Fixture& fixture, TestKeys& keys) {
 
 int recover_stale_anchor(const Fixture& fixture, TestKeys& keys) {
     if (!keys.ready || !archive_verification(fixture, keys.ring, 1, "recover-stale-anchor")) return 1;
-    std::error_code error;
-    if (!fs::is_directory(fixture.temporary_anchor(), error) || error || !fs::is_empty(fixture.temporary_anchor(), error) ||
-        error || !fs::remove(fixture.temporary_anchor(), error) || error) {
-        return fail("recover-stale-anchor", "could not remove the injected empty temporary-anchor directory"), 1;
-    }
     std::uintmax_t log_size = 0;
     if (!current_file_size(fixture.log, log_size) || log_size != 2 * kOrderEventFrameSize) {
         return fail("recover-stale-anchor", "fixture does not contain exactly two complete frames"), 1;

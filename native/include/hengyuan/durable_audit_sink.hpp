@@ -52,6 +52,7 @@
 #include <hengyuan/audit_archive_format.hpp>
 #include <hengyuan/cancel_prepared.hpp>
 #include <hengyuan/control_plane_frame_codec.hpp>
+#include <hengyuan/durable_anchor_file.hpp>
 #include <hengyuan/durable_control_plane.hpp>
 #include <hengyuan/durable_frame_codec.hpp>
 #include <hengyuan/durable_log_store.hpp>
@@ -184,6 +185,66 @@ inline bool decode_tip_anchor(std::span<const std::byte> in, std::span<const std
     out.mac = mac;
     out.key_id = key_id;
     return true;
+}
+
+// AUDIT-TIP-01: the main tip file (`<log>.tip`) comes in two layouts.
+//   Legacy:  exactly kTipAnchorSize bytes, one record, replaced whole (tmp file, flush, rename) on every append. Every store written before this
+//            change has it, and every reader below still reads it.
+//   TwoSlot: exactly DurableAnchorFile::kFileSize bytes -- two slots of DurableAnchorFile::kSlotSize bytes, each holding one record at its start
+//            (the rest zeros) -- overwritten in place, one slot per append, never the slot that holds the newest authenticated record. A write that
+//            tears can therefore only hurt the slot that was being written; the other still holds the previous record.
+// The record itself (format, MAC, key_id) is unchanged in both: kTipAnchorFormatVersion stays 1. What a reader must NOT do with a TwoSlot file is treat
+// it as one record, or pick a slot by position: the newest valid record is the authenticated one with the highest sequence number.
+enum class TipFileLayout : std::uint8_t { Legacy = 0, TwoSlot = 1 };
+
+struct SelectedTipAnchor {
+    TipFileLayout layout{TipFileLayout::Legacy};
+    DecodedTipAnchor anchor{};
+    std::size_t slot{0};                                 // TwoSlot only: the slot that holds `anchor`
+    std::array<std::byte, kTipAnchorSize> record{};      // the stored bytes of `anchor`
+};
+
+// Picks the newest authenticated record of the tip file whose whole content is `file`. False = none: the file is of neither layout's size, or no
+// record in it authenticates under a key of `ring` (the same "tampered or unreadable" every caller already maps to Corrupt / AnchorInvalid).
+// Equal sequence numbers (a re-anchor of the same frame under a new key, KEY-ROTATE-008) go to the record signed under `preferred_key_id` when
+// exactly one is, else to the lower slot.
+inline bool select_tip_anchor(std::span<const std::byte> file, const KeyRing& ring, std::uint32_t preferred_key_id,
+                              SelectedTipAnchor& out) noexcept {
+    std::size_t slots = 0;
+    std::size_t stride = 0;
+    TipFileLayout layout = TipFileLayout::Legacy;
+    if (file.size() == kTipAnchorSize) {
+        slots = 1;
+        stride = 0;
+    } else if (file.size() == DurableAnchorFile::kFileSize) {
+        slots = DurableAnchorFile::kSlots;
+        stride = DurableAnchorFile::kSlotSize;
+        layout = TipFileLayout::TwoSlot;
+    } else {
+        return false;
+    }
+    bool found = false;
+    for (std::size_t i = 0; i < slots; ++i) {
+        const std::span<const std::byte> record = file.subspan(i * stride, kTipAnchorSize);
+        std::uint32_t key_id = 0;
+        std::array<std::byte, kKeyBlockSize> key_block{};
+        ScopedSecureWipe wipe_key_block(key_block);
+        DecodedTipAnchor decoded{};
+        if (!peek_tip_anchor_key_id(record, key_id) || !ring.active_key(key_id, key_block) ||
+            !decode_tip_anchor(record, std::span<const std::byte>(key_block.data(), key_block.size()), decoded)) {
+            continue;
+        }
+        const bool better = !found || decoded.sequence_number > out.anchor.sequence_number ||
+                            (decoded.sequence_number == out.anchor.sequence_number && decoded.key_id == preferred_key_id &&
+                             out.anchor.key_id != preferred_key_id);
+        if (!better) continue;
+        found = true;
+        out.layout = layout;
+        out.anchor = decoded;
+        out.slot = i;
+        std::copy(record.begin(), record.end(), out.record.begin());
+    }
+    return found;
 }
 
 // The scan status once recovery has dealt with the bytes after the last complete frame (SAFE-03 crash-window slice,
@@ -438,6 +499,7 @@ public:
         : log_store_(path, path + ".lock", path + ".tip"),
           rotation_log_store_(path + ".keyrotations", path + ".keyrotations.lock", path + ".keyrotations.tip"),
           store_identity_store_(path + ".storeid", path + ".storeid.lock", path + ".storeid.tip"),
+          tip_file_(path + ".tip"),
           key_ring_(key_ring),
           active_key_id_(active_key_id),
           max_intent_orphans_(max_intent_orphans < kMaxIntentOrphans ? max_intent_orphans : kMaxIntentOrphans),
@@ -1030,7 +1092,7 @@ private:
 
         if (!write_tip_anchor(next_sequence_, this_mac, active_key_id_, hmac_key)) {
             fenced_ = true;
-            fence_reason_ = (log_store_.last_write_status() == IoWriteStatus::DiskFull)
+            fence_reason_ = (tip_write_status() == IoWriteStatus::DiskFull)
                                  ? FenceReason::DiskFull
                                  : FenceReason::IoError;
             result.status = AuditAppendResult::Status::Failed;
@@ -1164,7 +1226,7 @@ public:
         if (next_sequence_ != 0) {
             if (!write_tip_anchor(next_sequence_ - 1, tip_mac_, new_key_id, new_hmac_key)) {
                 fenced_ = true;  // genuine I/O failure -- same self-fencing discipline as append_durable()
-                fence_reason_ = (log_store_.last_write_status() == IoWriteStatus::DiskFull)
+                fence_reason_ = (tip_write_status() == IoWriteStatus::DiskFull)
                                      ? FenceReason::DiskFull
                                      : FenceReason::IoError;
                 return false;
@@ -1811,24 +1873,15 @@ private:
             return RecoveryScanStatus::Corrupt;  // anchor claims a tip; log has none
         }
 
-        // Peek the anchor's OWN key_id (Phase 2, docs/SPEC_INVARIANTS.md) --
-        // do not assume it must be active_key_id_. A tip-anchor is always
-        // atomically replaced whole, so a peek failure here is unconditionally
-        // Corrupt (unlike a log frame's torn tail, there is no legal partial-
-        // write state to be lenient about).
-        std::uint32_t anchor_key_id = 0;
-        if (!detail::peek_tip_anchor_key_id(anchor_bytes, anchor_key_id)) return RecoveryScanStatus::Corrupt;
-
-        std::array<std::byte, kKeyBlockSize> anchor_key_block{};
-        ScopedSecureWipe wipe_anchor_key_block(anchor_key_block);
-        if (!key_ring_.active_key(anchor_key_id, anchor_key_block)) return RecoveryScanStatus::Corrupt;
-
-        detail::DecodedTipAnchor anchor{};
-        if (!detail::decode_tip_anchor(
-                anchor_bytes, std::span<const std::byte>(anchor_key_block.data(), anchor_key_block.size()),
-                anchor)) {
-            return RecoveryScanStatus::Corrupt;
-        }
+        // Pick the newest authenticated record (AUDIT-TIP-01): the whole file in a Legacy store, the better of two slots in a TwoSlot one. Each
+        // record's OWN key_id is peeked to choose its key (Phase 2, docs/SPEC_INVARIANTS.md) -- never assumed to be active_key_id_. No record that
+        // authenticates, a file of neither size, an unknown key: unconditionally Corrupt. A torn SLOT is not that: the other slot still holds the
+        // previous record, and the late-fsync rule below takes it from there.
+        detail::SelectedTipAnchor selected{};
+        if (!detail::select_tip_anchor(anchor_bytes, key_ring_, active_key_id_, selected)) return RecoveryScanStatus::Corrupt;
+        tip_on_disk_ = selected.layout == detail::TipFileLayout::TwoSlot ? TipOnDisk::TwoSlot : TipOnDisk::Legacy;
+        tip_newest_slot_ = selected.slot;
+        const detail::DecodedTipAnchor anchor = selected.anchor;
 
         // Consistency check: the anchor's own (now MAC-verified) key_id must
         // match what this instance was configured with. A mismatch means the
@@ -2126,12 +2179,31 @@ private:
     // comment for why this ordering matters. append_durable() passes
     // active_key_id_ explicitly; this is a zero-behavior-change signature
     // extension for that existing call site.
+    //
+    // AUDIT-TIP-01: the main tip is overwritten in place, two slots, one per call, never the slot holding the newest record (see
+    // detail::TipFileLayout). The first write of a store whose tip does not exist yet, or is still the older single-record file, publishes the
+    // two-slot file instead (DurableAnchorFile::replace_with: a temporary file, a flush, a rename, a directory flush), once. Every write after
+    // that is one pwrite and one fdatasync (FlushFileBuffers on Windows).
     bool write_tip_anchor(std::uint64_t sequence_number, std::array<std::byte, kMacLen> mac, std::uint32_t key_id,
                           std::span<const std::byte> hmac_key) noexcept {
         std::array<std::byte, kTipAnchorSize> buf{};
         detail::encode_tip_anchor(buf, sequence_number, mac, key_id, hmac_key);
-        return log_store_.write_tip_anchor(buf);
+        if (tip_on_disk_ != TipOnDisk::TwoSlot) {
+            if (!tip_file_.replace_with(buf)) return false;
+            tip_on_disk_ = TipOnDisk::TwoSlot;
+            tip_newest_slot_ = 0;
+            return true;
+        }
+        // Opened at the first write, not at recovery: a store that fails recovery keeps no handle on its tip.
+        if (!tip_file_.is_open() && !tip_file_.open_existing()) return false;
+        const std::size_t slot = (tip_newest_slot_ + 1) % DurableAnchorFile::kSlots;
+        if (!tip_file_.write_slot(slot, buf)) return false;
+        tip_newest_slot_ = slot;
+        return true;
     }
+    // Why the most recent write_tip_anchor() failed: DiskFull or not. (open_existing() failing leaves the previous status: a missing or resized
+    // tip is not a full disk.)
+    IoWriteStatus tip_write_status() const noexcept { return tip_file_.last_write_status(); }
     bool read_tip_anchor(std::vector<std::byte>& out) noexcept { return log_store_.read_tip_anchor(out); }
 
     DurableLogStore log_store_;
@@ -2144,6 +2216,12 @@ private:
     // durability domain" treatment as rotation_log_store_ above; see
     // establish_store_identity()'s doc comment.
     DurableLogStore store_identity_store_;
+    // AUDIT-TIP-01: the main tip (path+".tip"), overwritten in place. log_store_ still owns that path for reading it (read_tip_anchor) and for
+    // nothing else: it no longer writes it.
+    DurableAnchorFile tip_file_;
+    enum class TipOnDisk : std::uint8_t { Absent = 0, Legacy = 1, TwoSlot = 2 };
+    TipOnDisk tip_on_disk_{TipOnDisk::Absent};  // what recovery found, then what the last write left
+    std::size_t tip_newest_slot_{0};            // TwoSlot: the slot holding the newest record. Never the one write_tip_anchor() writes next.
     KeyRing& key_ring_;
     // Phase 4: no longer const -- rotate_active_key() is the one and only
     // place this is ever reassigned, always after durably confirming the

@@ -29,6 +29,7 @@
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -2798,4 +2799,301 @@ TEST_F(DurableAuditSinkTest, AuthenticatedScopedPreparedWithMismatchedIntentMeta
     ASSERT_TRUE(reopened.is_open());
     EXPECT_EQ(reopened.recovery_status(), RecoveryScanStatus::Corrupt);
     EXPECT_TRUE(reopened.fenced());
+}
+
+// --- AUDIT-TIP-01: the main tip is a two-slot file overwritten in place ---------------------------------------------------------------------------
+//
+// <log>.tip used to be 77 bytes replaced whole (tmp file, flush, rename) on every append. It is now two 512-byte slots, each holding one 77-byte record,
+// overwritten in place: one slot per append, never the slot that holds the newest authenticated record. These tests read the file as bytes, which is the
+// only way to see which slot a write reached.
+
+namespace {
+
+constexpr std::size_t kTipSlotBytes = DurableAnchorFile::kSlotSize;
+constexpr std::size_t kTipImageBytes = DurableAnchorFile::kFileSize;
+
+// The record in slot `slot` of a two-slot tip image, when it authenticates under key `key_id` of `ring`.
+std::optional<detail::DecodedTipAnchor> tip_slot_record(const std::string& image, std::size_t slot, KeyRing& ring,
+                                                        std::uint32_t key_id = 1) {
+    if (image.size() != kTipImageBytes) return std::nullopt;
+    std::array<std::byte, kKeyBlockSize> key_block{};
+    if (!ring.active_key(key_id, key_block)) return std::nullopt;
+    detail::DecodedTipAnchor decoded{};
+    const auto* first = reinterpret_cast<const std::byte*>(image.data()) + slot * kTipSlotBytes;
+    if (!detail::decode_tip_anchor(std::span<const std::byte>(first, kTipAnchorSize),
+                                   std::span<const std::byte>(key_block.data(), key_block.size()), decoded)) {
+        return std::nullopt;
+    }
+    return decoded;
+}
+
+void flip_tip_byte(std::string& image, std::size_t offset) { image[offset] = static_cast<char>(image[offset] ^ 0x01); }
+
+std::string intent_name(unsigned n) { return "HY-P" + std::to_string(n); }
+
+// Opened, not fenced, and recovery came back Clean or Recovered: what a store with only Intent frames, or one that finished an interrupted rotation,
+// reports -- which of the two is not what these tests are about.
+bool restarted_ok(const DurableAuditSink& sink) {
+    return sink.is_open() && !sink.fenced() &&
+           (sink.recovery_status() == RecoveryScanStatus::Clean || sink.recovery_status() == RecoveryScanStatus::Recovered);
+}
+
+}  // namespace
+
+TEST_F(DurableAuditSinkTest, EveryAppendOverwritesTheOtherSlotOfTheTipAndNeverTheNewestOne) {
+    std::string previous;
+    {
+        DurableAuditSink sink(base_path_, *key_ring_, 1);
+        ASSERT_TRUE(sink.is_open());
+        for (unsigned n = 0; n < 7; ++n) {
+            const auto name = intent_name(n);
+            ASSERT_TRUE(sink.append_durable(make_intent(name.c_str(), 100, 10, 1), 1000).acked());
+            const std::string image = slurp_file(base_path_ + ".tip");
+            ASSERT_EQ(image.size(), kTipImageBytes) << "after append " << n;
+            const std::size_t newest = n % 2;
+            const auto newest_record = tip_slot_record(image, newest, *key_ring_);
+            ASSERT_TRUE(newest_record.has_value()) << "after append " << n;
+            EXPECT_EQ(newest_record->sequence_number, n);
+            if (n >= 1) {
+                // The slot that held the newest record before this append is byte-for-byte what it was.
+                const std::size_t other = 1 - newest;
+                EXPECT_EQ(image.substr(other * kTipSlotBytes, kTipSlotBytes), previous.substr(other * kTipSlotBytes, kTipSlotBytes))
+                    << "append " << n << " touched the slot that held the newest record";
+                const auto other_record = tip_slot_record(image, other, *key_ring_);
+                ASSERT_TRUE(other_record.has_value());
+                EXPECT_EQ(other_record->sequence_number, n - 1);
+            }
+            previous = image;
+        }
+    }
+    EXPECT_FALSE(std::ifstream(base_path_ + ".tip.tmp").good()) << "the temporary of the one-time publish must not outlive it";
+    {
+        // The log is only readable once the writer has let go of it: the newest record names the last frame of the log.
+        const auto last = tip_slot_record(slurp_file(base_path_ + ".tip"), 6 % 2, *key_ring_);
+        ASSERT_TRUE(last.has_value());
+        EXPECT_EQ(last->mac, frame_mac(6));
+    }
+    DurableAuditSink restarted(base_path_, *key_ring_, 1);
+    EXPECT_TRUE(restarted_ok(restarted));
+    EXPECT_EQ(restarted.frame_count(), 7u);
+    EXPECT_FALSE(restarted.fenced());
+}
+
+TEST_F(DurableAuditSinkTest, ATornNewestTipSlotFallsBackToTheOlderOneAndTheNextAppendReplacesIt) {
+    {
+        DurableAuditSink sink(base_path_, *key_ring_, 1);
+        for (unsigned n = 0; n < 3; ++n) {
+            const auto name = intent_name(n);
+            ASSERT_TRUE(sink.append_durable(make_intent(name.c_str(), 100, 10, 1), 1000).acked());
+        }
+    }
+    // Sequence 2 is in slot 0. A crash in the middle of its write leaves that slot unreadable and slot 1 (sequence 1) as it was.
+    std::string image = slurp_file(base_path_ + ".tip");
+    ASSERT_TRUE(tip_slot_record(image, 0, *key_ring_).has_value());
+    flip_tip_byte(image, 10);
+    spit_file(base_path_ + ".tip", image);
+
+    {
+        DurableAuditSink restarted(base_path_, *key_ring_, 1);
+        ASSERT_TRUE(restarted.is_open());
+        EXPECT_FALSE(restarted.fenced());
+        EXPECT_TRUE(restarted_ok(restarted)) << "the anchor lags the log by one frame more than usual; the late-fsync rule already accepts that";
+        EXPECT_EQ(restarted.frame_count(), 3u);
+        ASSERT_TRUE(restarted.append_durable(make_intent("HY-P3", 100, 10, 1), 1000).acked());
+    }
+    image = slurp_file(base_path_ + ".tip");
+    const auto repaired = tip_slot_record(image, 0, *key_ring_);
+    ASSERT_TRUE(repaired.has_value()) << "the next append went to the slot that was not the newest valid one: the torn one";
+    EXPECT_EQ(repaired->sequence_number, 3u);
+    const auto kept = tip_slot_record(image, 1, *key_ring_);
+    ASSERT_TRUE(kept.has_value());
+    EXPECT_EQ(kept->sequence_number, 1u) << "the older valid slot was not touched";
+
+    DurableAuditSink again(base_path_, *key_ring_, 1);
+    EXPECT_FALSE(again.fenced());
+    EXPECT_EQ(again.frame_count(), 4u);
+}
+
+TEST_F(DurableAuditSinkTest, ATornOlderTipSlotIsHarmlessAndTheNextAppendReplacesIt) {
+    {
+        DurableAuditSink sink(base_path_, *key_ring_, 1);
+        for (unsigned n = 0; n < 3; ++n) {
+            const auto name = intent_name(n);
+            ASSERT_TRUE(sink.append_durable(make_intent(name.c_str(), 100, 10, 1), 1000).acked());
+        }
+    }
+    std::string image = slurp_file(base_path_ + ".tip");
+    flip_tip_byte(image, kTipSlotBytes + 20);  // slot 1, which holds sequence 1: older than the newest (sequence 2, slot 0)
+    spit_file(base_path_ + ".tip", image);
+
+    {
+        DurableAuditSink restarted(base_path_, *key_ring_, 1);
+        EXPECT_TRUE(restarted_ok(restarted));
+        ASSERT_TRUE(restarted.append_durable(make_intent("HY-P3", 100, 10, 1), 1000).acked());
+    }
+    image = slurp_file(base_path_ + ".tip");
+    const auto slot1 = tip_slot_record(image, 1, *key_ring_);
+    ASSERT_TRUE(slot1.has_value());
+    EXPECT_EQ(slot1->sequence_number, 3u);
+    const auto slot0 = tip_slot_record(image, 0, *key_ring_);
+    ASSERT_TRUE(slot0.has_value());
+    EXPECT_EQ(slot0->sequence_number, 2u) << "the newest valid slot was not the one overwritten";
+}
+
+TEST_F(DurableAuditSinkTest, ATipWithNoAuthenticSlotFailsClosedAndIsLeftAsFound) {
+    {
+        DurableAuditSink sink(base_path_, *key_ring_, 1);
+        for (unsigned n = 0; n < 2; ++n) {
+            const auto name = intent_name(n);
+            ASSERT_TRUE(sink.append_durable(make_intent(name.c_str(), 100, 10, 1), 1000).acked());
+        }
+    }
+    std::string image = slurp_file(base_path_ + ".tip");
+    flip_tip_byte(image, 5);
+    flip_tip_byte(image, kTipSlotBytes + 5);
+    spit_file(base_path_ + ".tip", image);
+    const std::string log_before = slurp_file(base_path_);
+
+    {
+        DurableAuditSink restarted(base_path_, *key_ring_, 1);
+        EXPECT_EQ(restarted.recovery_status(), RecoveryScanStatus::Corrupt);
+        EXPECT_TRUE(restarted.fenced());
+        EXPECT_FALSE(restarted.append_durable(make_intent("HY-P2", 100, 10, 1), 1000).acked());
+    }
+    EXPECT_EQ(slurp_file(base_path_ + ".tip"), image) << "a tip that fails the check is evidence: not one byte is rewritten";
+    EXPECT_EQ(slurp_file(base_path_), log_before);
+}
+
+TEST_F(DurableAuditSinkTest, ATipOfAnyOtherSizeFailsClosedAndIsLeftAsFound) {
+    {
+        DurableAuditSink sink(base_path_, *key_ring_, 1);
+        ASSERT_TRUE(sink.append_durable(make_intent("HY-P0", 100, 10, 1), 1000).acked());
+    }
+    const std::string good = slurp_file(base_path_ + ".tip");
+    ASSERT_EQ(good.size(), kTipImageBytes);
+    const std::vector<std::string> variants = {good.substr(0, kTipImageBytes - 1), good + std::string(1, '\0'),
+                                               good.substr(0, kTipSlotBytes), good.substr(0, kTipAnchorSize + 1),
+                                               std::string(kTipAnchorSize - 1, '\0')};
+    for (const auto& bad : variants) {
+        spit_file(base_path_ + ".tip", bad);
+        {
+            DurableAuditSink restarted(base_path_, *key_ring_, 1);
+            EXPECT_EQ(restarted.recovery_status(), RecoveryScanStatus::Corrupt) << "size " << bad.size();
+            EXPECT_TRUE(restarted.fenced()) << "size " << bad.size();
+        }
+        EXPECT_EQ(slurp_file(base_path_ + ".tip"), bad) << "size " << bad.size() << ": left as found";
+    }
+}
+
+TEST_F(DurableAuditSinkTest, ALegacySingleRecordTipIsReadAndTheFirstAppendTurnsItIntoTheTwoSlotFile) {
+    {
+        DurableAuditSink sink(base_path_, *key_ring_, 1);
+        for (unsigned n = 0; n < 2; ++n) {
+            const auto name = intent_name(n);
+            ASSERT_TRUE(sink.append_durable(make_intent(name.c_str(), 100, 10, 1), 1000).acked());
+        }
+    }
+    // The file every store written before this change has: the newest record (sequence 1, slot 1), alone, 77 bytes.
+    const std::string image = slurp_file(base_path_ + ".tip");
+    ASSERT_TRUE(tip_slot_record(image, 1, *key_ring_).has_value());
+    const std::string legacy = image.substr(kTipSlotBytes, kTipAnchorSize);
+    spit_file(base_path_ + ".tip", legacy);
+
+    {
+        DurableAuditSink restarted(base_path_, *key_ring_, 1);
+        EXPECT_TRUE(restarted_ok(restarted));
+        EXPECT_EQ(restarted.frame_count(), 2u);
+    }
+    EXPECT_EQ(slurp_file(base_path_ + ".tip"), legacy) << "opening alone does not rewrite a legacy tip";
+    {
+        DurableAuditSink restarted(base_path_, *key_ring_, 1);
+        ASSERT_TRUE(restarted.append_durable(make_intent("HY-P2", 100, 10, 1), 1000).acked());
+    }
+    const std::string converted = slurp_file(base_path_ + ".tip");
+    ASSERT_EQ(converted.size(), kTipImageBytes);
+    const auto slot0 = tip_slot_record(converted, 0, *key_ring_);
+    ASSERT_TRUE(slot0.has_value());
+    EXPECT_EQ(slot0->sequence_number, 2u);
+    EXPECT_FALSE(tip_slot_record(converted, 1, *key_ring_).has_value()) << "the second slot starts empty";
+    EXPECT_FALSE(std::ifstream(base_path_ + ".tip.tmp").good());
+
+    DurableAuditSink again(base_path_, *key_ring_, 1);
+    EXPECT_FALSE(again.fenced());
+    EXPECT_EQ(again.frame_count(), 3u);
+}
+
+TEST_F(DurableAuditSinkTest, AStaleTipTemporaryDoesNotStopTheTwoSlotFileFromBeingPublished) {
+    // What a crash in the middle of the one-time publish leaves: a half-written <tip>.tmp. The next start must still be able to publish.
+    spit_file(base_path_ + ".tip.tmp", std::string(37, 'x'));
+    DurableAuditSink sink(base_path_, *key_ring_, 1);
+    ASSERT_TRUE(sink.append_durable(make_intent("HY-P0", 100, 10, 1), 1000).acked());
+    EXPECT_FALSE(sink.fenced());
+    const std::string image = slurp_file(base_path_ + ".tip");
+    ASSERT_EQ(image.size(), kTipImageBytes);
+    EXPECT_TRUE(tip_slot_record(image, 0, *key_ring_).has_value());
+}
+
+TEST_F(DurableAuditSinkTest, ARotationReAnchorGoesToTheOtherSlotAndATornOneIsAnInterruptedRotation) {
+    WrappedKeyRecord rec2{};
+    ASSERT_EQ(key_ring_->add_key(2, distinct_key(0xFF), rec2), KeyRingAddStatus::Ok);
+    {
+        DurableAuditSink sink(base_path_, *key_ring_, 1);
+        ASSERT_TRUE(sink.append_durable(make_intent("HY-P0", 100, 10, 1), 1000).acked());
+        ASSERT_TRUE(sink.append_durable(make_intent("HY-P1", 100, 10, 1), 1000).acked());
+        ASSERT_TRUE(sink.rotate_active_key(2, 1500));
+    }
+    // Sequence 1 was in slot 1 under key 1; step 2 re-anchored it under key 2 into slot 0, and slot 1 is as it was.
+    std::string image = slurp_file(base_path_ + ".tip");
+    const auto old_key_slot = tip_slot_record(image, 1, *key_ring_, 1);
+    const auto new_key_slot = tip_slot_record(image, 0, *key_ring_, 2);
+    ASSERT_TRUE(old_key_slot.has_value());
+    ASSERT_TRUE(new_key_slot.has_value());
+    EXPECT_EQ(old_key_slot->sequence_number, 1u);
+    EXPECT_EQ(new_key_slot->sequence_number, 1u);
+    EXPECT_EQ(new_key_slot->mac, old_key_slot->mac);
+
+    {
+        // Two records of the same sequence: the one under the configured key is the anchor, and nothing was interrupted.
+        DurableAuditSink restarted(base_path_, *key_ring_, 2);
+        EXPECT_TRUE(restarted_ok(restarted));
+        EXPECT_FALSE(restarted.completed_interrupted_rotation());
+    }
+
+    // A crash in the middle of step 2's write: the new-key slot is torn, the old-key slot is the newest record.
+    flip_tip_byte(image, 9);
+    spit_file(base_path_ + ".tip", image);
+    {
+        DurableAuditSink restarted(base_path_, *key_ring_, 2);
+        EXPECT_TRUE(restarted_ok(restarted));
+        EXPECT_TRUE(restarted.completed_interrupted_rotation());
+        ASSERT_TRUE(restarted.append_durable(make_intent("HY-P2", 100, 10, 1), 2000).acked());
+    }
+    DurableAuditSink again(base_path_, *key_ring_, 2);
+    EXPECT_FALSE(again.fenced());
+    EXPECT_EQ(again.frame_count(), 3u);
+}
+
+TEST_F(DurableAuditSinkTest, ARetriedSameSequenceAnchorKeepsAValidSlotAndTheNextAppendsStillRecover) {
+    // Recovery's own re-anchor (an interrupted rotation) writes the frame the newest slot already holds, under the new key. Done twice in a row (a crash
+    // right after the first), the slot that holds the newest record must still be one the next start accepts.
+    WrappedKeyRecord rec2{};
+    ASSERT_EQ(key_ring_->add_key(2, distinct_key(0xFF), rec2), KeyRingAddStatus::Ok);
+    {
+        DurableAuditSink sink(base_path_, *key_ring_, 1);
+        ASSERT_TRUE(sink.append_durable(make_intent("HY-P0", 100, 10, 1), 1000).acked());
+    }
+    const std::string under_old_key = slurp_file(base_path_ + ".tip");
+    {
+        DurableAuditSink sink(base_path_, *key_ring_, 1);
+        ASSERT_TRUE(sink.rotate_active_key(2, 1500));
+    }
+    for (int round = 0; round < 3; ++round) {
+        spit_file(base_path_ + ".tip", under_old_key);  // undo step 2 again
+        DurableAuditSink restarted(base_path_, *key_ring_, 2);
+        ASSERT_FALSE(restarted.fenced()) << "round " << round;
+        EXPECT_TRUE(restarted.completed_interrupted_rotation()) << "round " << round;
+    }
+    DurableAuditSink again(base_path_, *key_ring_, 2);
+    EXPECT_FALSE(again.fenced());
+    EXPECT_EQ(again.frame_count(), 1u);
 }
