@@ -1,18 +1,32 @@
 // SPDX-License-Identifier: proprietary
 // durable_kill_switch.hpp -- SAFE-04 persistent kill-switch sidecar.
 //
-// One small, atomic record per audit store, signed by that store's key ring:
+// One small record per audit store, signed by that store's key ring:
 //   [version][store uuid][environment][account uid][state][revision]
 //   [arm count][trigger count][trade scope epoch][key id][HMAC-SHA256]
 //
-// The tip is replaced through DurableLogStore::write_tip_anchor(), so a state
-// transition is acknowledged only after its file and rename are durable. The
-// audit order-frame format is deliberately untouched. The exclusive sidecar
-// lock admits one recovery owner; a stale tip.tmp is an unresolved migration,
-// never evidence that a fresh Normal store may be created.
+// KILL-TIP-01: the tip is a DurableAnchorFile -- two 512-byte slots in a file of
+// exactly 1024 bytes, overwritten in place, one slot per state transition and
+// never the slot that holds the newest authentic record -- so a transition is
+// acknowledged only after fdatasync / FlushFileBuffers returned, without the
+// temporary file, rename and directory flush the whole-file replacement of
+// DurableLogStore::write_tip_anchor() paid for. The older single-record tip
+// (87 or 95 bytes) is still read; the first write after reading one replaces it
+// with the two-slot file. The audit order-frame format is deliberately
+// untouched. The exclusive sidecar lock admits one recovery owner; a stale
+// tip.tmp is an unresolved migration, never evidence that a fresh Normal store
+// may be created.
+//
+// This record IS the safety state, so a torn or rotted slot is never read as
+// "the older record wins": if one slot authenticates and the other holds bytes
+// that do not, a newer, more restrictive record may have been lost, and recovery
+// answers with the restrictive reading (Latched, trade scope retired, revision
+// advanced) whatever allow_normal_start says. Only an EMPTY (all-zero) second
+// slot -- the file as it was first created -- is a clean single-record state.
 
 #pragma once
 
+#include <hengyuan/durable_anchor_file.hpp>
 #include <hengyuan/durable_frame_codec.hpp>
 #include <hengyuan/durable_log_store.hpp>
 #include <hengyuan/key_ring.hpp>
@@ -59,7 +73,8 @@ public:
           lock_path_(config_.audit_log_path + ".kill-switch.lock"),
           tip_path_(tip_path(config_.audit_log_path)),
           tmp_path_(tip_tmp_path(config_.audit_log_path)),
-          store_(config_.audit_log_path + ".kill-switch", lock_path_.string(), tip_path_.string()) {}
+          store_(config_.audit_log_path + ".kill-switch", lock_path_.string(), tip_path_.string()),
+          tip_file_(tip_path_.string()) {}
 
     DurableKillSwitchStore(const DurableKillSwitchStore&) = delete;
     DurableKillSwitchStore& operator=(const DurableKillSwitchStore&) = delete;
@@ -94,13 +109,28 @@ public:
         }
 
         KillSwitchSnapshot recovered{};
+        bool lost_record = false;
         if (tip == FileState::Regular) {
             std::vector<std::byte> raw;
-            if (!store_.read_tip_anchor(raw) || !decode(raw, recovered)) {
+            if (!store_.read_tip_anchor(raw)) return attach(kill_switch, {}, KillPersistenceHealth::Corrupt);
+            if (raw.size() == DurableAnchorFile::kFileSize) {
+                if (!select_slot(raw, recovered, lost_record)) {
+                    return attach(kill_switch, {}, KillPersistenceHealth::Corrupt);
+                }
+                layout_ = TipLayout::TwoSlot;
+            } else if (decode(raw, recovered)) {
+                layout_ = TipLayout::Legacy;
+            } else {
                 return attach(kill_switch, {}, KillPersistenceHealth::Corrupt);
             }
         }
 
+        // A slot that holds bytes but no authentic record may be a newer record that never finished reaching disk, or one that rotted: the state
+        // it carried is unknown, and the only answer that cannot be a rollback of the safety state is the restrictive one.
+        if (lost_record) {
+            recovered.state = KillState::Latched;
+            if (recovered.revision != std::numeric_limits<std::uint64_t>::max()) ++recovered.revision;
+        }
         // A process can stop before a restriction reaches disk. An older Normal
         // record cannot authorize a new process against a persistent trading store.
         const bool restrict_at_start = !config_.allow_normal_start && recovered.state == KillState::Normal;
@@ -111,9 +141,9 @@ public:
             }
         }
         // A process can stop before persisting a trigger from Armed, too.
-        const bool retire_scope = !config_.allow_normal_start && recovered.scope_epoch.value != recovered.revision;
+        const bool retire_scope = (lost_record || !config_.allow_normal_start) && recovered.scope_epoch.value != recovered.revision;
         if (retire_scope) recovered.scope_epoch = TradeScopeEpoch{recovered.revision};
-        if (tip == FileState::Missing || restrict_at_start || retire_scope) {
+        if (tip == FileState::Missing || lost_record || restrict_at_start || retire_scope) {
             status_ = KillPersistenceHealth::Degraded;
             if (!write(recovered)) return attach(kill_switch, recovered, KillPersistenceHealth::Degraded);
         }
@@ -181,13 +211,80 @@ private:
             std::span<const std::byte>(key_block.data(), key_block.size()),
             std::span<const std::byte>(record.data(), kDurableKillSwitchContentSize));
         detail::write_bytes(p, mac.bytes.data(), kMacLen);
-        if (file_state(tip_path_) == FileState::Invalid || file_state(tmp_path_) == FileState::Invalid ||
-            !store_.write_tip_anchor(record)) {
+        if (!persist_record(record)) {
             status_ = KillPersistenceHealth::Degraded;
             return false;
         }
         status_ = KillPersistenceHealth::Ready;
         return true;
+    }
+
+    // Single writer: KillSwitch calls this under its writer mutex, and recover() calls it before the switch is shared.
+    bool persist_record(std::span<const std::byte> record) noexcept {
+        if (layout_ == TipLayout::TwoSlot) {
+            if (!tip_file_.is_open() && !tip_file_.open_existing()) return false;
+            const std::size_t slot = (newest_slot_ + 1) % DurableAnchorFile::kSlots;
+            if (!tip_file_.write_slot(slot, record)) return false;
+            newest_slot_ = slot;
+            return true;
+        }
+        // No two-slot file yet: publish one atomically. Absent creates (and never replaces anything); Legacy is the older single-record
+        // layout of this very sidecar, read and authenticated by recover(), and is the one thing replace_with() may replace.
+        if (file_state(tip_path_) == FileState::Invalid || file_state(tmp_path_) == FileState::Invalid) return false;
+        if (!(layout_ == TipLayout::Legacy ? tip_file_.replace_with(record) : tip_file_.create_with(record))) return false;
+        layout_ = TipLayout::TwoSlot;
+        newest_slot_ = 0;
+        return true;
+    }
+
+    enum class SlotState { Empty, Invalid, Valid };
+
+    SlotState read_slot(std::span<const std::byte> slot, KillSwitchSnapshot& out) const noexcept {
+        if (slot.size() < kDurableKillSwitchRecordSize) return SlotState::Invalid;
+        bool all_zero = true;
+        for (const std::byte b : slot) {
+            if (b != std::byte{0}) {
+                all_zero = false;
+                break;
+            }
+        }
+        if (all_zero) return SlotState::Empty;
+        // A record fills the start of its slot and the rest is zeros; bytes after the record mean the slot is not one this class wrote.
+        for (std::size_t i = kDurableKillSwitchRecordSize; i < slot.size(); ++i) {
+            if (slot[i] != std::byte{0}) return SlotState::Invalid;
+        }
+        return decode(slot.first(kDurableKillSwitchRecordSize), out) ? SlotState::Valid : SlotState::Invalid;
+    }
+
+    // More recent first by revision, then by the larger trade scope epoch (recovery re-publishes the same revision with its scope retired); a full
+    // tie goes to the lower slot.
+    static bool newer(const KillSwitchSnapshot& a, const KillSwitchSnapshot& b) noexcept {
+        if (a.revision != b.revision) return a.revision > b.revision;
+        return a.scope_epoch.value > b.scope_epoch.value;
+    }
+
+    // The newest authentic record of a two-slot image. False: no slot authenticates (the caller fails closed and leaves the file alone).
+    // `lost_record` is set when a slot holds bytes that are not an authentic record while the other one is.
+    bool select_slot(std::span<const std::byte> image, KillSwitchSnapshot& out, bool& lost_record) noexcept {
+        std::array<KillSwitchSnapshot, DurableAnchorFile::kSlots> snapshots{};
+        std::array<SlotState, DurableAnchorFile::kSlots> states{};
+        for (std::size_t i = 0; i < DurableAnchorFile::kSlots; ++i) {
+            states[i] = read_slot(image.subspan(i * DurableAnchorFile::kSlotSize, DurableAnchorFile::kSlotSize), snapshots[i]);
+        }
+        bool found = false;
+        for (std::size_t i = 0; i < DurableAnchorFile::kSlots; ++i) {
+            if (states[i] == SlotState::Valid) {
+                if (!found || newer(snapshots[i], out)) {
+                    out = snapshots[i];
+                    newest_slot_ = i;
+                }
+                found = true;
+            } else if (states[i] == SlotState::Invalid) {
+                lost_record = true;
+            }
+        }
+        if (!found) lost_record = false;
+        return found;
     }
 
     bool decode(std::span<const std::byte> raw, KillSwitchSnapshot& out) const noexcept {
@@ -234,6 +331,10 @@ private:
     const std::filesystem::path tip_path_;
     const std::filesystem::path tmp_path_;
     DurableLogStore store_;
+    DurableAnchorFile tip_file_;
+    enum class TipLayout : std::uint8_t { Absent, Legacy, TwoSlot };
+    TipLayout layout_{TipLayout::Absent};  // what recovery found, then what the last write left
+    std::size_t newest_slot_{0};           // TwoSlot: the slot holding the newest record; never the one persist_record() writes next
     KillSwitch* recovered_owner_{nullptr};
     std::atomic<KillPersistenceHealth> status_{KillPersistenceHealth::Corrupt};
 };
