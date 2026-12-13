@@ -382,6 +382,25 @@ struct RawHttpAnswer {
     std::string body;
 };
 
+// What a POST /api/v3/order said when it did NOT come back HTTP 200: the status and the exchange's own error code, for display only. The
+// classification is untouched by it (spec §4.4: every one of these is NetworkError -> Ambiguous, and only the GET reconciliation decides); it
+// exists because that path used to drop everything, and the reason (a key without trading permission is 401 / -2015) was invisible. The message
+// text is deliberately not kept: it can carry the caller's own address (-2015 says "request ip: ..."). `exchange_code` 0 = no code found.
+struct SubmitErrorDetail {
+    std::uint16_t http_status{0};
+    std::int32_t exchange_code{0};
+};
+
+// Where fetch_signed_body_coro() leaves the first bytes of a non-200 answer when a caller asks (nullptr = nobody asked: nothing is copied and the
+// behaviour is exactly what it was). Bounded and heap-free; a body longer than the buffer is cut, which for an error body ({"code":..,"msg":..})
+// only ever loses the end of the message.
+struct HttpFailureCapture {
+    static constexpr std::size_t kBodyCapacity = 512;
+    std::uint16_t http_status{0};
+    std::size_t body_len{0};
+    char body[kBodyCapacity]{};
+};
+
 // L4 §5: real Binance symbols are uppercase alphanumeric only (e.g. "BTCUSDT") -- rejecting
 // anything else here means build_exchange_info_target() never has to build a request target
 // from unvalidated caller input.
@@ -1203,7 +1222,7 @@ struct CancelWriteCheck {
 inline net::awaitable<std::variant<std::string, PrivateRestError>> fetch_signed_body_coro(
     EndpointPermit permit, RateLimitPermit budget, std::string target, std::string api_key,
     PrivateRestConfig cfg, RestTestSeam seam, http::verb verb = http::verb::get,
-    CancelWriteCheck cancel_check = {}) {
+    CancelWriteCheck cancel_check = {}, HttpFailureCapture* failure = nullptr) {
     static_cast<void>(budget);  // the proof is the parameter itself: see RateLimitPermit
     using namespace boost::asio::experimental::awaitable_operators;
 
@@ -1283,6 +1302,11 @@ inline net::awaitable<std::variant<std::string, PrivateRestError>> fetch_signed_
         beast::get_lowest_layer(stream).close();
 
         if (res.result() != http::status::ok) {
+            if (failure != nullptr) {
+                failure->http_status = static_cast<std::uint16_t>(res.result_int());
+                failure->body_len = std::min(res.body().size(), sizeof(failure->body));
+                std::memcpy(failure->body, res.body().data(), failure->body_len);
+            }
             co_return PrivateRestError::HttpStatus;
         }
         co_return res.body();
@@ -2170,6 +2194,11 @@ private:
     }
 
 public:
+    // What the latest submit_order() call was answered when that answer was not HTTP 200 (zeros otherwise: an accepted order, a transport failure,
+    // a call refused before anything was sent). DISPLAY ONLY -- the call's return value does not depend on it, and nothing may decide on it
+    // (SubmitErrorDetail). Read it on the thread that called submit_order(): it is not synchronised, like the rest of this client's per-call state.
+    [[nodiscard]] SubmitErrorDetail last_submit_error() const noexcept { return last_submit_error_; }
+
     // SUBMITPORT_REAL_IMPLEMENTATION_SPEC.md §2: signed, single attempt -- no internal retry
     // (the same "retry loop lives in the caller, not here" discipline query_order() already
     // follows; SubmitPort::call() is invoked exactly once per orchestrate_submit() attempt).
@@ -2187,7 +2216,7 @@ public:
     // already does everywhere else.
     //
     // Any non-2xx HTTP status collapses to SubmitOutcome::NetworkError (routes into the
-    // orchestrator's existing Ambiguous handling) -- this batch deliberately does not
+    // orchestrator's existing Ambiguous handling; last_submit_error() keeps the status and the exchange's code for display) -- this batch deliberately does not
     // implement spec §4.4.1's HTTP-400-error-code allowlist that would let some responses be
     // classified as a definite Rejected directly from the POST response: misclassifying a
     // genuine Rejected as Ambiguous only costs one extra (already fully working) GET
@@ -2211,6 +2240,7 @@ public:
                                  OrderSide side, OrderType type, std::int64_t price_ticks,
                                  std::int64_t qty_ticks, const SymbolRules& rules_snapshot,
                                  const PrivateRestConfig& cfg) noexcept {
+        last_submit_error_ = SubmitErrorDetail{};  // describes the latest call only
         // symbol_id is part of SubmitPort::SubmitFn's ABI (matches how the orchestrator's
         // OrchestratorContext/OrderRecord carry it), but the wire request is built from
         // rules_snapshot.symbol_name() exclusively (§5.3's "carry the snapshot, don't
@@ -2276,11 +2306,12 @@ public:
             // this method sits behind, and a second reservation would count the order twice.
             net::io_context ioc;
             std::variant<std::string, PrivateRestError> outcome = PrivateRestError::None;
+            HttpFailureCapture failure;
             net::co_spawn(
                 ioc,
                 detail::fetch_signed_body_coro(*permit, RateLimitPermit::reserved_by_caller(), target,
                                                 std::string(key_buf.data(), key_len), cfg,
-                                                test_seam_, http::verb::post),
+                                                test_seam_, http::verb::post, {}, &failure),
                 [&outcome](std::exception_ptr eptr, std::variant<std::string, PrivateRestError> r) {
                     if (eptr) std::rethrow_exception(eptr);
                     outcome = std::move(r);
@@ -2288,6 +2319,12 @@ public:
             ioc.run();
 
             if (std::holds_alternative<PrivateRestError>(outcome)) {
+                if (failure.http_status != 0) {
+                    // Display only; the return value below is what it always was.
+                    last_submit_error_.http_status = failure.http_status;
+                    last_submit_error_.exchange_code =
+                        sanitize_error(failure.http_status, std::string_view(failure.body, failure.body_len)).binance_code;
+                }
                 return {SubmitOutcome::NetworkError, 0, -1};
             }
 
@@ -2485,6 +2522,7 @@ private:
     PrivateRestConfig default_cfg_{};
     // Empty in production: nothing but the friend hook above can fill it (rest_test_seam.hpp).
     RestTestSeam test_seam_{};
+    SubmitErrorDetail last_submit_error_{};
     // The declared asset scope of fetch_account() (empty = none declared) and what the last accepted answer held.
     AccountAssetScope account_scope_{};
     AccountParseReport last_account_report_{};
