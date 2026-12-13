@@ -456,7 +456,7 @@ struct HttpFailureCapture {
 }
 
 // §4.4 / §4.4.1 for an answer that was not HTTP 200: Rejected only for HTTP 400 carrying an allowlisted code; every other status and every other
-// code (401, 403, 404, 405, 409, 418, 429, 5xx, -2010, -1021, an unreadable body ...) is NetworkError, which the orchestrator routes to Ambiguous.
+// code (401, 403, 404, 405, 409, 429, the other 4xx, 5xx, -2010, -1021, an unreadable body ...) is NetworkError, which the orchestrator routes to Ambiguous.
 [[nodiscard]] constexpr SubmitOutcome classify_submit_http_failure(std::uint16_t http_status, std::string_view body) noexcept {
     return (http_status == 400 && is_pre_engine_rejection_code(leading_error_code(body))) ? SubmitOutcome::Rejected : SubmitOutcome::NetworkError;
 }
