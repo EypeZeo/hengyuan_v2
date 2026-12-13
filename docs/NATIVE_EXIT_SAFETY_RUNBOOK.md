@@ -267,3 +267,23 @@ $orderId = [long](Read-Host 'Numeric orderId for the archived order')
 ```
 
 Record the report's `problem.http_status` and `problem.exchange_code` from stage `order`. The sampler exits with code 4 on these point-query errors. Record `-2013` separately as a no-such-order response. The resolver classifies `-2026` as an archived order and refuses an `ABSENT` resolution. Simulated responses cover both codes. Direct Testnet observation of `-2026` is pending.
+
+## 8. Rebaselining the spot ledger (manual, written from the code, never drilled)
+
+The opt-in spot ledger (`HY_SPOT_LEDGER=1`) keeps its files beside the audit log: every file is named `<audit-log path>.ledger*` (WAL, tip, checkpoint, projection, the opening snapshot `.ledger.opening*`, and one `.ledger.eN.seed` per rotation). The ledger is bound to that audit store, its environment and the exchange account uid. A rebaseline means starting a new ledger beside the same audit log. There is no command for it and nothing does it automatically: `durable_spot_ledger.hpp:recover` starts at epoch 0 with no files, and `record_opening_snapshot` takes a new opening snapshot from the next authoritative account snapshot.
+
+**When.** Only when the reconcile gate keeps blocking on a balance difference that you can explain from outside the ledger: a deposit or withdrawal, a small-asset conversion, a Testnet reset. A rebaseline forgets every posting made so far, so it also erases a real loss or a real bug. If you cannot say where the difference came from, do not rebaseline; stop and investigate (section 5).
+
+**Before.**
+1. Stop the process. The files are locked while it runs.
+2. Save the gate's last `first difference` line and the final `spot_ledger:` summary line, and write down the explanation and the date. These are the only record of why the old ledger was abandoned.
+3. Check the account's open orders on the exchange. An order that has already filled in part, but that the new ledger has never seen, has its next fill refused with `CumulativeGap` (`spot_ledger_feed.hpp`): the fill is not posted and the gate blocks again, so you would need another rebaseline. Wait until such orders are finished, or rebaseline when every open order is still unfilled (its first fill equals its cumulative quantity). The code has no cancel path; cancel on the exchange yourself if you must.
+
+**Do.**
+1. Move every `<audit-log path>.ledger*` file into a new dated folder on the same disk. Move, do not delete: the old ledger and its seeds are the evidence. Leave the audit log and its other sidecars where they are.
+2. Start the process as before with `HY_SPOT_LEDGER=1`.
+3. Expect `Spot ledger: on (wal_sequence=0)`, then `Spot ledger opening: recorded` once the first authoritative account snapshot arrives, then `Spot ledger reconcile gate: verified`. Until the opening is recorded the order gate stays closed.
+
+**After.** Record the new opening snapshot's date, the folder holding the old files and the explanation next to the saved lines from step 2 of "Before". Keep the old folder; nothing reads it again.
+
+**What this does not cover.** The steps follow the code and no drill has been run; the closest evidence is the Testnet runs that started a bound audit store with no ledger files and reached exactly the three lines above. Who may approve a rebaseline on a production account, what the audit trail must contain, and an in-process command that does the move itself are owner decisions and are not made here. Nothing here is a reason to rebaseline a production ledger.
