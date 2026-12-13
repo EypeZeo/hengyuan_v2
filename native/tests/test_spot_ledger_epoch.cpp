@@ -352,6 +352,64 @@ TEST_F(EpochRotationTest, ExpiredFencesFreeRoomUnderTheLimit) {
     EXPECT_TRUE(store->projection().is_fenced(next));
 }
 
+TEST_F(EpochRotationTest, AFullFenceTableIsWrittenWholeAndSurvivesARestart) {
+    auto store = make_store();
+    ASSERT_TRUE(store->recover());
+    ASSERT_EQ(store->record_opening_snapshot(opening()), hy::OpeningRecordResult::Recorded);
+    std::int64_t next = 10'000;
+    const std::size_t per_epoch = hy::kLedgerMaxOrders;
+    for (std::size_t epoch = 0; epoch < hy::kLedgerMaxFences / per_epoch; ++epoch) {
+        for (std::size_t i = 0; i < per_epoch; ++i, ++next) {
+            ASSERT_EQ(store->append_execution(fill(next, next)), hy::LedgerAppendResult::Applied);
+        }
+        ASSERT_EQ(store->rotate_epoch(kNoLiveOrders, kNow), hy::RotationResult::Rotated) << "epoch " << epoch;
+    }
+    ASSERT_EQ(store->projection().fence_count(), hy::kLedgerMaxFences);
+    const auto epoch = store->epoch();
+    EXPECT_EQ(std::filesystem::file_size(seed_file(epoch)), hy::kSpotLedgerSeedSize) << "the seed has a fixed size, every fence slot written";
+    EXPECT_GT(hy::kSpotLedgerSeedSize, hy::kLedgerMaxFences * 16) << "and the table is what makes it large";
+    const auto hash = store->projection().state_hash();
+    store.reset();
+
+    auto reopened = make_store();
+    ASSERT_TRUE(reopened->recover());
+    EXPECT_EQ(reopened->status(), hy::DurableLedgerStatus::Ready);
+    EXPECT_EQ(reopened->epoch(), epoch);
+    EXPECT_EQ(reopened->projection().fence_count(), hy::kLedgerMaxFences);
+    EXPECT_EQ(reopened->projection().state_hash(), hash);
+    EXPECT_TRUE(reopened->projection().is_fenced(10'000)) << "the first fence";
+    EXPECT_TRUE(reopened->projection().is_fenced(next - 1)) << "the last slot of the table";
+    EXPECT_FALSE(reopened->projection().is_fenced(next));
+    EXPECT_EQ(reopened->append_execution(fill(next - 1, next - 1)), hy::LedgerAppendResult::Rejected);
+    EXPECT_EQ(reopened->append_execution(fill(10'000, 10'000)), hy::LedgerAppendResult::Rejected);
+}
+
+TEST_F(EpochRotationTest, TheEpochLimitRefusesTheRotationAndLeavesTheLedgerPostingAndRestartable) {
+    auto store = make_store();
+    ASSERT_TRUE(store->recover());
+    ASSERT_EQ(store->record_opening_snapshot(opening()), hy::OpeningRecordResult::Recorded);
+    std::int64_t next = 10'000;
+    // One fill and one rotation per epoch: the fences stay far below their own limit, so only the epoch count is being reached here.
+    for (std::uint64_t epoch = 0; epoch < hy::kLedgerMaxEpochs; ++epoch, ++next) {
+        ASSERT_EQ(store->append_execution(fill(next, next)), hy::LedgerAppendResult::Applied) << "epoch " << epoch;
+        ASSERT_EQ(store->rotate_epoch(kNoLiveOrders, kNow), hy::RotationResult::Rotated) << "epoch " << epoch;
+    }
+    ASSERT_EQ(store->epoch(), hy::kLedgerMaxEpochs);
+    ASSERT_EQ(store->append_execution(fill(next, next)), hy::LedgerAppendResult::Applied);
+    EXPECT_EQ(store->rotate_epoch(kNoLiveOrders, kNow), hy::RotationResult::EpochLimit);
+    EXPECT_EQ(store->epoch(), hy::kLedgerMaxEpochs);
+    EXPECT_EQ(store->status(), hy::DurableLedgerStatus::Ready);
+    EXPECT_FALSE(std::filesystem::exists(seed_file(hy::kLedgerMaxEpochs + 1)));
+    EXPECT_EQ(store->append_execution(fill(next + 1, next + 1)), hy::LedgerAppendResult::Applied) << "the last epoch keeps posting until it is full";
+    const auto hash = store->projection().state_hash();
+    store.reset();
+
+    auto reopened = make_store();
+    ASSERT_TRUE(reopened->recover());
+    EXPECT_EQ(reopened->epoch(), hy::kLedgerMaxEpochs);
+    EXPECT_EQ(reopened->projection().state_hash(), hash);
+}
+
 TEST_F(EpochRotationTest, NonsenseTimeArgumentsAreRefusedAndChangeNothing) {
     auto store = store_with_orders(2);
     EXPECT_EQ(store->rotate_epoch(kNoLiveOrders, 0), hy::RotationResult::BadArguments);
@@ -556,6 +614,8 @@ TEST(SpotLedgerProjectionSeed, ExportDropsFencesAtOrBeyondTheRetentionAndRefuses
     EXPECT_EQ(out.fence_count, 2u);
     ASSERT_TRUE(projection.export_seed(none, 3'000, 1'000, out));  // cutoff 2000: exactly the retention is already out
     EXPECT_EQ(out.fence_count, 1u);
+    EXPECT_EQ(out.fences[1].exchange_order_id, 0) << "an export is written in place: nothing of the previous, longer one is left behind";
+    EXPECT_EQ(out.fences[2].exchange_order_id, 0);
     ASSERT_TRUE(projection.export_seed(none, 3'000, 10'000'000, out));  // a retention longer than the clock has run keeps everything
     EXPECT_EQ(out.fence_count, 3u);
 
@@ -564,6 +624,29 @@ TEST(SpotLedgerProjectionSeed, ExportDropsFencesAtOrBeyondTheRetentionAndRefuses
     EXPECT_FALSE(projection.export_seed(none, -5, 1'000, out));
     EXPECT_FALSE(projection.export_seed(none, 3'000, -1, out));
     EXPECT_EQ(out.fence_count, 0u) << "a refused export writes nothing";
+}
+
+TEST(SpotLedgerProjectionSeed, ARefusedExportLeavesAPopulatedSeedAsItWasAndAFullTableStillTakesALiveOrder) {
+    hy::SpotLedgerProjection::ProjectionSeed seed{};
+    for (std::size_t i = 0; i < hy::kLedgerMaxFences; ++i) seed.fences[i] = {static_cast<std::int64_t>(i + 1), 1'000'000};
+    seed.fence_count = hy::kLedgerMaxFences;
+    hy::SpotLedgerProjection projection;
+    ASSERT_TRUE(projection.load_seed(seed)) << "a table of exactly the limit is a well formed seed";
+    ASSERT_EQ(projection.apply(fill(900001, 1)), hy::LedgerApplyResult::Applied);
+
+    const std::span<const std::int64_t> none;
+    hy::SpotLedgerProjection::ProjectionSeed out{};
+    out.fence_count = 3;
+    out.fences[0] = {42, 5};
+    EXPECT_FALSE(projection.export_seed(none, 2'000'000, 10'000'000, out)) << "the full table plus the order just closed does not fit";
+    EXPECT_EQ(out.fence_count, 3u);
+    EXPECT_EQ(out.fences[0].exchange_order_id, 42) << "a refused export leaves what the caller held, not a half-written seed";
+
+    const std::int64_t live[] = {900001};
+    ASSERT_TRUE(projection.export_seed(live, 2'000'000, 10'000'000, out)) << "a live order needs no fence";
+    EXPECT_EQ(out.order_count, 1u);
+    EXPECT_EQ(out.fence_count, hy::kLedgerMaxFences);
+    EXPECT_EQ(out.fences[hy::kLedgerMaxFences - 1].exchange_order_id, static_cast<std::int64_t>(hy::kLedgerMaxFences));
 }
 
 }  // namespace

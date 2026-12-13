@@ -28,7 +28,11 @@ inline constexpr std::size_t kLedgerMaxAssets = 8;
 inline constexpr std::size_t kLedgerMaxOrders = kMaxInFlight;
 inline constexpr std::size_t kLedgerMaxEvents = 4096;
 // Retired-order fences a projection may carry across epochs (see ProjectionSeed). An epoch that would need more is refused, never truncated.
-inline constexpr std::size_t kLedgerMaxFences = 256;
+// 4096 (Owner decision, 2026-12-12; it was 256, which a strategy placing ~40 orders a day fills inside the 7-day retention below). Cost: the seed file
+// (durable_spot_ledger.hpp) is fixed-size and holds every slot, 16 bytes each, so it is ~64 KB per rotation instead of ~4 KB; a fence lookup is a linear
+// scan of at most this many ids. The seed stores the count in 16 bits.
+inline constexpr std::size_t kLedgerMaxFences = 4096;
+static_assert(kLedgerMaxFences <= 0xFFFFU, "the seed file stores the fence count in 16 bits");
 // How long a fence is carried by default: 7 days (Owner decision, 2026-12-04). The exchange does not re-deliver the fills of an order days after it
 // closed (a reconnected stream does not replay; what was missed is recovered by REST reconciliation, whose window is minutes), so a fence older than this
 // has outlived anything it guards against. Past it, a redelivered first fill of that order would be treated as a new order's first fill.
@@ -413,26 +417,37 @@ public:
     // their progress. Every other order of this epoch is fenced, retired at `now_ms`, on top of the fences already carried. A carried
     // fence lives for strictly less than `retention_ms`: one retired at or before now_ms - retention_ms is dropped here, which frees room under
     // kLedgerMaxFences. False (nothing written to `out`) for a non-positive `now_ms`, a negative `retention_ms`, or when the fences that
-    // remain would not fit: the epoch is not rotated, never truncated.
+    // remain would not fit: the epoch is not rotated, never truncated. `out` is filled in place (a seed is ~64 KB: no second copy on the stack).
     [[nodiscard]] bool export_seed(std::span<const std::int64_t> live_order_ids, std::int64_t now_ms, std::int64_t retention_ms,
                                    ProjectionSeed& out) const noexcept {
         if (now_ms <= 0 || retention_ms < 0) return false;
         const std::int64_t cutoff = now_ms - retention_ms;  // both non-negative: no overflow
-        ProjectionSeed seed{};
-        seed.assets = assets_;
+        const auto is_live = [&](std::int64_t id) { return std::find(live_order_ids.begin(), live_order_ids.end(), id) != live_order_ids.end(); };
+        // Count first: a refusal must leave `out` as it was, and `out` is filled in place.
+        std::size_t needed = 0;
         for (std::size_t i = 0; i < fence_count_; ++i) {
-            if (fences_[i].retired_at_ms > cutoff) seed.fences[seed.fence_count++] = fences_[i];
+            if (fences_[i].retired_at_ms > cutoff) ++needed;
+        }
+        for (std::size_t i = 0; i < order_count_; ++i) {
+            if (!is_live(orders_[i].exchange_order_id)) ++needed;
+        }
+        if (needed > kLedgerMaxFences) return false;
+        out.assets = assets_;
+        out.orders.fill(OrderProgress{});
+        out.fences.fill(RetiredFence{});
+        out.order_count = 0;
+        out.fence_count = 0;
+        for (std::size_t i = 0; i < fence_count_; ++i) {
+            if (fences_[i].retired_at_ms > cutoff) out.fences[out.fence_count++] = fences_[i];
         }
         for (std::size_t i = 0; i < order_count_; ++i) {
             const auto& order = orders_[i];
-            if (std::find(live_order_ids.begin(), live_order_ids.end(), order.exchange_order_id) != live_order_ids.end()) {
-                seed.orders[seed.order_count++] = order;
-                continue;
+            if (is_live(order.exchange_order_id)) {
+                out.orders[out.order_count++] = order;
+            } else {
+                out.fences[out.fence_count++] = RetiredFence{order.exchange_order_id, now_ms};
             }
-            if (seed.fence_count >= kLedgerMaxFences) return false;
-            seed.fences[seed.fence_count++] = RetiredFence{order.exchange_order_id, now_ms};
         }
-        out = seed;
         return true;
     }
 
