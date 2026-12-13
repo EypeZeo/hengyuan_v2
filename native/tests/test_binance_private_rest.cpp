@@ -3555,6 +3555,75 @@ TEST_F(BoundCredentialsFixture, SubmitOrderHttpErrorStatusIsNetworkErrorNotRejec
     EXPECT_EQ(resp.outcome, SubmitOutcome::NetworkError);
 }
 
+TEST_F(BoundCredentialsFixture, SubmitOrderKeepsTheStatusAndTheExchangeCodeOfAnErrorAnswerForDisplayAndClassifiesNothingByThem) {
+    hy::test_helpers::TlsResponseAcceptor time_server(
+        fixture_path("test_leaf_cert_testnet_host.pem"),
+        fixture_path("test_leaf_key_testnet_host.pem"), 200,
+        hy::test_helpers::current_server_time_body());
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds());
+    use_fixtures(client);
+    PrivateRestConfig sync_cfg;
+    sync_cfg.port = std::to_string(time_server.port());
+    ASSERT_EQ(client.sync_clock(sync_cfg), PrivateRestError::None);
+    const auto rules = make_btcusdt_rules();
+
+    EXPECT_EQ(client.last_submit_error().http_status, 0) << "nothing has been submitted yet";
+    EXPECT_EQ(client.last_submit_error().exchange_code, 0);
+
+    struct Case {
+        int status;
+        std::string body;
+        std::int32_t code;
+        const char* why;
+    };
+    const std::string long_before_code = std::string(R"({"msg":")") + std::string(700, 'x') + R"(","code":-1013})";
+    const Case cases[] = {
+        {401, R"({"code":-2015,"msg":"Invalid API-key, IP, or permissions for action, request ip: 203.0.113.9"})", -2015, "no trading permission"},
+        {400, R"({"code":-1013,"msg":"Filter failure: LOT_SIZE"})", -1013, "an allowlisted input error is still NOT Rejected here"},
+        {400, R"({"code":-2010,"msg":"Account has insufficient balance"})", -2010, "-2010 is the one the spec removed from the allowlist"},
+        {400, R"({"msg":"order rejected","code":-1021})", -1021, "the code may come after the message"},
+        {403, "<html>blocked</html>", 0, "a body that is no JSON gives a status and no code"},
+        {503, "", 0, "an empty body"},
+        {418, R"({"code":-1003,"msg":"Way too many requests"})", -1003, "a ban"},
+        {400, long_before_code, 0, "a code beyond the bounded capture is not read"},
+    };
+    for (const auto& c : cases) {
+        hy::test_helpers::TlsResponseAcceptor server(fixture_path("test_leaf_cert_testnet_host.pem"),
+                                                     fixture_path("test_leaf_key_testnet_host.pem"), c.status, c.body);
+        PrivateRestConfig cfg;
+        cfg.port = std::to_string(server.port());
+        const auto resp = client.submit_order("coid-detail", 1, OrderSide::Buy, OrderType::Limit, 5'000'012, 100'000, rules, cfg);
+        EXPECT_EQ(resp.outcome, SubmitOutcome::NetworkError) << c.why << ": never classified by the status or the code";
+        EXPECT_EQ(client.last_submit_error().http_status, c.status) << c.why;
+        EXPECT_EQ(client.last_submit_error().exchange_code, c.code) << c.why;
+    }
+
+    // The detail describes the latest call only: one refused before anything is sent clears it.
+    const auto refused = client.submit_order("coid-detail", 1, OrderSide::Buy, OrderType::Limit, 0, 100'000, rules);
+    EXPECT_EQ(refused.outcome, SubmitOutcome::NetworkError);
+    EXPECT_EQ(client.last_submit_error().http_status, 0);
+    EXPECT_EQ(client.last_submit_error().exchange_code, 0);
+
+    // And an accepted order leaves nothing behind.
+    hy::test_helpers::TlsResponseAcceptor failing(fixture_path("test_leaf_cert_testnet_host.pem"),
+                                                  fixture_path("test_leaf_key_testnet_host.pem"), 401, R"({"code":-2015})");
+    PrivateRestConfig fail_cfg;
+    fail_cfg.port = std::to_string(failing.port());
+    ASSERT_EQ(client.submit_order("coid-detail", 1, OrderSide::Buy, OrderType::Limit, 5'000'012, 100'000, rules, fail_cfg).outcome,
+              SubmitOutcome::NetworkError);
+    ASSERT_EQ(client.last_submit_error().http_status, 401);
+    hy::test_helpers::TlsResponseAcceptor ok_server(
+        fixture_path("test_leaf_cert_testnet_host.pem"), fixture_path("test_leaf_key_testnet_host.pem"), 200,
+        R"({"symbol":"BTCUSDT","orderId":888,"clientOrderId":"coid-detail","transactTime":1700000000000,"price":"50000.12",)"
+        R"("origQty":"0.100000","executedQty":"0.000000","cummulativeQuoteQty":"0.00000000","status":"NEW","side":"BUY","type":"LIMIT","timeInForce":"GTC"})");
+    PrivateRestConfig ok_cfg;
+    ok_cfg.port = std::to_string(ok_server.port());
+    EXPECT_EQ(client.submit_order("coid-detail", 1, OrderSide::Buy, OrderType::Limit, 5'000'012, 100'000, rules, ok_cfg).outcome,
+              SubmitOutcome::Accepted);
+    EXPECT_EQ(client.last_submit_error().http_status, 0);
+    EXPECT_EQ(client.last_submit_error().exchange_code, 0);
+}
+
 TEST_F(BoundCredentialsFixture, SubmitOrderMalformedJsonIsNetworkError) {
     hy::test_helpers::TlsResponseAcceptor time_server(
         fixture_path("test_leaf_cert_testnet_host.pem"),
