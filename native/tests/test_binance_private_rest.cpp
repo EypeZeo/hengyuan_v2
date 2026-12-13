@@ -110,6 +110,9 @@ using hy::WrappedKeyRecord;
 using hy::RecoveryScanStatus;
 using hy::SymbolRules;
 using hy::build_spot_cancel_query;
+using hy::classify_submit_http_failure;
+using hy::is_pre_engine_rejection_code;
+using hy::leading_error_code;
 using hy::build_exchange_info_target;
 using hy::fetch_clock_pair;
 using hy::is_snapshot_fresh;
@@ -3546,16 +3549,15 @@ TEST_F(BoundCredentialsFixture, SubmitOrderHttpErrorStatusIsNetworkErrorNotRejec
     fetch_cfg.port = std::to_string(error_server.port());
 
     const auto rules = make_btcusdt_rules();
-    // Never Rejected directly from a POST error status this batch (no §4.4.1 400-allowlist) --
-    // collapses to the same NetworkError every other untrustworthy outcome does; the
-    // orchestrator's existing Ambiguous->reconcile path resolves it correctly via the
-    // already-real GET /api/v3/order query_order().
+    // -2010 is NOT on spec §4.4.1's allowlist (it also answers a duplicate clientOrderId, where the order
+    // may be live): it collapses to the same NetworkError every other untrustworthy outcome does, and the
+    // orchestrator's Ambiguous->reconcile path resolves it via the GET /api/v3/order query_order().
     const auto resp = client.submit_order("coid-http-error", 1, OrderSide::Buy, OrderType::Limit,
                                            5'000'012, 100'000, rules, fetch_cfg);
     EXPECT_EQ(resp.outcome, SubmitOutcome::NetworkError);
 }
 
-TEST_F(BoundCredentialsFixture, SubmitOrderKeepsTheStatusAndTheExchangeCodeOfAnErrorAnswerForDisplayAndClassifiesNothingByThem) {
+TEST_F(BoundCredentialsFixture, SubmitOrderKeepsTheStatusAndTheExchangeCodeOfAnErrorAnswerForDisplayOnly) {
     hy::test_helpers::TlsResponseAcceptor time_server(
         fixture_path("test_leaf_cert_testnet_host.pem"),
         fixture_path("test_leaf_key_testnet_host.pem"), 200,
@@ -3575,17 +3577,23 @@ TEST_F(BoundCredentialsFixture, SubmitOrderKeepsTheStatusAndTheExchangeCodeOfAnE
         std::string body;
         std::int32_t code;
         const char* why;
+        SubmitOutcome outcome;  // what the CLASSIFICATION says (spec §4.4.1), independent of the display fields
     };
     const std::string long_before_code = std::string(R"({"msg":")") + std::string(700, 'x') + R"(","code":-1013})";
     const Case cases[] = {
-        {401, R"({"code":-2015,"msg":"Invalid API-key, IP, or permissions for action, request ip: 203.0.113.9"})", -2015, "no trading permission"},
-        {400, R"({"code":-1013,"msg":"Filter failure: LOT_SIZE"})", -1013, "an allowlisted input error is still NOT Rejected here"},
-        {400, R"({"code":-2010,"msg":"Account has insufficient balance"})", -2010, "-2010 is the one the spec removed from the allowlist"},
-        {400, R"({"msg":"order rejected","code":-1021})", -1021, "the code may come after the message"},
-        {403, "<html>blocked</html>", 0, "a body that is no JSON gives a status and no code"},
-        {503, "", 0, "an empty body"},
-        {418, R"({"code":-1003,"msg":"Way too many requests"})", -1003, "a ban"},
-        {400, long_before_code, 0, "a code beyond the bounded capture is not read"},
+        {401, R"({"code":-2015,"msg":"Invalid API-key, IP, or permissions for action, request ip: 203.0.113.9"})", -2015, "no trading permission",
+         SubmitOutcome::NetworkError},
+        {400, R"({"code":-1013,"msg":"Filter failure: LOT_SIZE"})", -1013, "an allowlisted code on HTTP 400 is the one definite Rejected",
+         SubmitOutcome::Rejected},
+        {400, R"({"code":-2010,"msg":"Account has insufficient balance"})", -2010, "-2010 is the one the spec removed from the allowlist",
+         SubmitOutcome::NetworkError},
+        {400, R"({"msg":"order rejected","code":-1021})", -1021, "the code may come after the message", SubmitOutcome::NetworkError},
+        {400, R"({"msg":"Filter failure","code":-1013})", -1013, "an allowlisted code that is NOT first is displayed but never classified by",
+         SubmitOutcome::NetworkError},
+        {403, "<html>blocked</html>", 0, "a body that is no JSON gives a status and no code", SubmitOutcome::NetworkError},
+        {503, "", 0, "an empty body", SubmitOutcome::NetworkError},
+        {418, R"({"code":-1003,"msg":"Way too many requests"})", -1003, "a ban", SubmitOutcome::NetworkError},
+        {400, long_before_code, 0, "a code beyond the bounded capture is not read", SubmitOutcome::NetworkError},
     };
     for (const auto& c : cases) {
         hy::test_helpers::TlsResponseAcceptor server(fixture_path("test_leaf_cert_testnet_host.pem"),
@@ -3593,7 +3601,7 @@ TEST_F(BoundCredentialsFixture, SubmitOrderKeepsTheStatusAndTheExchangeCodeOfAnE
         PrivateRestConfig cfg;
         cfg.port = std::to_string(server.port());
         const auto resp = client.submit_order("coid-detail", 1, OrderSide::Buy, OrderType::Limit, 5'000'012, 100'000, rules, cfg);
-        EXPECT_EQ(resp.outcome, SubmitOutcome::NetworkError) << c.why << ": never classified by the status or the code";
+        EXPECT_EQ(resp.outcome, c.outcome) << c.why;
         EXPECT_EQ(client.last_submit_error().http_status, c.status) << c.why;
         EXPECT_EQ(client.last_submit_error().exchange_code, c.code) << c.why;
     }
@@ -3622,6 +3630,131 @@ TEST_F(BoundCredentialsFixture, SubmitOrderKeepsTheStatusAndTheExchangeCodeOfAnE
               SubmitOutcome::Accepted);
     EXPECT_EQ(client.last_submit_error().http_status, 0);
     EXPECT_EQ(client.last_submit_error().exchange_code, 0);
+}
+
+// --- Spec §4.4.1: the closed 400 allowlist, as pure functions and over the wire --------------------------------------------------------------
+
+namespace {
+constexpr std::int32_t kSpecAllowlist[] = {-1013, -1100, -1101, -1102, -1103, -1104, -1105, -1106, -1111, -1116, -1117, -1118, -1121};
+
+static_assert(is_pre_engine_rejection_code(-1013) && is_pre_engine_rejection_code(-1121));
+static_assert(!is_pre_engine_rejection_code(-2010) && !is_pre_engine_rejection_code(-1021) && !is_pre_engine_rejection_code(0));
+static_assert(leading_error_code(R"({"code":-1013,"msg":"x"})") == -1013);
+static_assert(classify_submit_http_failure(400, R"({"code":-1013})") == SubmitOutcome::Rejected);
+static_assert(classify_submit_http_failure(401, R"({"code":-1013})") == SubmitOutcome::NetworkError);
+}  // namespace
+
+TEST(SubmitFailureClassification, TheAllowlistIsExactlyTheSpecsThirteenCodesAndNothingNear) {
+    for (std::int32_t code = -3000; code <= 3000; ++code) {
+        bool in_spec = false;
+        for (const auto c : kSpecAllowlist) in_spec = in_spec || c == code;
+        EXPECT_EQ(is_pre_engine_rejection_code(code), in_spec) << "code " << code;
+    }
+    EXPECT_FALSE(is_pre_engine_rejection_code(std::numeric_limits<std::int32_t>::min()));
+    EXPECT_FALSE(is_pre_engine_rejection_code(std::numeric_limits<std::int32_t>::max()));
+}
+
+TEST(SubmitFailureClassification, TheCodeIsReadOnlyFromTheFrontOfACompactBodyAndOtherwiseNotAtAll) {
+    struct Case {
+        std::string body;
+        std::int32_t code;
+    };
+    const Case cases[] = {
+        {R"({"code":-1013,"msg":"Filter failure: LOT_SIZE"})", -1013},
+        {R"({"code":-1013})", -1013},
+        {R"({"code":-2010,"msg":"x"})", -2010},
+        {R"({"code":0,"msg":"x"})", 0},
+        {R"({"code":-0,"msg":"x"})", 0},
+        {R"({"code":1013,"msg":"x"})", 1013},
+        {R"({"code":-999999,"msg":"x"})", -999999},
+        {R"({"msg":"x","code":-1013})", 0},                  // not first
+        {R"( {"code":-1013})", 0},                           // whitespace before
+        {R"({"code": -1013})", 0},                           // whitespace inside
+        {R"({"code":"-1013"})", 0},                          // quoted
+        {R"({"code":-1013.5})", 0},                          // fraction
+        {R"({"code":-1013x})", 0},                           // trailing junk
+        {R"({"code":-01013})", 0},                           // leading zero
+        {R"({"code":-1000000})", 0},                         // seven digits
+        {R"({"code":--1013})", 0},
+        {R"({"code":+1013})", 0},
+        {R"({"code":})", 0},
+        {R"({"code":-})", 0},
+        {R"({"code":-1013)", 0},                             // ends inside the number
+        {R"({"msg":"{\"code\":-1013}"})", 0},              // a code quoted inside the message
+        {R"({"data":{"code":-1013}})", 0},                   // nested
+        {R"([{"code":-1013}])", 0},
+        {"", 0},
+        {"<html>400</html>", 0},
+    };
+    for (const auto& c : cases) EXPECT_EQ(leading_error_code(c.body), c.code) << c.body;
+}
+
+TEST(SubmitFailureClassification, OnlyHttp400WithAnAllowlistedCodeIsRejectedWhateverTheStatusOrTheBody) {
+    for (unsigned status = 0; status <= 700; ++status) {
+        for (const auto code : kSpecAllowlist) {
+            const std::string body = R"({"code":)" + std::to_string(code) + R"(,"msg":"x"})";
+            EXPECT_EQ(classify_submit_http_failure(static_cast<std::uint16_t>(status), body),
+                      status == 400 ? SubmitOutcome::Rejected : SubmitOutcome::NetworkError)
+                << "status " << status << " code " << code;
+        }
+    }
+    const char* const not_allowlisted[] = {R"({"code":-2010,"msg":"x"})", R"({"code":-1021,"msg":"x"})", R"({"code":-1003,"msg":"x"})",
+                                           R"({"code":-1000,"msg":"x"})", R"({"code":-1112,"msg":"x"})", R"({"code":-1120,"msg":"x"})",
+                                           R"({"code":-1122,"msg":"x"})", R"({"code":-2011,"msg":"x"})", R"({"msg":"x"})", "", "{}"};
+    for (const auto* body : not_allowlisted) {
+        EXPECT_EQ(classify_submit_http_failure(400, body), SubmitOutcome::NetworkError) << body;
+    }
+}
+
+TEST_F(BoundCredentialsFixture, SubmitOrderIsRejectedOnlyForHttp400WithAnAllowlistedCodeFirstInTheBody) {
+    hy::test_helpers::TlsResponseAcceptor time_server(
+        fixture_path("test_leaf_cert_testnet_host.pem"),
+        fixture_path("test_leaf_key_testnet_host.pem"), 200,
+        hy::test_helpers::current_server_time_body());
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds());
+    use_fixtures(client);
+    PrivateRestConfig sync_cfg;
+    sync_cfg.port = std::to_string(time_server.port());
+    ASSERT_EQ(client.sync_clock(sync_cfg), PrivateRestError::None);
+    const auto rules = make_btcusdt_rules();
+
+    const auto submit = [&](int status, const std::string& body) {
+        hy::test_helpers::TlsResponseAcceptor server(fixture_path("test_leaf_cert_testnet_host.pem"),
+                                                     fixture_path("test_leaf_key_testnet_host.pem"), status, body);
+        PrivateRestConfig cfg;
+        cfg.port = std::to_string(server.port());
+        return client.submit_order("coid-allowlist", 1, OrderSide::Buy, OrderType::Limit, 5'000'012, 100'000, rules, cfg);
+    };
+
+    for (const auto code : kSpecAllowlist) {
+        const auto resp = submit(400, R"({"code":)" + std::to_string(code) + R"(,"msg":"rejected before the engine"})");
+        EXPECT_EQ(resp.outcome, SubmitOutcome::Rejected) << "code " << code;
+        EXPECT_EQ(resp.error_code, code) << "the exchange's code is what the audit frame records";
+        EXPECT_EQ(resp.exchange_order_id, 0);
+        EXPECT_EQ(client.last_submit_error().http_status, 400);
+        EXPECT_EQ(client.last_submit_error().exchange_code, code);
+    }
+
+    // The same allowlisted body on any other status is NOT a definite rejection.
+    for (const int status : {401, 403, 404, 405, 409, 418, 429, 500, 502, 503, 504}) {
+        EXPECT_EQ(submit(status, R"({"code":-1013,"msg":"Filter failure"})").outcome, SubmitOutcome::NetworkError) << "status " << status;
+    }
+    // HTTP 400 with a code that is not on the list, or that is not readable as the leading code, stays Ambiguous.
+    const std::string bodies[] = {
+        R"({"code":-2010,"msg":"Account has insufficient balance"})",
+        R"({"code":-1021,"msg":"Timestamp outside of the recvWindow"})",
+        R"({"code":-1003,"msg":"Too many requests"})",
+        R"({"code":-1112,"msg":"No orders on book for symbol"})",
+        R"({"msg":"Filter failure","code":-1013})",
+        R"({"code":"-1013","msg":"x"})",
+        R"({"msg":"{\"code\":-1013}"})",
+        R"( {"code":-1013})",
+        "<html>400 Bad Request</html>",
+        "",
+    };
+    for (const auto& body : bodies) {
+        EXPECT_EQ(submit(400, body).outcome, SubmitOutcome::NetworkError) << body;
+    }
 }
 
 TEST_F(BoundCredentialsFixture, SubmitOrderMalformedJsonIsNetworkError) {

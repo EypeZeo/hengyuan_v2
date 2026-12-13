@@ -861,8 +861,8 @@ result: NOT_RUN
 gate_result: BLOCKED
 baseline: 6cb56bd
 open: absent:native/include/hengyuan/binance_private_rest.hpp#-1007
-refs: test:native/tests/test_live_submit_orchestrator.cpp#SubmitTimeoutAmbiguous test:native/tests/test_live_submit_orchestrator.cpp#TimeoutPushesToReconcileRing test:native/tests/test_binance_private_rest.cpp#MalformedJsonIsNetworkError code:native/include/hengyuan/binance_private_rest.hpp#"Any non-2xx HTTP status collapses to SubmitOutcome::NetworkError"
-note: 任何非 2xx 与解析失败都折叠为 NetworkError，进入 Ambiguous 并推入对账环，不会重发——偏保守；代码里没有对 5xx 与 -1007 的显式区分，也没有“定向查询调度”的端到端测试。
+refs: test:native/tests/test_live_submit_orchestrator.cpp#SubmitTimeoutAmbiguous test:native/tests/test_live_submit_orchestrator.cpp#TimeoutPushesToReconcileRing test:native/tests/test_binance_private_rest.cpp#MalformedJsonIsNetworkError code:native/include/hengyuan/binance_private_rest.hpp#"Any non-2xx HTTP status is NetworkError"
+note: 任何非 2xx 与解析失败都折叠为 NetworkError，进入 Ambiguous 并推入对账环，不会重发——偏保守；唯一的例外是 HTTP 400 加 SUBMITPORT 规格 §4.4.1 白名单里的码（PR #382），那是确定的 Rejected，5xx 与 -1007 不在其内；代码里没有对 5xx 与 -1007 的显式区分，也没有“定向查询调度”的端到端测试。
 ```
 
 ```ledger
