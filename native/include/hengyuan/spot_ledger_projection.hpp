@@ -478,12 +478,18 @@ public:
         for (std::size_t i = 0; i < seed.fence_count; ++i) {
             const auto id = seed.fences[i].exchange_order_id;
             if (id <= 0 || seed.fences[i].retired_at_ms <= 0) return false;
-            for (std::size_t j = 0; j < i; ++j) {
-                if (seed.fences[j].exchange_order_id == id) return false;
-            }
             for (std::size_t j = 0; j < seed.order_count; ++j) {
                 if (seed.orders[j].exchange_order_id == id) return false;
             }
+        }
+        // A fence id may appear once. Sorted copy and an adjacent compare: n log n, where the pairwise scan this replaced was ~8.4 million compares (~9 ms)
+        // on a full table. 32 KB on the stack, no allocation.
+        if (seed.fence_count > 1) {
+            std::array<std::int64_t, kLedgerMaxFences> ids{};
+            for (std::size_t i = 0; i < seed.fence_count; ++i) ids[i] = seed.fences[i].exchange_order_id;
+            const auto last = ids.begin() + static_cast<std::ptrdiff_t>(seed.fence_count);
+            std::sort(ids.begin(), last);
+            if (std::adjacent_find(ids.begin(), last) != last) return false;
         }
         assets_ = seed.assets;
         order_count_ = seed.order_count;
