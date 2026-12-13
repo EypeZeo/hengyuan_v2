@@ -385,7 +385,8 @@ struct RawHttpAnswer {
 // What a POST /api/v3/order said when it did NOT come back HTTP 200: the status and the exchange's own error code, for display only. The
 // classification is untouched by it (spec §4.4: every one of these is NetworkError -> Ambiguous, and only the GET reconciliation decides); it
 // exists because that path used to drop everything, and the reason (a key without trading permission is 401 / -2015) was invisible. The message
-// text is deliberately not kept: it can carry the caller's own address (-2015 says "request ip: ..."). `exchange_code` 0 = no code found.
+// text is deliberately not kept: it can carry the caller's own address (-2015 says "request ip: ..."). `exchange_code` 0 = no code found. It plays
+// no part in the classification: classify_submit_http_failure() reads the captured body itself, strictly (spec §4.4.1).
 struct SubmitErrorDetail {
     std::uint16_t http_status{0};
     std::int32_t exchange_code{0};
@@ -400,6 +401,65 @@ struct HttpFailureCapture {
     std::size_t body_len{0};
     char body[kBodyCapacity]{};
 };
+
+// SUBMITPORT_REAL_IMPLEMENTATION_SPEC.md §4.4.1: the ONLY exchange error codes a POST /api/v3/order answer may be classified Rejected by, and only
+// together with HTTP 400 (§4.4). Every one is an input-validation answer: the order was refused before it could exist. The list is closed and is
+// the spec's, not a range: -2010 (it also answers a duplicate clientOrderId, where the order may already be live), -1021, -1003 and every code
+// the spec does not name are NOT here and stay NetworkError -> Ambiguous. Misclassifying one of these as Ambiguous costs a GET; the other way
+// round releases the in-flight slot of an order that may be resting, so this list is only ever shortened with the spec's own review.
+[[nodiscard]] constexpr bool is_pre_engine_rejection_code(std::int32_t code) noexcept {
+    switch (code) {
+        case -1013:  // filter failure (LOT_SIZE / PRICE_FILTER / MIN_NOTIONAL ...)
+        case -1100:  // illegal characters in a parameter
+        case -1101:  // too many parameters
+        case -1102:  // mandatory parameter missing or malformed
+        case -1103:  // unknown parameter
+        case -1104:  // not all sent parameters were read
+        case -1105:  // a parameter was empty
+        case -1106:  // a parameter was sent when not required
+        case -1111:  // precision beyond what the symbol allows
+        case -1116:  // invalid order type
+        case -1117:  // invalid side
+        case -1118:  // empty newClientOrderId
+        case -1121:  // invalid symbol
+            return true;
+        default:
+            return false;
+    }
+}
+
+// The exchange's error code, read STRICTLY: the body must start with {"code": (Binance's error documents are compact and put the code first), then a
+// plain integer of at most six digits without a leading zero or a '+', ended by ',' or '}'. Anything else -- a code after the message, whitespace
+// before it, a fraction, a nested or quoted code, an empty body, HTML -- gives 0, which is on no list. This is deliberately stricter than the display
+// reader sanitize_error() (which finds "code": anywhere): a classification must not be steerable by text inside the message.
+[[nodiscard]] constexpr std::int32_t leading_error_code(std::string_view body) noexcept {
+    constexpr std::string_view kPrefix = R"({"code":)";
+    if (body.size() < kPrefix.size() || body.substr(0, kPrefix.size()) != kPrefix) return 0;
+    std::size_t i = kPrefix.size();
+    bool negative = false;
+    if (i < body.size() && body[i] == '-') {
+        negative = true;
+        ++i;
+    }
+    const std::size_t first_digit = i;
+    std::int32_t value = 0;
+    while (i < body.size() && body[i] >= '0' && body[i] <= '9') {
+        if (i - first_digit >= 6) return 0;
+        value = value * 10 + static_cast<std::int32_t>(body[i] - '0');
+        ++i;
+    }
+    const std::size_t digits = i - first_digit;
+    if (digits == 0) return 0;
+    if (digits > 1 && body[first_digit] == '0') return 0;
+    if (i >= body.size() || (body[i] != ',' && body[i] != '}')) return 0;
+    return negative ? -value : value;
+}
+
+// §4.4 / §4.4.1 for an answer that was not HTTP 200: Rejected only for HTTP 400 carrying an allowlisted code; every other status and every other
+// code (401, 403, 404, 405, 409, 418, 429, 5xx, -2010, -1021, an unreadable body ...) is NetworkError, which the orchestrator routes to Ambiguous.
+[[nodiscard]] constexpr SubmitOutcome classify_submit_http_failure(std::uint16_t http_status, std::string_view body) noexcept {
+    return (http_status == 400 && is_pre_engine_rejection_code(leading_error_code(body))) ? SubmitOutcome::Rejected : SubmitOutcome::NetworkError;
+}
 
 // L4 §5: real Binance symbols are uppercase alphanumeric only (e.g. "BTCUSDT") -- rejecting
 // anything else here means build_exchange_info_target() never has to build a request target
@@ -2196,7 +2256,8 @@ private:
 public:
     // What the latest submit_order() call was answered when that answer was not HTTP 200 (zeros otherwise: an accepted order, a transport failure,
     // a call refused before anything was sent). DISPLAY ONLY -- the call's return value does not depend on it, and nothing may decide on it
-    // (SubmitErrorDetail). Read it on the thread that called submit_order(): it is not synchronised, like the rest of this client's per-call state.
+    // (SubmitErrorDetail): the Rejected classification below reads the captured body with leading_error_code(), not this field.
+    // Read it on the thread that called submit_order(): it is not synchronised, like the rest of this client's per-call state.
     [[nodiscard]] SubmitErrorDetail last_submit_error() const noexcept { return last_submit_error_; }
 
     // SUBMITPORT_REAL_IMPLEMENTATION_SPEC.md §2: signed, single attempt -- no internal retry
@@ -2215,15 +2276,12 @@ public:
     // format_ticks_to_decimal() (binance_decimal.hpp) -- the reverse of the parsing this file
     // already does everywhere else.
     //
-    // Any non-2xx HTTP status collapses to SubmitOutcome::NetworkError (routes into the
-    // orchestrator's existing Ambiguous handling; last_submit_error() keeps the status and the exchange's code for display) -- this batch deliberately does not
-    // implement spec §4.4.1's HTTP-400-error-code allowlist that would let some responses be
-    // classified as a definite Rejected directly from the POST response: misclassifying a
-    // genuine Rejected as Ambiguous only costs one extra (already fully working) GET
-    // /api/v3/order round trip before query_order() correctly resolves it to Rejected; the
-    // reverse mistake -- misclassifying an ambiguous response as a confident Rejected -- is
-    // the one that actually risks a wrong conclusion, so this batch never attempts that
-    // classification at all.
+    // Any non-2xx HTTP status is NetworkError (routes into the orchestrator's existing Ambiguous handling; last_submit_error() keeps the status
+    // and the exchange's code for display) EXCEPT HTTP 400 whose body starts with an error code on spec §4.4.1's closed allowlist
+    // (is_pre_engine_rejection_code), which is a definite Rejected: the order was refused by input validation before it could exist, so the
+    // orchestrator releases its in-flight slot. The reverse mistake -- an ambiguous answer taken for a Rejected -- is the one that risks a wrong
+    // conclusion (a resting order left untracked), so the code is read strictly (leading_error_code) and anything not positively on the list,
+    // including -2010 and -1021, stays Ambiguous: a misclassified Rejected only costs one GET /api/v3/order before query_order() resolves it.
     // No-cfg overload -- Batch H, H2 (see sync_clock()'s own overload comment above and
     // query_order()'s: submit_order_adapter() below is the intended real caller, and
     // SubmitPort::SubmitFn's fixed C-ABI signature has no PrivateRestConfig parameter
@@ -2324,6 +2382,10 @@ public:
                     last_submit_error_.http_status = failure.http_status;
                     last_submit_error_.exchange_code =
                         sanitize_error(failure.http_status, std::string_view(failure.body, failure.body_len)).binance_code;
+                    const std::string_view answer(failure.body, failure.body_len);
+                    if (classify_submit_http_failure(failure.http_status, answer) == SubmitOutcome::Rejected) {
+                        return {SubmitOutcome::Rejected, 0, leading_error_code(answer)};
+                    }
                 }
                 return {SubmitOutcome::NetworkError, 0, -1};
             }
