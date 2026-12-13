@@ -626,6 +626,33 @@ TEST(SpotLedgerProjectionSeed, ExportDropsFencesAtOrBeyondTheRetentionAndRefuses
     EXPECT_EQ(out.fence_count, 0u) << "a refused export writes nothing";
 }
 
+TEST(SpotLedgerProjectionSeed, ADuplicateFenceIsRefusedWhereverTheTwoCopiesSitInAFullTable) {
+    hy::SpotLedgerProjection::ProjectionSeed base{};
+    for (std::size_t i = 0; i < hy::kLedgerMaxFences; ++i) base.fences[i] = {static_cast<std::int64_t>(i + 1), 1'000};
+    base.fence_count = hy::kLedgerMaxFences;
+    {
+        hy::SpotLedgerProjection projection;
+        EXPECT_TRUE(projection.load_seed(base)) << "a full table of distinct ids loads";
+    }
+    const std::size_t last = hy::kLedgerMaxFences - 1;
+    const std::size_t pairs[][2] = {{0, last}, {0, 1}, {last - 1, last}, {17, 2'049}, {2'048, 2'049}};
+    for (const auto& pair : pairs) {
+        auto seed = base;
+        seed.fences[pair[1]].exchange_order_id = seed.fences[pair[0]].exchange_order_id;
+        hy::SpotLedgerProjection projection;
+        EXPECT_FALSE(projection.load_seed(seed)) << "slots " << pair[0] << " and " << pair[1];
+        EXPECT_EQ(projection.fence_count(), 0u) << "a refused seed changes nothing";
+    }
+    // Unsorted input is fine, and a table of two is checked as well.
+    hy::SpotLedgerProjection::ProjectionSeed small{};
+    small.fences[0] = {50, 1'000};
+    small.fences[1] = {7, 1'000};
+    small.fence_count = 2;
+    EXPECT_TRUE(hy::SpotLedgerProjection{}.load_seed(small));
+    small.fences[1].exchange_order_id = 50;
+    EXPECT_FALSE(hy::SpotLedgerProjection{}.load_seed(small));
+}
+
 TEST(SpotLedgerProjectionSeed, ARefusedExportLeavesAPopulatedSeedAsItWasAndAFullTableStillTakesALiveOrder) {
     hy::SpotLedgerProjection::ProjectionSeed seed{};
     for (std::size_t i = 0; i < hy::kLedgerMaxFences; ++i) seed.fences[i] = {static_cast<std::int64_t>(i + 1), 1'000'000};
