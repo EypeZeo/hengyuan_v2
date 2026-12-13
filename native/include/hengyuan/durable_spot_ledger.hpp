@@ -49,10 +49,10 @@ inline constexpr std::size_t kSpotLedgerOpeningSize = 8 + 1 + 1 + 1 + 1 + 8 + 8 
 // An epoch seed is the carry-forward record that starts epoch N+1 (see rotate_epoch). Its MAC is also the genesis of the new epoch's frame chain,
 // so a WAL cannot be moved from one epoch to another.
 inline constexpr char kSpotLedgerSeedMagic[] = "HYLSED01";
-inline constexpr std::uint64_t kLedgerMaxEpochs = 1024;
+inline constexpr std::uint64_t kLedgerMaxEpochs = 1024;  // ~3000 events per epoch at the rotation threshold: ~3 million events, then a fresh store directory
 inline constexpr std::size_t kSpotLedgerSeedAssetSlot = kLedgerAssetNameLen + sizeof(std::int64_t);
 inline constexpr std::size_t kSpotLedgerSeedOrderSlot = 8 + 4 + sizeof(ClientOrderId::id) + 8 + 8;
-inline constexpr std::size_t kSpotLedgerSeedFenceSlot = 8 + 8;
+inline constexpr std::size_t kSpotLedgerSeedFenceSlot = 8 + 8;  // all kLedgerMaxFences slots are written, used or not: the file has a fixed size
 // magic, version (2: fence slots carry the retirement time), environment, order count, reserved, fence count (2), reserved (2), account, store uuid (2),
 // epoch, previous sequence, previous state hash, previous WAL MAC, asset slots, order slots, fence slots (order id, retired-at ms), key id, MAC
 inline constexpr std::size_t kSpotLedgerSeedSize = 8 + 1 + 1 + 1 + 1 + 2 + 2 + 8 + 8 + 8 + 8 + 8 + 8 + kMacLen +
@@ -500,9 +500,10 @@ private:
         const auto* p = raw.data();
         if (std::memcmp(p, kSpotLedgerSeedMagic, sizeof(kSpotLedgerSeedMagic) - 1) != 0) return OpeningReadResult::Corrupt;
         p += sizeof(kSpotLedgerSeedMagic) - 1;
-        SeedRecord candidate{};
         const auto version = detail::read_u8(p);
         const auto environment = detail::read_u8(p);
+        // Decoded in place: a seed is ~64 KB and a second copy would sit on the stack. `record` is only meaningful when this returns Ok.
+        SeedRecord& candidate = record;
         candidate.projection.order_count = detail::read_u8(p);
         const auto reserved_a = detail::read_u8(p);
         const auto fences_lo = detail::read_u8(p);
@@ -544,7 +545,6 @@ private:
         detail::read_bytes(p, stored.data(), stored.size());
         if (!crypto::constant_time_equal(expected, stored)) return OpeningReadResult::Corrupt;
         candidate.mac = stored;
-        record = candidate;
         return OpeningReadResult::Ok;
     }
 
