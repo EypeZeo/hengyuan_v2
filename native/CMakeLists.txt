@@ -487,6 +487,11 @@ if(HY_BUILD_TESTS)
     hengyuan_set_warnings(test_spot_ledger_reconcile_gate)
     gtest_discover_tests(test_spot_ledger_reconcile_gate)
 
+    add_executable(test_user_data_hold_relay tests/test_user_data_hold_relay.cpp)
+    target_link_libraries(test_user_data_hold_relay PRIVATE hengyuan_core GTest::gtest_main)
+    hengyuan_set_warnings(test_user_data_hold_relay)
+    gtest_discover_tests(test_user_data_hold_relay)
+
     add_executable(test_risk_gate tests/test_risk_gate.cpp)
     target_link_libraries(test_risk_gate PRIVATE hengyuan_core GTest::gtest_main)
     hengyuan_set_warnings(test_risk_gate)
@@ -972,6 +977,11 @@ if(HY_BUILD_TESTS)
     target_link_libraries(test_submit_reservation PRIVATE hengyuan_core GTest::gtest_main)
     hengyuan_set_warnings(test_submit_reservation)
     gtest_discover_tests(test_submit_reservation)
+
+    add_executable(test_user_data_hold_relay_concurrency tests/test_user_data_hold_relay_concurrency.cpp)
+    target_link_libraries(test_user_data_hold_relay_concurrency PRIVATE hengyuan_core GTest::gtest_main Threads::Threads)
+    hengyuan_set_warnings(test_user_data_hold_relay_concurrency)
+    gtest_discover_tests(test_user_data_hold_relay_concurrency PROPERTIES LABELS concurrency)
 
     add_executable(test_submit_authority_concurrency tests/test_submit_authority_concurrency.cpp)
     target_link_libraries(test_submit_authority_concurrency PRIVATE hengyuan_core GTest::gtest_main Threads::Threads)

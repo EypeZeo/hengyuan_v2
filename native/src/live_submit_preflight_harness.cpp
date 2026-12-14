@@ -91,6 +91,7 @@
 #include <hengyuan/durable_kill_switch.hpp>
 #include <hengyuan/spot_ledger_feeder.hpp>
 #include <hengyuan/spot_ledger_order_side_probe.hpp>
+#include <hengyuan/user_data_hold_relay.hpp>
 #include <hengyuan/spot_ledger_reconcile_gate.hpp>
 #include <hengyuan/spot_ledger_session_rotation.hpp>
 #include <hengyuan/spot_ledger_startup_rotation.hpp>
@@ -317,6 +318,22 @@ void remove_durable_audit_files(const std::string& base_path) {
                                ".ledger.opening", ".ledger.opening.tmp", ".ledger.opening.log", ".ledger.opening.lock"}) {
         std::remove((base_path + suffix).c_str());
     }
+}
+
+// An environment variable's text, or nothing when it is not set (set but empty is "set": the caller decides what that means).
+std::optional<std::string> environment_text(const char* name) {
+#if defined(_WIN32)
+    char* value = nullptr;
+    std::size_t length = 0;
+    if (_dupenv_s(&value, &length, name) != 0 || value == nullptr) return std::nullopt;
+    std::string text(value);
+    std::free(value);
+    return text;
+#else
+    const char* value = std::getenv(name);
+    if (value == nullptr) return std::nullopt;
+    return std::string(value);
+#endif
 }
 
 // The opt-in spot ledger (HY_SPOT_LEDGER=1): a durable LEDGER-01 store beside the audit log, fed from every execution report. Off by default.
@@ -1011,6 +1028,18 @@ int main(int argc, char* argv[]) {
         return 1;
     }
     const auto environment = persistent_options ? persistent_options->environment : StoreEnvironment::Testnet;
+    // LEDGER-01 verification aid (user_data_hold_relay.hpp), decided before anything is opened: a Testnet scope run only, never read as "off" when malformed.
+    const std::optional<std::string> user_data_hold_text = environment_text("HY_TESTNET_USER_DATA_HOLD");
+    const UserDataHoldDecision user_data_hold_decision = decide_user_data_hold(
+        user_data_hold_text.has_value(), user_data_hold_text.value_or(std::string{}), scope_run && environment == StoreEnvironment::Testnet);
+    if (user_data_hold_decision.request == UserDataHoldRequest::RefusedWrongRun) {
+        std::fputs("FATAL: HY_TESTNET_USER_DATA_HOLD delays the user-data stream on purpose and is only for a Testnet --scope-run; refusing to start.\n", stderr);
+        return 2;
+    }
+    if (user_data_hold_decision.request == UserDataHoldRequest::RefusedMalformed) {
+        std::fputs("FATAL: HY_TESTNET_USER_DATA_HOLD must be <period>:<hold_ms>, e.g. 4:5000 (every 4th fill delays the stream by 5000 ms); refusing to start.\n", stderr);
+        return 2;
+    }
     const std::string spec_path = scope_run ? argv[9] : argv[1];
     int preflight_duration = trade_preflight && argc >= 3 ? std::atoi(argv[2]) : 60;
     if (preflight_duration <= 0) preflight_duration = 60;
@@ -1276,6 +1305,17 @@ int main(int argc, char* argv[]) {
     // The ring every generation's session fills and the pipeline's hot tick drains, and the parser memory all
     // generations share (allocated once, here).
     UserDataWsEventRing user_data_events;
+    // LEDGER-01 verification aid, off unless HY_TESTNET_USER_DATA_HOLD is set (user_data_hold_relay.hpp): the sessions keep filling `user_data_events`, a relay
+    // forwards it late into `held_user_data_events`, and the pipeline drains that one. Off, there is one ring and no relay, exactly as before.
+    std::optional<UserDataWsEventRing> held_user_data_events;
+    std::optional<UserDataHoldRelay> user_data_hold;
+    if (user_data_hold_decision.request == UserDataHoldRequest::Active) {
+        held_user_data_events.emplace();
+        user_data_hold.emplace(user_data_events, *held_user_data_events, user_data_hold_decision.config);
+        std::printf("user_data_hold: ACTIVE (verification aid) every %u fill(s) the stream is held for %" PRId64 " ms\n",
+                    static_cast<unsigned>(user_data_hold_decision.config.period), user_data_hold_decision.config.hold_ms);
+    }
+    UserDataWsEventRing& pipeline_user_data_events = held_user_data_events ? *held_user_data_events : user_data_events;
     std::unique_ptr<WsApiCodec> ws_codec;
     try {
         ws_codec = std::make_unique<WsApiCodec>();
@@ -1415,7 +1455,7 @@ int main(int argc, char* argv[]) {
     // Everything below is the process's and outlives it. The pipeline creates no thread and opens no connection by
     // itself: the supervisor connects on hot_tick(), through ws_factory, on this thread.
     PipelineParts parts{*durable_audit_sink, durable_audit_path, *store.keys, make_durable_order_audit_port(*durable_audit_sink),
-                        audit, kill_switch, position_truth, in_flight, fill_context, user_data_events,
+                        audit, kill_switch, position_truth, in_flight, fill_context, pipeline_user_data_events,
                         client.clock_publisher(), &rate_limiter};
     parts.query_port = QueryPort{&query_order_adapter, &client};
     parts.account_port = account_fetcher.port();
@@ -1640,6 +1680,7 @@ int main(int argc, char* argv[]) {
         return result.gate;
     };
 
+    bool user_data_hold_reported = false;
     while (!g_stop.load()) {
         const std::int64_t now_ms = get_now_ms();
         // The private stream's clock: milliseconds of the steady clock since ITS epoch -- what the sessions stamp
@@ -1666,6 +1707,15 @@ int main(int argc, char* argv[]) {
         // (a new generation is signed and started here), applies the account update, advances startup recovery and
         // drains the rings. Then the reconcile half: the periodic account fetch, and poll_once() with the sweep.
         const std::int64_t wall_now_ms = reconcile_wall_now_ms();
+        if (user_data_hold) {
+            user_data_hold->pump(steady_ms);
+            if (user_data_hold->holding() != user_data_hold_reported) {
+                user_data_hold_reported = user_data_hold->holding();
+                std::printf("user_data_hold: %s holds=%" PRIu64 " fills_seen=%" PRIu64 " early_releases=%" PRIu64 " pending=%zu steady_ms=%" PRId64 "\n",
+                            user_data_hold_reported ? "HOLDING" : "released", user_data_hold->holds_started(), user_data_hold->fills_seen(),
+                            user_data_hold->early_releases(), user_data_hold->pending(), steady_ms);
+            }
+        }
         private_pipeline->hot_tick(steady_ms, wall_now_ms);
         if (spot_ledger_store && !record_spot_ledger_opening(
                                     *spot_ledger_store,
@@ -1841,6 +1891,11 @@ int main(int argc, char* argv[]) {
     // One last hot pass on this thread, with no session left that could push anything: whatever the stream delivered while
     // it was stopping is drained (and made durable, or refused) before the report. No reconcile pass: it would start a REST
     // round trip nobody waits for.
+    if (user_data_hold) {
+        user_data_hold->release_all();  // what the relay still holds is late, not lost: it goes on before the last pass
+        user_data_hold->pump(PrivateSession::steady_now_ms());
+        user_data_hold->release_all();
+    }
     private_pipeline->hot_tick(PrivateSession::steady_now_ms(), reconcile_wall_now_ms());
     fill_context.set_track_tap();
 
