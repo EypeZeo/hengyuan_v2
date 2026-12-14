@@ -1,0 +1,71 @@
+# LEDGER-01 崩溃恢复 × 随机事件序列：性质测试进度
+
+目标：为 durable spot ledger 及其周边写一套"崩溃恢复 × 随机事件序列"的性质测试矩阵，并跑到零违例。全程离线、确定性，不使用任何凭据、不连交易所。
+本文件随每个 PR 更新；上下文被压缩后先读它再继续。
+
+## 里程碑
+
+| 里程碑 | 内容 | 状态 | PR |
+|---|---|---|---|
+| M1 | 参考模型 + 事件生成器 + 单次崩溃矩阵（8 个崩溃状态 × 6 种写操作），不变量 I1 I2 I3 | 进行中 | 待填 |
+| M2 | 随机序列 + 多次崩溃 + recover() 幂等 + 浸泡入口 | 未开始 | |
+| M3 | 纪元切换（会话内与启动时）与崩溃的组合，不变量 I4 | 未开始 | |
+| M4 | feeder 与 gate 层（经 drain_user_data_events 的真实 drain 路径），不变量 I5 I6 | 未开始 | |
+| M5 | 浸泡：address / none / thread 层，累计不少于 1,000,000 条随机序列，零违例 | 未开始 | |
+
+## 不变量清单与依据
+
+只列规格或代码已经明确保证的行为；没有依据的不写，写进"待 Owner 决定"。
+
+| 编号 | 不变量 | 依据 | 状态 |
+|---|---|---|---|
+| I1 | 任意崩溃点之后 recover()，每个资产的余额、已入账订单的累计进度、事件数、WAL 序号都等于模型认定的"已持久"集合；连续两次 recover() 结果相同；epoch 0 的 `state_hash()` 等于对同一批事件做纯重放得到的值 | `durable_spot_ledger.hpp` 文件头（检查点只有在重放到其序号能复现状态哈希时才被接受；撕裂的尾部在投影前丢弃）；`recover()` | M1 已测 |
+| I2 | 同一笔成交再投递是空操作（AlreadyApplied）；累计量缺口、同 trade id 内容冲突、已关闭订单的再投递一律拒绝（Rejected），从不入账第二次 | `spot_ledger_projection.hpp` 文件头（"Replaying the same event is a no-op; reusing a trade id with different content is a conflict. Missing earlier fills and late out-of-order fills fail closed."）；`check()`；`RetiredOrder` 的围栏语义 | M1 已测 |
+| I3 | 崩溃点 BeforeWalAppend 之后该成交不存在；其后四个崩溃点（帧已 fsync）之后该成交存在且仅一次；WAL 序号与事件数一致、无空洞；恢复后能接收下一笔成交 | `append_execution()` 的执行顺序（先 fsync 帧，其后才有 take_crash）；`test_spot_ledger_projection.cpp: EveryPostWriteCrashPointReplaysExactlyOnce` 的单点版本 | M1 已测（逐点精确断言） |
+| I4 | 纪元切换：BeforeSeedCommit 崩溃后恢复的是完整的旧纪元；AfterSeedCommit 崩溃后恢复的是新纪元，余额跨纪元守恒，活跃订单保留进度，其余订单被围栏 | `rotate_epoch()` 注释（提交点是下一纪元种子的原子写；其后失败由 recover() 完成切换） | M1 测单次；M3 测组合 |
+| I5 | feeder：未确认或被拒绝的成交让 healthy() 或 clean() 为 false 并被计数，不静默吞掉 | 待 M4 阅读 `spot_ledger_feeder.hpp` 后逐条写依据 | 未测 |
+| I6 | reconcile gate：账本与快照有差异时不是 Verified；账本从不被快照或订单数据改写 | `spot_ledger_reconcile_gate.hpp` 文件头 | 未测 |
+
+## 崩溃点 × 写操作矩阵（M1）
+
+格内：**R** = 该操作会走到这个崩溃点（预期 CrashInjected，恢复后核对模型）；**U** = 走不到（预期操作与无崩溃时完全一样，装着的崩溃点不得改变它）。
+
+| 崩溃点 \ 操作 | append 新订单 | append 已有订单的后续成交 | 再投递 | 缺口/冲突被拒 | 记录开户快照 | rotate_epoch |
+|---|---|---|---|---|---|---|
+| None（对照） | 无崩溃 | 无崩溃 | 无崩溃 | 无崩溃 | 无崩溃 | 无崩溃 |
+| BeforeWalAppend | R | R | U | U | U | U |
+| AfterWalAppendBeforeTip | R | R | U | U | U | U |
+| AfterWalTipBeforeProjection | R | R | U | U | U | U |
+| AfterProjectionBeforeCheckpoint | R | R | U | U | U | U |
+| AfterCheckpoint | R | R | U | U | U | U |
+| BeforeSeedCommit | U | U | U | U | U | R |
+| AfterSeedCommit | U | U | U | U | U | R |
+
+每个格子在种子生成的历史之上运行：1 到 12 笔成交，最多 10 个订单，三个品种（三种量/价/计价精度，其中两个依赖精确换算），手续费分别为无、BNB、基础资产、计价资产。每个格子之后做：崩溃（或不崩溃）→ 丢弃 store → 新 store 恢复 → 与模型逐项核对 → 再恢复一次 → 再投递崩溃的那笔、再投递三笔旧报告、再来一笔新成交 → 重启核对。
+
+## 已知局限（没有覆盖，原因）
+
+- `WriteUnconfirmed`（fsync 或写失败）路径：需要可注入故障的文件层，目前代码里没有；不自己发明。
+- 磁盘文件被篡改（MAC、检查点哈希）：属于篡改检测，不是崩溃恢复；`test_spot_ledger_epoch.cpp` 和 `test_spot_ledger_projection.cpp` 已有单点用例。
+- 撕裂的尾部在 M2 加入（在 WAL 末帧中间截断，等价于 fsync 中途崩溃）。
+
+## 发现
+
+M1 暂无。
+
+## 浸泡结果
+
+尚未开始（M5）。
+
+## 待 Owner 决定
+
+暂无。
+
+## 复现方法
+
+测试失败时会打印 `seed=… point=… op=…` 和每一步的结果。`HY_PROP_SEEDS`（每个格子的种子数，默认 3）与 `HY_PROP_SEED_BASE`（起始种子，默认 0）放大规模；CI 只跑默认值。
+
+```powershell
+$env:HY_PROP_SEEDS = "200"; $env:HY_PROP_SEED_BASE = "0"
+ctest -C Release -R LedgerPropertyTest --output-on-failure
+```
