@@ -441,6 +441,11 @@ if(HY_BUILD_TESTS)
     hengyuan_set_warnings(test_spot_ledger_projection)
     gtest_discover_tests(test_spot_ledger_projection)
 
+    add_executable(test_spot_ledger_validation tests/test_spot_ledger_validation.cpp)
+    target_link_libraries(test_spot_ledger_validation PRIVATE hengyuan_core GTest::gtest_main)
+    hengyuan_set_warnings(test_spot_ledger_validation)
+    gtest_discover_tests(test_spot_ledger_validation)
+
     add_executable(test_spot_ledger_reconciler tests/test_spot_ledger_reconciler.cpp)
     target_link_libraries(test_spot_ledger_reconciler PRIVATE hengyuan_core GTest::gtest_main)
     hengyuan_set_warnings(test_spot_ledger_reconciler)

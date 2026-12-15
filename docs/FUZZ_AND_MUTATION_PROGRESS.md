@@ -11,7 +11,7 @@
 | F2 | leading_error_code、用户数据成交转换、WS API codec 三个目标 | 已合并（2026-12-15，与 F1 同一个 PR） | [#386](https://github.com/EypeZeo/hengyuan_v2/pull/386) |
 | F3 | 在远程验证机上长跑（address 档），语料与结果入库 | 未开始 | |
 | C1 | tools/mutation_sweep.py + mutation_targets.json + 自测 | 已提交，等 CI 与合并 | [#387](https://github.com/EypeZeo/hengyuan_v2/pull/387) |
-| C2 | 清扫 spot_ledger_projection、durable_spot_ledger、spot_ledger_feeder、spot_ledger_reconcile_gate | 未开始 | |
+| C2 | 清扫 spot_ledger_projection、durable_spot_ledger、spot_ledger_feeder、spot_ledger_reconcile_gate | 进行中（projection 完成） | |
 | C3 | 清扫 binance_private_rest 相关头、order_tracker | 未开始 | |
 
 ## fuzz 基础设施（F1）
@@ -73,7 +73,20 @@ F1 暂无。
 
 ## 变异清扫结果
 
-C2 尚未完成。
+C2 进行中。
+
+### spot_ledger_projection（已完成）
+
+200 个变异：179 被杀、2 超时（变异使测试挂起，按被检出计）、5 无法编译、14 存活且全部有书面理由、0 未决。第一轮清扫存活 74 个，新增 `native/tests/test_spot_ledger_validation.cpp`（18 个用例）后存活降到 14：
+
+- 事件校验逐字段的两侧边界（时间、trade id、订单 id、side、四个 scale 的 18/19、价格与数量与报价的正负和累计关系、手续费为零时的 scale 与资产、coid/symbol/资产名的字符表与长度、单字符资产名）。
+- `ledger_rescale_exact`（缩放溢出的最后一个可行值与第一个不可行值、两个方向、不整除一律拒绝、scale 18/19）、`ledger_checked_add`。
+- `check()` 干跑：买卖两侧、base/quote/手续费三条腿各自溢出时返回 ArithmeticOverflow，状态哈希不变（durable store 在写帧之前调用它）。
+- 订单与 coid 绑定、订单表（kLedgerMaxOrders）与事件日志（kLedgerMaxEvents）满载时的 CapacityExceeded、资产表满载时只数新资产（含手续费资产与 base 或 quote 相同的情形）。
+- 种子：`export_seed` 的时钟与保留期边界、`load_seed` 的每一条拒绝规则与上限、`has_order`/`is_fenced`。
+- 事件哈希、状态哈希（含两个围栏）的黄金值：这两个哈希写进 WAL 帧与检查点，改动必须是有意的格式变更。
+
+存活的 14 个：等价变异 10 个，不可达的防御代码 3 个（见 `docs/MUTATION_SWEEP.md` 登记表），1 个只在越界读（未定义行为）时才有可观察差别。
 
 ## 待 Owner 决定
 
