@@ -135,7 +135,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
 
     const hy::SpotLedgerProjection& ledger = use_prior ? fixture.with_prior : fixture.empty;
     hy::CanonicalSpotExecution out{};
-    std::memset(&out, 0xA5, sizeof(out));
+    std::memset(static_cast<void*>(&out), 0xA5, sizeof(out));  // a poison pattern: the struct is plain data, the cast says so to GCC
     hy::CanonicalSpotExecution before = out;
     const hy::SpotFeedResult result = hy::convert_user_data_fill(ev, order_known ? &order : nullptr, std::span<const hy::SpotSymbolIdentity>(fixture.symbols), ledger, out);
 
