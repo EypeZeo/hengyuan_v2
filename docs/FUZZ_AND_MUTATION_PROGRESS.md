@@ -7,8 +7,8 @@
 
 | 里程碑 | 内容 | 状态 | PR |
 |---|---|---|---|
-| F1 | fuzz 驱动 + decimal、durable frame 两个目标 + 重放 ctest + 语料 | 已提交，等 CI 与合并 | FUZZ_PR |
-| F2 | leading_error_code、用户数据事件解析、WS API codec 三个目标 | 未开始 | |
+| F1 | fuzz 驱动 + decimal、durable frame 两个目标 + 重放 ctest + 语料 | 已提交，等 CI 与合并（与 F2 同一个 PR） | FUZZ_PR |
+| F2 | leading_error_code、用户数据成交转换、WS API codec 三个目标 | 已提交，等 CI 与合并（与 F1 同一个 PR） | FUZZ_PR |
 | F3 | 在远程验证机上长跑（address 档），语料与结果入库 | 未开始 | |
 | C1 | tools/mutation_sweep.py + mutation_targets.json + 自测 | 未开始 | |
 | C2 | 清扫 spot_ledger_projection、durable_spot_ledger、spot_ledger_feeder、spot_ledger_reconcile_gate | 未开始 | |
@@ -36,9 +36,9 @@ native/build-fuzz/hyfuzz_decimal --seconds=600 --max-len=300 --out=/tmp/new_corp
 |---|---|---|---|
 | decimal | `binance_decimal.hpp`：`parse_decimal_to_ticks_with_scale`、`parse_balance_decimal_to_ticks`、`format_ticks_to_decimal` | 与独立实现的精确换算逐位一致（按数字串比较，与 INT64_MAX 的数字串对比判溢出）；格式化再解析得到同一个值；scale 8 时两个解析器一致 | F1 |
 | durable_frame | `durable_frame_codec.hpp`：`decode_order_event_frame`、`peek_frame_key_id`、`encode_order_event_frame`、`decode_audit_record`（经前者） | 状态值在六个之内、帧大小为 0 或固定值；peek 与解码的 key id 一致；把 MAC 修复后再解码（走到 MAC 之后的部分）；Ok 帧的枚举值都在文档化的范围内；Ok 帧重新编码后解出同一内容；有效帧任意一位翻转或截短都不被接受 | F1 |
-| leading_error_code | `binance_private_rest.hpp:leading_error_code` | 与朴素参照一致 | F2 |
-| 用户数据事件解析 | `binance_user_data_event.hpp` | 待 F2 阅读后写明 | F2 |
-| WS API codec | `binance_ws_api_codec.hpp:WsApiCodec::parse` | 待 F2 阅读后写明 | F2 |
+| leading_error_code | `binance_private_rest.hpp:leading_error_code`、`classify_submit_http_failure`、`is_pre_engine_rejection_code` | 输入前两字节是 HTTP 状态、其余是响应体。与按文档语法手写的参照逐值一致（`{"code":` 之后可选负号、至多六位数字、无前导零、以 `,` 或 `}` 结束，否则 0）；提交应答只有在 HTTP 400 且错误码属于规格点名的 13 个（-1013、-1100..-1106、-1111、-1116、-1117、-1118、-1121）时才是 Rejected，这个清单在目标里重写了一遍，生产清单改了而规格没改会让目标失败 | F2 |
+| user_data_feed | `spot_ledger_feed.hpp:convert_user_data_fill`（用户数据流的成交事件转为账本记录；这是 `binance_user_data_event.hpp` 里"解析"之后真正吃外部文本的一层，解析本身已由 WS codec 目标覆盖） | 12 字节头 + 六段文本字段；`out` 只在 Converted 时写（其余结果下逐字节不变）；拒绝的先后次序（NotAFill、UnknownOrder、UnknownSymbol、SideMismatch、BadNumber）；QuoteRegression 仅当累计成交额低于账本已持有值；Converted 的记录的价格、数量、累计量与文本按独立实现换算一致，手续费资产与数值按规则落位，通过 `valid_canonical_execution`；同一事件对同一账本转换两次结果相同 | F2 |
+| ws_api_codec | `binance_ws_api_codec.hpp:WsApiCodec::parse` | 超过 `kWsApiMaxMessageBytes` 的帧恰好是 FrameTooLarge；失败时 `out` 保持空（kind Unknown）；Ok 的响应状态在 100..599、订阅列表不超过上限；Ok 的 executionReport 客户端订单号 1..36 位且字符集合法、累计成交量非空（否则必须是 ExecutionReportIncomplete）；所有文本字段在缓冲内以 NUL 结尾；解析器可复用：同一帧中间夹一个无关帧再解析，结果逐字段相同 | F2 |
 
 ### 观察（不是缺陷结论）
 
@@ -46,12 +46,15 @@ native/build-fuzz/hyfuzz_decimal --seconds=600 --max-len=300 --out=/tmp/new_corp
 - `decode_order_event_frame` 对任何合法的 `DurableRecordType` 都返回 Ok，不要求是 OrderEvent；编码只会写 OrderEvent。调用方（recovery_scan）负责按类型分派。断言里没有要求两者一致。
 - 解码会就地把 `client_order_id` 与 `detail_msg` 的末字节置 0，而原 MAC 覆盖的是未置 0 的线上字节；所以"解码后重新编码"得到的 MAC 与原帧可以不同，断言比较内容而不是 MAC。
 
-## F1 验证记录
+## F1 与 F2 验证记录
 
 - MSVC /W4 /WX 零警告；`ctest -R fuzz_replay` 2/2 通过；对 decimal 做了 200 万次、对 frame 做了 300 万次盲变异（无覆盖）无违例。
 - WSL2（GCC 14.2，Ninja）：`none` 与 `address`（ASan+UBSan）两档重放通过；`address` 加覆盖各 60 秒冒烟：decimal 83.5 万次执行、覆盖 261 条边；durable_frame 49.8 万次执行、覆盖 280 条边；无违例、无 sanitizer 报告。
 - 对 fuzz 目标自身的变异自检（改被测头文件，目标重放必须失败）：decimal 4 个（多保留一位小数、多接受一个非零超出位、溢出界限差一、balance 接受第九位）、frame 8 个（不校验 MAC、不校验载荷长度、短帧当完整帧、时间类型范围放宽、方向范围放宽、订单号末字节不置 0、消息末字节不置 0、payload 前置检查），共 12 个，全部使重放失败。
-- `tools/closure_ledger_check.py` findings 0。
+- F2：五个目标的重放全部通过（MSVC）。F2 的三个目标另做了盲变异（MSVC，无覆盖）各 200 万到 300 万次，无违例。对 F2 目标的变异自检 16 个（leading_error_code 5：接受七位数字、接受前导零、逗号不再结束、-2010 进名单、任何 4xx 都算拒绝；ws_api_codec 6：状态上界放宽、不完整报告被采用、客户端订单号允许空格、文本可以占满缓冲、帧大小界限差一、订阅列表不限；user_data_feed 5：side 不符被忽略、trade id 0 不算成交、成交额相等算回退、手续费解析被忽略、成交额按数量精度解析），首轮有 3 个存活（文本占满缓冲、trade id 0、成交额相等），原因是目标的断言太弱；加强了拒绝次序、QuoteRegression 条件、side 冲突和手续费的断言并补了边界种子后全部被捕获。
+- 远程验证机（GCC，g++-14，Ninja）：`none` 与 `asan-lean`（ASan+UBSan）两档，五个目标的重放各 5/5 通过。第一次 `none` 构建被 `-Wclass-memaccess` 拦下（`fuzz_user_data_feed.cpp` 对平凡数据结构做 memset，MSVC 不报，已改成显式 `void*`）；第一次 `asan-lean` 被 UBSan 抓到目标自己的 `put()` 把空 `string_view` 的空指针传给 memcpy（目标的问题，不是被测代码），已修。
+- 偏差，如实记录：本机 WSL2 在这个任务里连续两次失败（构建进程消失，随后 `CreateInstance/HCS` 错误），按规则改用远程验证机，并且没有跑 `wsl_verify.sh all`（含 TSan 与两个负对照）：这些目标是单线程纯函数，没有共享状态，TSan 档对它们没有信息量；完整矩阵由 PR 上的 CI 跑。
+- F2 目标的"带覆盖的 ASan+UBSan 冒烟"（`HY_FUZZ_COVERAGE=ON`）留给 F3 在远程验证机上做，因为 WSL2 不可用。
 
 ## 发现
 
