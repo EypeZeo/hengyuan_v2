@@ -61,6 +61,7 @@ struct Fixture {
 template <std::size_t N>
 void put(char (&buffer)[N], std::string_view text) {
     std::memset(buffer, 0, N);
+    if (text.empty()) return;  // an empty view may carry a null pointer, which memcpy must never see
     std::memcpy(buffer, text.data(), text.size() < N ? text.size() : N);  // 24 or more bytes: full, unterminated
 }
 
