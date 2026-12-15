@@ -10,7 +10,7 @@
 | M1 | 参考模型 + 事件生成器 + 单次崩溃矩阵（8 个崩溃状态 × 6 种写操作），不变量 I1 I2 I3 | 已合并（2026-12-14） | [#383](https://github.com/EypeZeo/hengyuan_v2/pull/383) |
 | M2 | 随机序列 + 多次崩溃 + 撕裂尾部 + recover() 幂等 + 浸泡入口 | 已合并（2026-12-15） | [#384](https://github.com/EypeZeo/hengyuan_v2/pull/384) |
 | M3 | 纪元切换（会话内与启动时）与崩溃的组合，不变量 I4 | 已合并（2026-12-15） | [#385](https://github.com/EypeZeo/hengyuan_v2/pull/385) |
-| M4 | feeder 与 gate 层（经 drain_user_data_events 的真实 drain 路径），不变量 I5 I6 | 已提交，等 CI 与合并 | M4_PR |
+| M4 | feeder 与 gate 层（经 drain_user_data_events 的真实 drain 路径），不变量 I5 I6 | 已提交，等 CI 与合并 | [#388](https://github.com/EypeZeo/hengyuan_v2/pull/388) |
 | M5 | 浸泡：address / none / thread 层，累计不少于 1,000,000 条随机序列，零违例 | 未开始 | |
 
 ## 不变量清单与依据
