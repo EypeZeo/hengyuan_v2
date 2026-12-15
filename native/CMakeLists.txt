@@ -526,6 +526,9 @@ if(HY_BUILD_TESTS)
     endfunction()
     hy_add_fuzz_target(decimal)
     hy_add_fuzz_target(durable_frame)
+    hy_add_fuzz_target(ws_api_codec)
+    target_link_libraries(hyfuzz_ws_api_codec PRIVATE hengyuan_dataplane)  # simdjson
+    hy_add_fuzz_target(user_data_feed)
 
     add_executable(test_risk_gate tests/test_risk_gate.cpp)
     target_link_libraries(test_risk_gate PRIVATE hengyuan_core GTest::gtest_main)
@@ -1781,6 +1784,14 @@ if(HY_BUILD_TESTS)
         hengyuan_set_warnings(test_binance_private_rest)
         hengyuan_allow_third_party_tsan_fences(test_binance_private_rest)
         gtest_discover_tests(test_binance_private_rest)
+
+        # Fuzz target for leading_error_code (binance_private_rest.hpp pulls in Boost and OpenSSL, so it exists only in this block; see the parser fuzz
+        # targets above).
+        hy_add_fuzz_target(leading_error_code)
+        target_link_libraries(hyfuzz_leading_error_code PRIVATE
+            hengyuan_dataplane Boost::system OpenSSL::SSL OpenSSL::Crypto ${HY_OPENSSL_WIN32_LIBS} Threads::Threads)
+        target_include_directories(hyfuzz_leading_error_code SYSTEM PRIVATE ${Boost_INCLUDE_DIRS} ${OPENSSL_INCLUDE_DIR})
+        hengyuan_allow_third_party_tsan_fences(hyfuzz_leading_error_code)
 
         # D5 slice R3b-1: the raw signed GETs of the private REST client (the status and body of ANY answer, the OrderList response cap, the
         # explicit allOrders/openOrders weights, every local refusal sending nothing) against a local routing TLS exchange.

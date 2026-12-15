@@ -12,51 +12,11 @@
 #include <hengyuan/binance_decimal.hpp>
 
 #include "fuzz_check.hpp"
+#include "fuzz_decimal_oracle.hpp"
 
 #include <cstdint>
 #include <string>
 #include <string_view>
-
-namespace {
-
-constexpr std::string_view kInt64MaxDigits = "9223372036854775807";
-
-// 0 = refuse, 1 = accept (value in `out`).
-bool oracle(std::string_view s, unsigned scale, bool balance, std::int64_t& out) {
-    if (!balance && scale > 18) return false;
-    if (balance) scale = 8;
-    if (s.empty() || s[0] == '-') return false;
-    const std::size_t dot = s.find('.');
-    const std::string_view integer = s.substr(0, dot);
-    const std::string_view fraction = dot == std::string_view::npos ? std::string_view{} : s.substr(dot + 1);
-    if (dot != std::string_view::npos && fraction.empty()) return false;
-    for (const char c : integer) {
-        if (c < '0' || c > '9') return false;
-    }
-    for (const char c : fraction) {
-        if (c < '0' || c > '9') return false;  // includes a second '.'
-    }
-    std::string digits(integer);
-    for (std::size_t i = 0; i < fraction.size(); ++i) {
-        if (i < scale) {
-            digits.push_back(fraction[i]);
-        } else if (balance || fraction[i] != '0') {
-            return false;
-        }
-    }
-    for (std::size_t i = fraction.size(); i < scale; ++i) digits.push_back('0');
-    std::size_t first = 0;
-    while (first < digits.size() && digits[first] == '0') ++first;
-    const std::string_view significant = std::string_view(digits).substr(first);
-    if (significant.size() > kInt64MaxDigits.size()) return false;
-    if (significant.size() == kInt64MaxDigits.size() && significant > kInt64MaxDigits) return false;
-    std::uint64_t value = 0;
-    for (const char c : significant) value = value * 10 + static_cast<std::uint64_t>(c - '0');
-    out = static_cast<std::int64_t>(value);
-    return true;
-}
-
-}  // namespace
 
 extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size) {
     if (size == 0) return 0;
@@ -66,7 +26,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
     // The scale-parametrised parser.
     std::int64_t expected = 0;
     std::int64_t ticks = 0x5A5A5A5A;  // must stay untouched on a refusal? (not promised by the header: only the result is checked)
-    const bool want = oracle(text, scale, false, expected);
+    const bool want = fuzz_oracle::decimal_oracle(text, scale, false, expected);
     const bool got = hy::parse_decimal_to_ticks_with_scale(text, static_cast<std::uint8_t>(scale), ticks);
     FUZZ_CHECK(got == want);
     if (got) {
@@ -85,7 +45,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
     // The balance parser (fixed scale 8, stricter about digits past it).
     std::int64_t balance_expected = 0;
     std::int64_t balance_ticks = 0;
-    const bool balance_want = oracle(text, 8, true, balance_expected);
+    const bool balance_want = fuzz_oracle::decimal_oracle(text, 8, true, balance_expected);
     const bool balance_got = hy::parse_balance_decimal_to_ticks(text, balance_ticks);
     FUZZ_CHECK(balance_got == balance_want);
     if (balance_got) FUZZ_CHECK(balance_ticks == balance_expected);
