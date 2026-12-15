@@ -9,7 +9,7 @@
 |---|---|---|---|
 | M1 | 参考模型 + 事件生成器 + 单次崩溃矩阵（8 个崩溃状态 × 6 种写操作），不变量 I1 I2 I3 | 已合并（2026-12-14） | [#383](https://github.com/EypeZeo/hengyuan_v2/pull/383) |
 | M2 | 随机序列 + 多次崩溃 + 撕裂尾部 + recover() 幂等 + 浸泡入口 | 已提交，等 CI 与合并 | [#384](https://github.com/EypeZeo/hengyuan_v2/pull/384) |
-| M3 | 纪元切换（会话内与启动时）与崩溃的组合，不变量 I4 | 未开始 | |
+| M3 | 纪元切换（会话内与启动时）与崩溃的组合，不变量 I4 | 实现与本地验证完成，等 M2 合并后开 PR | |
 | M4 | feeder 与 gate 层（经 drain_user_data_events 的真实 drain 路径），不变量 I5 I6 | 未开始 | |
 | M5 | 浸泡：address / none / thread 层，累计不少于 1,000,000 条随机序列，零违例 | 未开始 | |
 
@@ -22,7 +22,7 @@
 | I1 | 任意崩溃点之后 recover()，每个资产的余额、已入账订单的累计进度、事件数、WAL 序号都等于模型认定的"已持久"集合；连续两次 recover() 结果相同；epoch 0 的 `state_hash()` 等于对同一批事件做纯重放得到的值 | `durable_spot_ledger.hpp` 文件头（检查点只有在重放到其序号能复现状态哈希时才被接受；撕裂的尾部在投影前丢弃）；`recover()` | M1 已测 |
 | I2 | 同一笔成交再投递是空操作（AlreadyApplied）；累计量缺口、同 trade id 内容冲突、已关闭订单的再投递一律拒绝（Rejected），从不入账第二次 | `spot_ledger_projection.hpp` 文件头（"Replaying the same event is a no-op; reusing a trade id with different content is a conflict. Missing earlier fills and late out-of-order fills fail closed."）；`check()`；`RetiredOrder` 的围栏语义 | M1 已测 |
 | I3 | 崩溃点 BeforeWalAppend 之后该成交不存在；其后四个崩溃点（帧已 fsync）之后该成交存在且仅一次；WAL 序号与事件数一致、无空洞；恢复后能接收下一笔成交 | `append_execution()` 的执行顺序（先 fsync 帧，其后才有 take_crash）；`test_spot_ledger_projection.cpp: EveryPostWriteCrashPointReplaysExactlyOnce` 的单点版本 | M1 已测（逐点精确断言） |
-| I4 | 纪元切换：BeforeSeedCommit 崩溃后恢复的是完整的旧纪元；AfterSeedCommit 崩溃后恢复的是新纪元，余额跨纪元守恒，活跃订单保留进度，其余订单被围栏 | `rotate_epoch()` 注释（提交点是下一纪元种子的原子写；其后失败由 recover() 完成切换） | M1 测单次；M3 测组合 |
+| I4 | 纪元切换：BeforeSeedCommit 崩溃后恢复的是完整的旧纪元；AfterSeedCommit 崩溃后恢复的是新纪元，余额跨纪元守恒，活跃订单保留进度，其余订单被围栏 | `rotate_epoch()` 注释（提交点是下一纪元种子的原子写；其后失败由 recover() 完成切换） | M1 测单次；M3 测组合（已测） |
 | I5 | feeder：未确认或被拒绝的成交让 healthy() 或 clean() 为 false 并被计数，不静默吞掉 | 待 M4 阅读 `spot_ledger_feeder.hpp` 后逐条写依据 | 未测 |
 | I6 | reconcile gate：账本与快照有差异时不是 Verified；账本从不被快照或订单数据改写 | `spot_ledger_reconcile_gate.hpp` 文件头 | 未测 |
 
@@ -57,9 +57,15 @@ MSVC 构建零警告，1 个测试 144 个格子约 7 秒；远程 Linux（GCC-1
 
 `test_spot_ledger_property_sequences.cpp`：每条序列约 40 步（`HY_PROP_STEPS`），步骤按权重随机：新订单或已有订单的后续成交、再投递、缺口成交（被拒）、普通重启、纪元切换（随机保留一部分活跃订单）、在随机追加崩溃点崩溃（含撕裂尾部）。每次重启与模型逐项核对，随后再投递崩溃的那笔成交、随机再重启一次核对幂等；序列结束时把所有出现过的成交再投递一遍并最后重启一次。默认 12 条序列（`HY_PROP_SEEDS` 每单位 4 条）。测试自带覆盖计数，默认规模下每类步骤和每个崩溃点都必须至少出现一次，否则失败。MSVC 零警告，默认规模约 3.7 秒，覆盖：appends=241、再投递空操作/被拒=31/17、缺口=19、普通重启=33、二次重启=65、切换=20、撕裂尾部=13、崩溃成交丢失/保留=33/84，五个崩溃点各 19..32 次。5 个变异（尾部字节数不上报、不截断撕裂尾部、围栏失效、切换不围栏、切换不保留活跃进度）全部使新测试失败。
 
+## M3 验证记录
+
+`test_spot_ledger_property_epochs.cpp`：与 M2 同类的随机序列（默认 12 条、每条 50 步，`HY_PROP_STEPS` 可调），但偏重纪元边界。步骤：干净切换、在种子提交前崩溃（恢复后仍是完整的旧纪元，同一切换再试成功）、在种子提交后崩溃（恢复完成切换，新纪元事件数为 0，再切换被拒为 EmptyEpoch，可再恢复一次）、重启后立刻切换（启动时切换）、空纪元上的切换（必须 EmptyEpoch 且状态不变）、以及新纪元里的追加崩溃与撕裂尾部。模型认定：余额跨纪元守恒，活跃订单保留进度，其余订单被围栏，新纪元事件从零计。已关闭纪元的 WAL 字节在关闭时捕获（一半的切换在切换前先释放 store 读取，另一半在切换后读取，因为 Windows 不允许读取 store 正在打开的文件），序列中和结束时必须逐字节不变。MSVC 零警告，默认规模约 10 秒；覆盖计数（默认规模）：干净切换 69、种子前崩溃 21、种子后崩溃 27、启动切换 19、空纪元被拒 97、纪元号最高 13、新纪元内追加 214、新纪元内撕裂尾部 10、已关闭纪元检查 2971 次，任一类为 0 时测试自身失败。5 个变异（recover 只认到纪元 1、空纪元可切换、新纪元帧链从零开始、种子丢掉围栏、切换时截断已关闭纪元的末帧）全部使新测试失败。
+
+限制：围栏保留期（7 天）不在序列里推进时间，已由 `test_spot_ledger_epoch.cpp` 单点覆盖；`recover()` 本身不能被注入崩溃。
+
 ## 发现
 
-M1、M2 暂无。
+M1、M2、M3 暂无。
 
 ## 浸泡结果
 
