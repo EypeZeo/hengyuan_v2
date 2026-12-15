@@ -143,10 +143,61 @@ def mask_source(text: str) -> str:
 # --------------------------------------------------------------------------------------------------------------------------------------------------
 # Function bodies
 # --------------------------------------------------------------------------------------------------------------------------------------------------
-_TYPE_HEADER = re.compile(r"^(?:template\s*<.*>\s*)?(?:namespace|struct|class|union|enum)\b|^extern\b", re.DOTALL)
-_FUNC_HEADER = re.compile(
-    r"\)\s*(?:(?:const|noexcept|override|final|volatile|mutable|constexpr)\b\s*|noexcept\s*\([^()]*\)\s*|&&?\s*)*(?:->\s*[^;{}()]+(?:\([^()]*\))?\s*)?$"
-)
+_TYPE_KEYWORDS = ("namespace", "struct", "class", "union", "enum", "extern")
+_QUALIFIERS = ("const", "noexcept", "override", "final", "volatile", "mutable", "constexpr")
+_NOEXCEPT_CLAUSE = re.compile(r"noexcept\s*\([^()]*\)$")
+
+
+def _skip_template_prefix(header: str) -> str:
+    """Drops a leading `template <...>` (by counting angle brackets, not by a pattern that could backtrack)."""
+    if not header.startswith("template"):
+        return header
+    start = header.find("<")
+    if start < 0:
+        return header
+    depth = 0
+    for pos in range(start, len(header)):
+        if header[pos] == "<":
+            depth += 1
+        elif header[pos] == ">":
+            depth -= 1
+            if depth == 0:
+                return header[pos + 1 :].lstrip()
+    return header
+
+
+def _is_type_header(header: str) -> bool:
+    h = _skip_template_prefix(header)
+    for word in _TYPE_KEYWORDS:
+        if h.startswith(word) and (len(h) == len(word) or not (h[len(word)].isalnum() or h[len(word)] == "_")):
+            return True
+    return False
+
+
+def _is_function_header(header: str) -> bool:
+    """True when the text before a `{` ends like a function signature: `)` followed only by qualifiers, ref-qualifiers and a trailing return type."""
+    h = header.rstrip()
+    arrow = h.rfind("->")
+    if arrow != -1 and ")" in h[:arrow] and not any(c in h[arrow + 2 :] for c in ";{}"):
+        h = h[:arrow].rstrip()
+    changed = True
+    while changed:
+        changed = False
+        found = _NOEXCEPT_CLAUSE.search(h)
+        if found is not None:
+            h = h[: found.start()].rstrip()
+            changed = True
+        for ref in ("&&", "&"):
+            if h.endswith(ref):
+                h = h[: -len(ref)].rstrip()
+                changed = True
+        for word in _QUALIFIERS:
+            if h.endswith(word) and not (len(h) > len(word) and (h[-len(word) - 1].isalnum() or h[-len(word) - 1] == "_")):
+                h = h[: -len(word)].rstrip()
+                changed = True
+    return h.endswith(")")
+
+
 _UNARY_AFTER = frozenset({"return", "case", "else", "throw", "co_return", "co_yield", "co_await", "sizeof", "new", "delete", "typeid", "and", "or", "not"})
 _CONTROL = re.compile(r"^(?:if|for|while|switch|catch|else|do|try)\b")
 
@@ -177,9 +228,9 @@ def find_bodies(masked: str) -> list[Body]:
                 kind = "inner"
             elif top == "other":
                 kind = "other"
-            elif _TYPE_HEADER.match(header):
+            elif _is_type_header(header):
                 kind = "type"
-            elif _FUNC_HEADER.search(header) and not _CONTROL.match(header):
+            elif _is_function_header(header) and not _CONTROL.match(header):
                 kind = "func"
             else:
                 kind = "other"
@@ -648,7 +699,16 @@ def run_command(command: str, cwd: Path, timeout: int) -> tuple[int | None, str]
     if os.name != "nt":
         kwargs["start_new_session"] = True
     proc = subprocess.Popen(
-        command, shell=True, cwd=str(cwd), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace", **kwargs
+        command,
+        shell=True,
+        cwd=str(cwd),
+        stdin=subprocess.DEVNULL,  # a detached run has no console: an inherited stdin makes cmd.exe fail at once
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        **kwargs,
     )
     try:
         out, _ = proc.communicate(timeout=timeout)
@@ -694,10 +754,13 @@ def run_one(mutated: str, header: Path, config: HeaderConfig, options: Options, 
         header.write_bytes(mutated.encode("utf-8"))
         build = (options.prefix + " " if options.prefix else "") + _format(options.build_command, config, options, header)
         code, out = run_command(build, options.cwd, options.build_timeout)
+        if code is not None and code != 0:
+            # A compiler that dies under memory pressure looks like a broken mutant: look once more before calling it one.
+            code, out = run_command(build, options.cwd, options.build_timeout)
         if code is None:
             return TIMEOUT, "build timed out"
         if code != 0:
-            return BUILD_FAILED, ""
+            return BUILD_FAILED, " ".join(out.strip().split())[-300:]  # the tail of the compiler's words, for diagnosing a broken environment
         test = (options.prefix + " " if options.prefix else "") + _format(options.test_command, config, options, header)
         code, out = run_command(test, options.cwd, options.test_timeout)
         if code is None:
@@ -775,6 +838,8 @@ def sweep(config: HeaderConfig, options: Options, limit: int | None = None, only
             state["results"][mutant.key] = {"outcome": outcome, "detail": detail}
             save_state(options.state_path, state)
             log(f"[{n}/{len(mutants)}] {outcome:<12} {mutant.operator:<18} line {mutant.line:<5} {mutant.original[:90]}  ({time.time() - started:.0f}s)")
+            if outcome == BUILD_FAILED and detail:
+                log("      " + detail[-200:])
             sys.stdout.flush()
     finally:
         header.write_bytes(original_bytes)
