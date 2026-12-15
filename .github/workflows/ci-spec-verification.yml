@@ -196,6 +196,14 @@ jobs:
       - name: Closure ledger is consistent with the repository and the blueprint
         run: python tools/closure_ledger_check.py
 
+      # The mutation sweep tool (tools/mutation_sweep.py) is checked against a toy header and stub build/test commands (no compiler needed): which
+      # mutants it makes and which it must not, that every outcome class is reported, and that the header is restored byte for byte. The
+      # configuration check keeps tools/mutation_targets.json well-formed (a written reason on every skip and equivalent entry, headers that exist).
+      - name: Mutation sweep tool self-test and configuration
+        run: |
+          python tools/mutation_sweep.py --self-test
+          python tools/mutation_sweep.py --check-config
+
   tla-model-check-all:
     name: "L3: TLA+ model checking (all models)"
     needs: changes
