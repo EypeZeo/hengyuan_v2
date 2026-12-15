@@ -1,0 +1,34 @@
+{
+  "version": 1,
+  "defaults": {"max_mutants": 200, "seed": 1},
+  "headers": {
+    "spot_ledger_projection": {
+      "path": "native/include/hengyuan/spot_ledger_projection.hpp",
+      "targets": ["test_spot_ledger_projection", "test_spot_ledger_epoch", "test_spot_ledger_property", "test_spot_ledger_property_sequences"],
+      "ctest_regex": "SpotLedgerProjection|DurableSpotLedgerTest|EpochRotationTest|LedgerPropertyTest|LedgerPropertySequenceTest",
+      "skip": [],
+      "equivalent": []
+    },
+    "durable_spot_ledger": {
+      "path": "native/include/hengyuan/durable_spot_ledger.hpp",
+      "targets": ["test_spot_ledger_projection", "test_spot_ledger_epoch", "test_spot_ledger_opening", "test_spot_ledger_property", "test_spot_ledger_property_sequences", "test_spot_ledger_property_epochs"],
+      "ctest_regex": "DurableSpotLedgerTest|EpochRotationTest|OpeningSnapshotTest|LedgerPropertyTest|LedgerPropertySequenceTest|LedgerPropertyEpochTest",
+      "skip": [],
+      "equivalent": []
+    },
+    "spot_ledger_feeder": {
+      "path": "native/include/hengyuan/spot_ledger_feeder.hpp",
+      "targets": ["test_spot_ledger_feeder", "test_spot_ledger_session_rotation"],
+      "ctest_regex": "SpotLedgerFeederTest|OrderSideProbeTest|SessionRotationTest|SessionRotationWiring",
+      "skip": [],
+      "equivalent": []
+    },
+    "spot_ledger_reconcile_gate": {
+      "path": "native/include/hengyuan/spot_ledger_reconcile_gate.hpp",
+      "targets": ["test_spot_ledger_reconcile_gate"],
+      "ctest_regex": "InFlightBoundsTest|OrderSideTest|ReconcileGateLabelTest|ReconcileGateOrderSideTest|ReconcileGateTest|ReconcileGateWiring",
+      "skip": [],
+      "equivalent": []
+    }
+  }
+}

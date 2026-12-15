@@ -7,10 +7,10 @@
 
 | 里程碑 | 内容 | 状态 | PR |
 |---|---|---|---|
-| F1 | fuzz 驱动 + decimal、durable frame 两个目标 + 重放 ctest + 语料 | 已提交，等 CI 与合并（与 F2 同一个 PR） | FUZZ_PR |
-| F2 | leading_error_code、用户数据成交转换、WS API codec 三个目标 | 已提交，等 CI 与合并（与 F1 同一个 PR） | FUZZ_PR |
+| F1 | fuzz 驱动 + decimal、durable frame 两个目标 + 重放 ctest + 语料 | 已合并（2026-12-15，与 F2 同一个 PR） | [#386](https://github.com/EypeZeo/hengyuan_v2/pull/386) |
+| F2 | leading_error_code、用户数据成交转换、WS API codec 三个目标 | 已合并（2026-12-15，与 F1 同一个 PR） | [#386](https://github.com/EypeZeo/hengyuan_v2/pull/386) |
 | F3 | 在远程验证机上长跑（address 档），语料与结果入库 | 未开始 | |
-| C1 | tools/mutation_sweep.py + mutation_targets.json + 自测 | 未开始 | |
+| C1 | tools/mutation_sweep.py + mutation_targets.json + 自测 | 已提交，等 CI 与合并 | C1_PR |
 | C2 | 清扫 spot_ledger_projection、durable_spot_ledger、spot_ledger_feeder、spot_ledger_reconcile_gate | 未开始 | |
 | C3 | 清扫 binance_private_rest 相关头、order_tracker | 未开始 | |
 
@@ -64,9 +64,16 @@ F1 暂无。
 
 尚未开始（F3）。
 
+## 变异清扫工具（C1）
+
+- `tools/mutation_sweep.py`：只依赖标准库；用法、算子、结果分类与安全约束见 `docs/MUTATION_SWEEP.md`。配置 `tools/mutation_targets.json`：每个头文件的相关测试目标、ctest 正则、`skip`（必须写原因）、`equivalent`（必须写原因）、每头文件变异上限（默认 200，固定种子抽样）。
+- 自测 `--self-test`：在玩具头文件和桩构建/测试命令上检查：哪些变异必须出现、哪些位置绝不能被改（注释、字符串字面量、预处理行、类级初始化、模板尖括号、一元负号、`+=`）、五个结果类别（killed、timeout、survived、build-failed、skipped）都能被报告、头文件逐字节还原、可续跑、脏头文件被拒、等价条目能给存活变异定性。自测已加入 `ci-spec-verification.yml`（`--self-test` 与 `--check-config`）。Windows（Python 3.13）与 Linux（Python 3.12）上都通过。
+- 真实试跑（MSVC，feeder 头文件，4 个变异）：2 个被杀、2 个存活，每个变异约 31 秒（构建两个目标加 ctest）；存活的那两个留给 C2 处理。
+- 工具不是编译器：函数体识别、比较符号与模板尖括号的区分是启发式的，识别错了的变异会成为 build-failed，不影响结论，只浪费时间。
+
 ## 变异清扫结果
 
-尚未开始。
+C2 尚未完成。
 
 ## 待 Owner 决定
 
