@@ -502,6 +502,34 @@ if(HY_BUILD_TESTS)
     hengyuan_set_warnings(test_spot_ledger_property_epochs)
     gtest_discover_tests(test_spot_ledger_property_epochs)
 
+    # --- Fuzz targets for the parsers (native/fuzz, docs/FUZZ_AND_MUTATION_PROGRESS.md) ---
+    # Beside the Clang-only libFuzzer harness of compaction_intent_codec (HY_BUILD_FUZZ, below) these run wherever the repo builds: every target is one
+    # executable, hyfuzz_<name>, made of the driver (fuzz/fuzz_driver.cpp) and the target's LLVMFuzzerTestOneInput. With only corpus paths it replays them
+    # once, which is the ctest entry fuzz_replay_<name> (seconds, deterministic, built and run under every compiler and sanitizer tier). With --seconds=N
+    # it mutates the corpus; HY_FUZZ_COVERAGE=ON adds GCC's trace-pc coverage to the target's own translation unit so that the loop keeps the inputs
+    # that reach new code (without it the loop is blind and the driver reports edges=0).
+    option(HY_FUZZ_COVERAGE "Instrument the parser fuzz targets with GCC trace-pc coverage (for the mutation loop of the fuzz driver)" OFF)
+    function(hy_add_fuzz_target name)
+        add_executable(hyfuzz_${name} fuzz/fuzz_driver.cpp fuzz/fuzz_${name}.cpp)
+        target_link_libraries(hyfuzz_${name} PRIVATE hengyuan_core)
+        hengyuan_set_warnings(hyfuzz_${name})
+        if(HY_FUZZ_COVERAGE)
+            if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+                set_source_files_properties(fuzz/fuzz_${name}.cpp PROPERTIES COMPILE_OPTIONS "-fsanitize-coverage=trace-pc")
+                target_compile_definitions(hyfuzz_${name} PRIVATE HY_FUZZ_TRACE_PC)
+            else()
+                message(WARNING "HY_FUZZ_COVERAGE needs GCC's -fsanitize-coverage=trace-pc: hyfuzz_${name} is built without coverage")
+            endif()
+        endif()
+        add_test(NAME fuzz_replay_${name}
+                 COMMAND hyfuzz_${name} ${CMAKE_CURRENT_SOURCE_DIR}/fuzz/corpus/${name} ${CMAKE_CURRENT_SOURCE_DIR}/fuzz/regressions/${name})
+    endfunction()
+    hy_add_fuzz_target(decimal)
+    hy_add_fuzz_target(durable_frame)
+    hy_add_fuzz_target(ws_api_codec)
+    target_link_libraries(hyfuzz_ws_api_codec PRIVATE hengyuan_dataplane)  # simdjson
+    hy_add_fuzz_target(user_data_feed)
+
     add_executable(test_risk_gate tests/test_risk_gate.cpp)
     target_link_libraries(test_risk_gate PRIVATE hengyuan_core GTest::gtest_main)
     hengyuan_set_warnings(test_risk_gate)
@@ -1756,6 +1784,14 @@ if(HY_BUILD_TESTS)
         hengyuan_set_warnings(test_binance_private_rest)
         hengyuan_allow_third_party_tsan_fences(test_binance_private_rest)
         gtest_discover_tests(test_binance_private_rest)
+
+        # Fuzz target for leading_error_code (binance_private_rest.hpp pulls in Boost and OpenSSL, so it exists only in this block; see the parser fuzz
+        # targets above).
+        hy_add_fuzz_target(leading_error_code)
+        target_link_libraries(hyfuzz_leading_error_code PRIVATE
+            hengyuan_dataplane Boost::system OpenSSL::SSL OpenSSL::Crypto ${HY_OPENSSL_WIN32_LIBS} Threads::Threads)
+        target_include_directories(hyfuzz_leading_error_code SYSTEM PRIVATE ${Boost_INCLUDE_DIRS} ${OPENSSL_INCLUDE_DIR})
+        hengyuan_allow_third_party_tsan_fences(hyfuzz_leading_error_code)
 
         # D5 slice R3b-1: the raw signed GETs of the private REST client (the status and body of ANY answer, the OrderList response cap, the
         # explicit allOrders/openOrders weights, every local refusal sending nothing) against a local routing TLS exchange.
