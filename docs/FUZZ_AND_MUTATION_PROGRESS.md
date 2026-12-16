@@ -11,7 +11,7 @@
 | F2 | leading_error_code、用户数据成交转换、WS API codec 三个目标 | 已合并（2026-12-15，与 F1 同一个 PR） | [#386](https://github.com/EypeZeo/hengyuan_v2/pull/386) |
 | F3 | 在远程验证机上长跑（address 档），语料与结果入库 | 未开始 | |
 | C1 | tools/mutation_sweep.py + mutation_targets.json + 自测 | 已提交，等 CI 与合并 | [#387](https://github.com/EypeZeo/hengyuan_v2/pull/387) |
-| C2 | 清扫 spot_ledger_projection、durable_spot_ledger、spot_ledger_feeder、spot_ledger_reconcile_gate | 进行中（projection 完成） | |
+| C2 | 清扫 spot_ledger_projection、durable_spot_ledger、spot_ledger_feeder、spot_ledger_reconcile_gate | 进行中（projection 完成，durable 已清扫待补测试） | [#390](https://github.com/EypeZeo/hengyuan_v2/pull/390) |
 | C3 | 清扫 binance_private_rest 相关头、order_tracker | 未开始 | |
 
 ## fuzz 基础设施（F1）
