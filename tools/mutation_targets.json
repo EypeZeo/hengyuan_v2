@@ -27,7 +27,7 @@
     "durable_spot_ledger": {
       "path": "native/include/hengyuan/durable_spot_ledger.hpp",
       "targets": ["test_spot_ledger_projection", "test_spot_ledger_epoch", "test_spot_ledger_opening", "test_spot_ledger_property", "test_spot_ledger_property_sequences", "test_spot_ledger_property_epochs", "test_durable_ledger_forged_files"],
-      "ctest_regex": "DurableSpotLedgerTest|EpochRotationTest|OpeningSnapshotTest|LedgerPropertyTest|LedgerPropertySequenceTest|LedgerPropertyEpochTest|ForgedOpeningTest|ForgedSeedTest",
+      "ctest_regex": "DurableSpotLedgerTest|EpochRotationTest|OpeningSnapshotTest|LedgerPropertyTest|LedgerPropertySequenceTest|LedgerPropertyEpochTest|ForgedOpeningTest|ForgedSeedTest|ForgedWalTest|ForgedAnchorTest|ForgedStoreTest",
       "skip": [],
       "equivalent": []
     },
