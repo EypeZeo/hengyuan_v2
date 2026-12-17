@@ -116,7 +116,9 @@ protected:
     // Registers an order (BTCUSDT, scales 2/3/4) of `intended` thousandths of a unit; `id` is the exchange id the live table already knows.
     void track(std::uint32_t seq, std::int64_t intended = 5000, std::int64_t id = 0, std::uint32_t symbol = 0, std::uint8_t qty_scale = 3) {
         ASSERT_TRUE(live_.track(coid(seq).view(), symbol, hy::OrderSide::Buy, 2, qty_scale, 4, intended, "BTCUSDT"));
-        if (id > 0) ASSERT_TRUE(live_.seed_shadow(coid(seq).view(), hy::DurableShadow{}, id));
+        if (id > 0) {
+            ASSERT_TRUE(live_.seed_shadow(coid(seq).view(), hy::DurableShadow{}, id));
+        }
     }
     void forget(std::uint32_t seq) { live_.remove(coid(seq).view()); }
 

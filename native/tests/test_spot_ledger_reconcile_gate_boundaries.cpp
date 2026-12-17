@@ -114,7 +114,9 @@ protected:
         auto store = std::make_unique<hy::DurableSpotLedgerStore>(
             hy::DurableSpotLedgerConfig{audit_path(), hy::StoreEnvironment::Testnet, 42, 11, 31, 1}, *keys_);
         EXPECT_TRUE(store->recover());
-        if (with_opening) EXPECT_EQ(store->record_opening_snapshot(opening()), hy::OpeningRecordResult::Recorded);
+        if (with_opening) {
+            EXPECT_EQ(store->record_opening_snapshot(opening()), hy::OpeningRecordResult::Recorded);
+        }
         return store;
     }
 
