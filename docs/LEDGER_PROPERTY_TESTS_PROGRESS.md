@@ -96,7 +96,7 @@ M5 在远程验证机（GCC 14，2 核）上跑完，四个属性测试（`test_
 
 - **thread 档不适用，没有跑。** 四个属性测试是单线程的，没有共享状态；CLAUDE.md 要求的"两个 `tsan_control_*` 负对照必须仍然失败"属于改动并发代码时的验证，本任务没有改并发代码，也没有改任何生产代码。
 - **没有跑完整的 `wsl_verify.sh all`。** 本机 WSL2 连续两次失败，按 CLAUDE.md 改用远程验证机；该机器上跑的是上面两档。完整矩阵（含 TSan 与 arm64 弱内存序）由 CI 在 PR 上跑。
-- address 档的构建没有开 `-O0`，用的是 RelWithDebInfo（和 CI 的 ASan 任务一致）。
+- address 档用 `HY_SANITIZER=address`（ASan + UBSan）、RelWithDebInfo，编译选项 `-O2 -DNDEBUG`；none 档是 Release。
 
 ## 待 Owner 决定
 
