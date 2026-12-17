@@ -54,6 +54,24 @@ python tools/mutation_sweep.py --self-test
 
 被新测试杀死的 60 个存活变异见 `native/tests/test_spot_ledger_validation.cpp`（校验、缩放、`check()` 干跑、容量、种子、哈希黄金值）。
 
+### durable_spot_ledger.hpp
+
+清扫结果：200 个变异，175 杀、0 超时、11 无法编译、14 存活（全部在配置的 `equivalent` 里）、0 未决。首轮 41 个存活；新增 `test_durable_ledger_forged_files`（带密钥的人把字段改掉再重新签名，账本仍须拒绝）和锚文件写失败用例后降为 14。
+
+| 行 | 变异 | 结论 | 理由 |
+|---|---|---|---|
+| 162 | 临时种子清理处 `\|\|` 改 `&&` | 等价 | 区分两者要求"删除报错但文件已不在"或"报成功但文件还在"；删不掉的目录（带文件）两项都成立，已有用例覆盖 |
+| 192、342、368、438、818 | 相邻赋值交换 | 等价 | 两条赋值写互不相关的成员（或同值重置），顺序不可观察 |
+| 588 | `encode_opening` 的资产检查 | 死代码（防御） | `AccountSnapshot` 构造时已拒绝空名、超长名和放不下的总额 |
+| 679 | `reserve_events` 的 `catch` 返回值 | 死代码（防御） | 只在 `bad_alloc` 时到达，没有分配失败注入点 |
+| 746 | 帧头版本/类型/保留字节检查的 `return false` 改 `return true` | 等价 | 变异后 `decode_frame` 返回未填充的事件，`recover()` 随即对零事件 `apply` 被拒，仍是 Corrupt；追加路径不解码 |
+| 792 | `write_checkpoint` 的状态守卫 | 死代码（防御） | 所有调用方（recover、append、rotate、retry）调用时状态都是 Ready 或 Degraded，`retry_checkpoint` 先有自己的守卫 |
+| 810 | `read_image` 失败的 `return false` | 等价 | 镜像按零初始化，读失败时循环找不到有效记录，同样返回 false |
+| 812 | 槽循环 `<` 改 `<=` | 仅越界读才可观察 | 多读第三个槽，越过镜像末尾，未定义行为，没有定义的可观察结果 |
+| 867 | `decode_tip` 的长度检查（两个变异） | 死代码 | 唯一调用方传入的 span 恰为 `kSpotLedgerTipSize` 字节 |
+
+被新测试杀死的变异见 `native/tests/test_durable_ledger_forged_files.cpp`：开篇快照和种子的每个头字段与资产槽、种子与上一个 epoch 的 tip 的衔接、帧头与规范化校验、保留字节为零、tip/checkpoint 的版本与密钥号、checkpoint 落后时的状态哈希、WAL 超容量、种子缺口与残留临时文件、配置缺省身份、锚文件写失败。
+
 ### order_tracker.hpp
 
 清扫结果：200 个变异（总计 417 个，固定种子 1 抽样 200 个），165 杀、2 超时（变异使测试挂起，按被检出计）、11 无法编译、22 存活（全部在配置的 `equivalent` 里）、0 未决。
