@@ -222,8 +222,8 @@
     },
     "spot_ledger_reconcile_gate": {
       "path": "native/include/hengyuan/spot_ledger_reconcile_gate.hpp",
-      "targets": ["test_spot_ledger_reconcile_gate", "test_spot_ledger_property_gate"],
-      "ctest_regex": "InFlightBoundsTest|OrderSideTest|ReconcileGateLabelTest|ReconcileGateOrderSideTest|ReconcileGateTest|ReconcileGateWiring|LedgerPropertyGateTest",
+      "targets": ["test_spot_ledger_reconcile_gate", "test_spot_ledger_property_gate", "test_spot_ledger_reconcile_gate_boundaries"],
+      "ctest_regex": "InFlightBoundsTest|OrderSideTest|ReconcileGateLabelTest|ReconcileGateOrderSideTest|ReconcileGateTest|ReconcileGateWiring|LedgerPropertyGateTest|GateBoundariesTest",
       "skip": [],
       "equivalent": []
     },
