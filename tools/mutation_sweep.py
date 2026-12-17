@@ -677,6 +677,7 @@ class Options:
     state_path: Path | None
     git_check: bool
     cwd: Path
+    retest_survived: bool = False  # drop the survivors from a resumed state: new tests may have killed them
 
 
 class SweepError(Exception):
@@ -818,6 +819,8 @@ def sweep(config: HeaderConfig, options: Options, limit: int | None = None, only
     state = load_state(options.state_path)
     if state.get("header_hash") != original_hash:
         state = {"header": config.name, "header_hash": original_hash, "results": {}}
+    if options.retest_survived:
+        state["results"] = {key: value for key, value in state["results"].items() if value.get("outcome") != SURVIVED}
     results: list[Result] = []
     try:
         for n, mutant in enumerate(mutants, 1):
@@ -826,7 +829,7 @@ def sweep(config: HeaderConfig, options: Options, limit: int | None = None, only
                 results.append(Result(mutant, SKIPPED, "", reason))
                 continue
             known = state["results"].get(mutant.key)
-            if known is not None:
+            if known is not None and known["outcome"] != BUILD_FAILED:  # a build failure may be the machine, not the mutant: try it again on a resume
                 results.append(Result(mutant, known["outcome"], known.get("detail", ""), equivalent_reason(config, mutant) or ""))
                 continue
             started = time.time()
@@ -1102,6 +1105,9 @@ def assert_untouched(config: dict[str, HeaderConfig], base: str, cwd: Path) -> i
 
 
 def main(argv: list[str]) -> int:
+    for stream in (sys.stdout, sys.stderr):  # a GBK console must not kill a sweep over one compiler message
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0], formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("headers", nargs="*", help="names from the configuration")
     parser.add_argument("--config", default=str(DEFAULT_CONFIG))
@@ -1121,6 +1127,7 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--state-dir", help="where the resumable state lives (default: <build-dir>/mutation_state, never committed)")
     parser.add_argument("--report", help="write the markdown report here")
     parser.add_argument("--fail-on-unjustified", action="store_true")
+    parser.add_argument("--retest-survived", action="store_true", help="run the survivors of a resumed state again (after adding tests)")
     args = parser.parse_args(argv)
 
     if args.self_test:
@@ -1178,6 +1185,7 @@ def main(argv: list[str]) -> int:
             state_path=state_dir / f"{name}.json",
             git_check=True,
             cwd=cwd,
+            retest_survived=args.retest_survived,
         )
         try:
             results = sweep(config, options, limit=args.max_mutants, only_lines=args.only_lines)
