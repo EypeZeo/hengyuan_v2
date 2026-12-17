@@ -92,7 +92,7 @@ python tools/mutation_sweep.py --self-test
 
 ### spot_ledger_feeder.hpp
 
-清扫结果：198 个变异（固定种子 1 抽样 200 个，2 个无法生成），175 杀、0 超时、7 无法编译、16 存活（全部在配置的 `equivalent` 里）、0 未决。首轮 48 个存活；新增 `test_spot_ledger_feeder_boundaries`（20 个用例）后降为 16。
+清扫结果：198 个变异（该头文件的全部变异，不到抽样上限 200），175 杀、0 超时、7 无法编译、16 存活（全部在配置的 `equivalent` 里）、0 未决。首轮 48 个存活；新增 `test_spot_ledger_feeder_boundaries`（20 个用例）后降为 16。
 
 | 行 | 变异 | 结论 | 理由 |
 |---|---|---|---|
