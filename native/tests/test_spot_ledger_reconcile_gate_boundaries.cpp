@@ -230,6 +230,21 @@ TEST_F(GateBoundariesTest, AConsistentComparisonAfterADifferenceClearsTheFirstDi
     EXPECT_EQ(gate.first_kind(), kind);  // not touched when there is nothing to remember
 }
 
+TEST_F(GateBoundariesTest, TheKindOfTheFirstDifferenceSurvivesAConsistentComparison) {
+    auto store = make_store();
+    ASSERT_EQ(store->append_execution(fill(9001, 1)), hy::LedgerAppendResult::Applied);
+    hy::SpotLedgerReconcileGate gate;
+    const auto not_newer = opening();  // the ledger holds a fill, the snapshot is not newer than the opening one: it cannot be compared with it
+    ASSERT_TRUE(gate.update(*store, &not_newer, true, 5'000));
+    ASSERT_EQ(gate.state(), hy::ReconcileGateState::Blocked);
+    ASSERT_EQ(gate.first_kind(), hy::LedgerDiscrepancyKind::SnapshotNotNewer);
+
+    const auto caught_up = after_fills(6'000, 1);
+    EXPECT_TRUE(gate.update(*store, &caught_up, true, 6'000 - 1));
+    EXPECT_EQ(gate.state(), hy::ReconcileGateState::Verified);
+    EXPECT_EQ(gate.first_kind(), hy::LedgerDiscrepancyKind::SnapshotNotNewer) << "nothing to remember from a consistent comparison";
+}
+
 TEST_F(GateBoundariesTest, ALagIsStillALagAtTheBoundOnANewSnapshotAndAFillNeverDeliveredPastIt) {
     auto store = make_store();
     hy::SpotLedgerReconcileGate gate;

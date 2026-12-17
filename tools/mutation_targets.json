@@ -225,7 +225,80 @@
       "targets": ["test_spot_ledger_reconcile_gate", "test_spot_ledger_property_gate", "test_spot_ledger_reconcile_gate_boundaries"],
       "ctest_regex": "InFlightBoundsTest|OrderSideTest|ReconcileGateLabelTest|ReconcileGateOrderSideTest|ReconcileGateTest|ReconcileGateWiring|LedgerPropertyGateTest|GateBoundariesTest",
       "skip": [],
-      "equivalent": []
+      "equivalent": [
+        {
+          "operator": "swap_assignments",
+          "line_text": "state_ = state;",
+          "index": 0,
+          "reason": "Sets independent members of the gate; their order cannot be observed."
+        },
+        {
+          "operator": "swap_assignments",
+          "line_text": "compared_any_ = true;",
+          "index": 0,
+          "reason": "Sets independent members of the gate; their order cannot be observed."
+        },
+        {
+          "operator": "swap_assignments",
+          "line_text": "last_stamp_ = stamp;",
+          "index": 0,
+          "reason": "Sets independent members of the gate; their order cannot be observed."
+        },
+        {
+          "operator": "swap_assignments",
+          "line_text": "mismatch_in_flight_ = false;",
+          "index": 0,
+          "reason": "Sets independent members of the gate; their order cannot be observed."
+        },
+        {
+          "operator": "swap_assignments",
+          "line_text": "last_differences_ = 0;",
+          "index": 0,
+          "reason": "Sets independent members of the gate; their order cannot be observed."
+        },
+        {
+          "operator": "delete_guard",
+          "line_text": "if (!in_flight.valid()) return;",
+          "index": 0,
+          "reason": "InFlightBoundsSource::fill is `valid() && fn(...)`, so with no source it returns false and the next line returns all the same."
+        },
+        {
+          "operator": "swap_assignments",
+          "line_text": "events_known_ = true;",
+          "index": 0,
+          "reason": "Sets independent members of the gate; their order cannot be observed."
+        },
+        {
+          "operator": "swap_assignments",
+          "line_text": "events_seen_ = events;",
+          "index": 0,
+          "reason": "Sets independent members of the gate; their order cannot be observed."
+        },
+        {
+          "operator": "swap_assignments",
+          "line_text": "change_pending_ = true;",
+          "index": 0,
+          "reason": "Sets independent members of the gate; their order cannot be observed."
+        },
+        {
+          "operator": "swap_assignments",
+          "line_text": "first_subject_[0] = '\u0000';",
+          "index": 0,
+          "reason": "Sets independent members of the gate; their order cannot be observed."
+        },
+        {
+          "operator": "swap_assignments",
+          "line_text": "first_expected_ = 0;",
+          "index": 0,
+          "reason": "Sets independent members of the gate; their order cannot be observed."
+        },
+        {
+          "operator": "swap_assignments",
+          "line_text": "first_expected_ = first.expected;",
+          "index": 0,
+          "reason": "Sets independent members of the gate; their order cannot be observed."
+        }
+      ]
     },
     "order_tracker": {
       "path": "native/include/hengyuan/order_tracker.hpp",
