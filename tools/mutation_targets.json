@@ -118,15 +118,15 @@
     },
     "spot_ledger_feeder": {
       "path": "native/include/hengyuan/spot_ledger_feeder.hpp",
-      "targets": ["test_spot_ledger_feeder", "test_spot_ledger_session_rotation"],
-      "ctest_regex": "SpotLedgerFeederTest|OrderSideProbeTest|SessionRotationTest|SessionRotationWiring",
+      "targets": ["test_spot_ledger_feeder", "test_spot_ledger_session_rotation", "test_spot_ledger_property_feeder"],
+      "ctest_regex": "SpotLedgerFeederTest|OrderSideProbeTest|SessionRotationTest|SessionRotationWiring|LedgerPropertyFeederTest",
       "skip": [],
       "equivalent": []
     },
     "spot_ledger_reconcile_gate": {
       "path": "native/include/hengyuan/spot_ledger_reconcile_gate.hpp",
-      "targets": ["test_spot_ledger_reconcile_gate"],
-      "ctest_regex": "InFlightBoundsTest|OrderSideTest|ReconcileGateLabelTest|ReconcileGateOrderSideTest|ReconcileGateTest|ReconcileGateWiring",
+      "targets": ["test_spot_ledger_reconcile_gate", "test_spot_ledger_property_gate"],
+      "ctest_regex": "InFlightBoundsTest|OrderSideTest|ReconcileGateLabelTest|ReconcileGateOrderSideTest|ReconcileGateTest|ReconcileGateWiring|LedgerPropertyGateTest",
       "skip": [],
       "equivalent": []
     },
