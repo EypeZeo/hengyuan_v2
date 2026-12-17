@@ -282,7 +282,7 @@
         },
         {
           "operator": "swap_assignments",
-          "line_text": "first_subject_[0] = '\u0000';",
+          "line_text": "first_subject_[0] = '\\0';",
           "index": 0,
           "reason": "Sets independent members of the gate; their order cannot be observed."
         },
