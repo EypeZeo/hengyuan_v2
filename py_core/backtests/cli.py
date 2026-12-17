@@ -66,6 +66,7 @@ from py_core.manual_ohlcv import (
     NormalizedOhlcvRecord,
     OhlcvTimeframe,
 )
+from py_core.research.admission import evaluate_admission
 from py_core.research.experiments import (
     BlindAccessKind,
     BlindSetAccess,
@@ -218,6 +219,12 @@ def precheck_blind_set(args: argparse.Namespace) -> str:
     blind_set_id = getattr(args, "blind_set_id", None)
     if not blind_set_id:
         raise ValueError("precheck_blind_set() requires --blind-set-id")
+    if not getattr(args, "strategy", None):
+        raise RegistryFormatError(
+            f"blind set {blind_set_id!r} cannot be spent by a precomputed --signals run "
+            "(causal_check=index_only): final-evaluation conclusions require --strategy "
+            "(causal_check=prefix_differential, SAFE-05 / D1)"
+        )
     manifest = getattr(args, "blind_set_manifest", None)
     if not manifest:
         raise ValueError("--blind-set-manifest is required with --blind-set-id: a blind set is pinned by its frozen content")
@@ -932,6 +939,43 @@ def cmd_run(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_check_admission(args: argparse.Namespace) -> int:
+    """裁定实验台账中的指定 trial 是否通过 SAFE-05 / D1 策略回测准入门禁。"""
+    registry_path = Path(args.experiment_registry)
+    if not registry_path.exists():
+        print(f"[ERROR] 实验台账文件不存在: {registry_path}", file=sys.stderr)
+        return 1
+
+    try:
+        registry = ExperimentRegistry(registry_path)
+        access_log = BlindSetAccessLog(Path(args.blind_set_access_log))
+    except (RegistryCorruptError, OSError) as exc:
+        print(f"[ERROR] 读取台账或盲测库访问日志失败: {exc}", file=sys.stderr)
+        return 1
+
+    decision = evaluate_admission(
+        registry,
+        args.trial_id,
+        access_log=access_log,
+        require_blind_set=not args.allow_without_blind_set,
+    )
+
+    if args.json:
+        print(json.dumps(decision.to_dict(), ensure_ascii=False, indent=2))
+    else:
+        verdict = "ADMITTED" if decision.admitted else "DENIED"
+        causal_text = decision.causal_check.value if decision.causal_check is not None else "none"
+        print(
+            f"[ADMISSION] verdict={verdict} trial_id={decision.trial_id} "
+            f"causal_check={causal_text} blind_set_id={decision.blind_set_id or 'none'}"
+        )
+        for issue in decision.reasons:
+            print(f"  - [{issue.code.value}] {issue.message}")
+        print(f"[BOUNDARY] {decision.coverage_boundary}")
+
+    return 0 if decision.admitted else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m research.backtests.cli",
@@ -1142,6 +1186,33 @@ def build_parser() -> argparse.ArgumentParser:
         help="盲测库访问日志（JSONL）路径（默认 .var/research/blind_access.jsonl）",
     )
 
+    # ── check-admission subcommand (SAFE-05 / D1 / P1-004) ───────────────────
+    admit_parser = subparsers.add_parser(
+        "check-admission",
+        help="校验实验台账中的指定 trial 是否通过策略回测准入门禁（SAFE-05 / D1）",
+    )
+    admit_parser.add_argument("--trial-id", required=True, help="待裁定的实验 trial_id")
+    admit_parser.add_argument(
+        "--experiment-registry",
+        default=DEFAULT_EXPERIMENT_REGISTRY,
+        help=f"实验登记台账（JSONL）路径（默认 {DEFAULT_EXPERIMENT_REGISTRY}）",
+    )
+    admit_parser.add_argument(
+        "--blind-set-access-log",
+        default=".var/research/blind_access.jsonl",
+        help="盲测库访问日志（JSONL）路径（默认 .var/research/blind_access.jsonl）",
+    )
+    admit_parser.add_argument(
+        "--allow-without-blind-set",
+        action="store_true",
+        help="仅用于进入盲测前的中间阶段筛选：不强制要求 blind_set_id（若记录已引用 blind_set_id 仍强制核验访问日志）",
+    )
+    admit_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="以确定性 JSON 格式输出准入裁定结果（含覆盖边界声明）",
+    )
+
     return parser
 
 
@@ -1153,6 +1224,8 @@ def main() -> None:
         sys.exit(cmd_run(args))
     elif args.command == "run-risk-aware":
         sys.exit(cmd_run_risk_aware(args))
+    elif args.command == "check-admission":
+        sys.exit(cmd_check_admission(args))
     else:
         parser.print_help()
         sys.exit(1)
