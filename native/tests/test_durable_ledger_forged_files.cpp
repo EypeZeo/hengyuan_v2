@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <atomic>
 #include <cstdint>
 #include <cstring>
@@ -18,6 +19,7 @@
 #include <iterator>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 #ifdef _WIN32
@@ -115,18 +117,44 @@ protected:
     std::string wal_file(std::uint64_t epoch) const { return hy::DurableSpotLedgerStore::wal_path(audit_path(), epoch); }
     std::string tip_file(std::uint64_t epoch) const { return hy::DurableSpotLedgerStore::wal_tip_path(audit_path(), epoch); }
     std::string checkpoint_file(std::uint64_t epoch) const { return hy::DurableSpotLedgerStore::checkpoint_path(audit_path(), epoch); }
+    // Windows refuses a delete or an overwrite now and then for a few milliseconds (a handle another process, a scanner or the indexer still holds), and a
+    // file that is half removed or half written would be refused by the ledger for that alone. A removed file also stays "delete pending" for a moment,
+    // during which its name cannot be created again (a store starting afresh would fail to write its tip there). So the removal is retried until the name
+    // can be created again, and the writer until the file reads back as asked.
     static void remove_file(const std::string& path) {
-        std::error_code ec;
-        std::filesystem::remove(path, ec);
+        for (int attempt = 0; attempt < 500; ++attempt) {
+            std::error_code ec;
+            std::filesystem::remove(path, ec);
+            if (!std::filesystem::exists(path, ec) && !ec) {
+                bool creatable = false;
+                {
+                    std::ofstream probe(path, std::ios::binary | std::ios::trunc);
+                    creatable = probe.is_open();
+                }
+                std::filesystem::remove(path, ec);
+                if (creatable && !std::filesystem::exists(path, ec) && !ec) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                    return;
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        ADD_FAILURE() << "could not remove " << path;
     }
-
     static Bytes read_file(const std::string& path) {
         std::ifstream in(path, std::ios::binary);
         return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
     }
     static void write_file(const std::string& path, const Bytes& bytes) {
-        std::ofstream out(path, std::ios::binary | std::ios::trunc);
-        out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        for (int attempt = 0; attempt < 500; ++attempt) {
+            {
+                std::ofstream out(path, std::ios::binary | std::ios::trunc);
+                out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+            }
+            if (read_file(path) == bytes) return;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        ADD_FAILURE() << "could not write " << path;
     }
 
     // The store's MAC over `length` bytes of `bytes`, written at `at`.
