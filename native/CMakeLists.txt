@@ -1461,6 +1461,11 @@ if(HY_BUILD_TESTS)
     hengyuan_set_warnings(test_order_tracker)
     gtest_discover_tests(test_order_tracker)
 
+    add_executable(test_order_tracker_validation tests/test_order_tracker_validation.cpp)
+    target_link_libraries(test_order_tracker_validation PRIVATE hengyuan_core GTest::gtest_main)
+    hengyuan_set_warnings(test_order_tracker_validation)
+    gtest_discover_tests(test_order_tracker_validation)
+
     # SAFE-03 slice 1 guard (audit P1-002): drain_reconcile_events() takes its durable publisher as a trailing
     # DEFAULT argument, so a call site that leaves it out still compiles and publishes to memory with no
     # durable record. Every production call (include/ and src/) is pinned with its argument count, and

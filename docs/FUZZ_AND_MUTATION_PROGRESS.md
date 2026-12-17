@@ -12,7 +12,7 @@
 | F3 | 在远程验证机上长跑（address 档），语料与结果入库 | 已完成，等 CI 与合并 | [#389](https://github.com/EypeZeo/hengyuan_v2/pull/389) |
 | C1 | tools/mutation_sweep.py + mutation_targets.json + 自测 | 已提交，等 CI 与合并 | [#387](https://github.com/EypeZeo/hengyuan_v2/pull/387) |
 | C2 | 清扫 spot_ledger_projection、durable_spot_ledger、spot_ledger_feeder、spot_ledger_reconcile_gate | 进行中（projection 完成，durable 已清扫待补测试） | [#390](https://github.com/EypeZeo/hengyuan_v2/pull/390) |
-| C3 | 清扫 binance_private_rest 相关头、order_tracker | 未开始 | |
+| C3 | 清扫 binance_private_rest 相关头、order_tracker | 进行中（order_tracker 完成，binance_private_rest 待续） | |
 
 ## fuzz 基础设施（F1）
 
@@ -99,6 +99,19 @@ C2 进行中。
 - 事件哈希、状态哈希（含两个围栏）的黄金值：这两个哈希写进 WAL 帧与检查点，改动必须是有意的格式变更。
 
 存活的 14 个：等价变异 10 个，不可达的防御代码 3 个（见 `docs/MUTATION_SWEEP.md` 登记表），1 个只在越界读（未定义行为）时才有可观察差别。
+
+### order_tracker（C3 第一部分，已完成）
+
+200 个变异（全量 417 个，种子 1 抽样）：165 被杀、2 超时（按被检出计）、11 无法编译、22 存活且全部有书面理由、0 未决。第一轮清扫存活 46 个，新增 `native/tests/test_order_tracker_validation.cpp`（7 组用例）后未决存活降为 0：
+
+- `reconcile_backoff_delay_ms` 边界值（`base_interval_ms == 1`、`max_interval_ms == 1`、`backoff_multiplier == 0` 防除零）。
+- `OrderTracker::track` 空 COID 拒绝与 `for_each_active_record` 活跃槽过滤。
+- `is_legal_ambiguous_target` / `is_legal_query_target`（拒绝非法目标、`CancelRequested -> Expired`）。
+- `is_valid_query_result` 数值边界（负均价、零成交量伴非零均价、负 `exchange_order_id` 拒绝与 0 允许）。
+- `poll_once` 中 `pending_cancel.present()` 路径（订单号错配退回 `Inconclusive`、`Accepted`/`PartialFill` 重写为 `CancelRequested`、`Filled` 保持终态、`Inconclusive` 不误入）。
+- `ReconcileDurablePublisher::next_acked` 重映射帧写入失败、重映射成功但决议帧失败后的重试不双写，以及 `publish_planned` `intended_qty_ticks == 1` 上界拒绝超额成交量。
+
+存活的 22 个：等价变异 20 个、不可达防御代码 1 个（第 718 行）、越界读 UB 1 个（第 335 行，由 ASan 捕获），明细见 `docs/MUTATION_SWEEP.md`。
 
 ## 待 Owner 决定
 
