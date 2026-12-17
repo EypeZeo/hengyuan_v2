@@ -4,10 +4,25 @@
   "headers": {
     "spot_ledger_projection": {
       "path": "native/include/hengyuan/spot_ledger_projection.hpp",
-      "targets": ["test_spot_ledger_projection", "test_spot_ledger_epoch", "test_spot_ledger_property", "test_spot_ledger_property_sequences"],
-      "ctest_regex": "SpotLedgerProjection|DurableSpotLedgerTest|EpochRotationTest|LedgerPropertyTest|LedgerPropertySequenceTest",
+      "targets": ["test_spot_ledger_projection", "test_spot_ledger_epoch", "test_spot_ledger_property", "test_spot_ledger_property_sequences", "test_spot_ledger_validation"],
+      "ctest_regex": "SpotLedgerProjection|DurableSpotLedgerTest|EpochRotationTest|LedgerPropertyTest|LedgerPropertySequenceTest|SpotLedgerValidation",
       "skip": [],
-      "equivalent": []
+      "equivalent": [
+        {"operator": "swap_assignments", "line_text": "key.symbol_id = event.symbol_id;", "index": 0, "reason": "The two assignments that build the posting key set independent fields of a local; their order cannot be observed."},
+        {"operator": "int_plus", "line_text": "std::size_t length = 0;", "index": 0, "reason": "A coid whose first byte is zero is still refused: with the counter starting at 1 the character loop reads that zero byte and finds it outside the alphabet."},
+        {"operator": "int_plus", "line_text": "std::int64_t factor = 0;", "index": 0, "reason": "The initial value of `factor` is never read: pow10_i64 either sets it or the function returns first."},
+        {"operator": "true_false", "line_text": "if (!pow10_i64(static_cast<std::uint8_t>(distance), factor)) return false;", "index": 0, "reason": "Dead branch: pow10_i64 succeeds for every distance up to 18, and the scale checks above bound the distance by 18, so this refusal cannot be reached."},
+        {"operator": "relational", "line_text": "if (from_scale < to_scale) {", "index": 0, "reason": "Equal scales return earlier in the function, so `from_scale <= to_scale` selects the same branch for every input that reaches this line."},
+        {"operator": "int_plus", "line_text": "if (value > 0 && value > std::numeric_limits<std::int64_t>::max() / static_cast<std::int64_t>(factor)) return false;", "index": 0, "reason": "`value > 1` instead of `value > 0` differs only for value 1, and 1 * factor (at most 10^18) never overflows, so the bound is false for it either way."},
+        {"operator": "relational", "line_text": "if (value < 0 && value < std::numeric_limits<std::int64_t>::min() / static_cast<std::int64_t>(factor)) return false;", "index": 0, "reason": "`value <= 0` instead of `value < 0` differs only for value 0, and 0 is never below min / factor, so the bound is false for it either way."},
+        {"operator": "relational", "line_text": "if ((b > 0 && a > std::numeric_limits<std::int64_t>::max() - b) ||", "index": 0, "reason": "`b >= 0` instead of `b > 0` differs only for b == 0, and a > max - 0 is never true for an int64, so the overflow test is false for it either way."},
+        {"operator": "int_plus", "line_text": "std::int64_t base = 0, quote = 0, fee = 0;", "index": 2, "reason": "The initial values are never read: every one is assigned by ledger_rescale_exact before use, and a failed rescale returns before any of them is used."},
+        {"operator": "swap_assignments", "line_text": "order->cumulative_filled_qty_ticks = event.cumulative_filled_qty_ticks;", "index": 0, "reason": "The two assignments set independent fields of the same order; their order cannot be observed."},
+        {"operator": "swap_assignments", "line_text": "out.order_count = 0;", "index": 0, "reason": "The two assignments clear independent fields of the output; their order cannot be observed."},
+        {"operator": "and_or", "line_text": "if (seed.order_count > kLedgerMaxOrders || seed.fence_count > kLedgerMaxFences) return false;", "index": 0, "reason": "The count guard protects an out-of-bounds read of the seed arrays. With `&&` an oversized count that is the only oversized one reads past the array (undefined behaviour); nothing observable in a normal build, caught only by the address sanitizer tier, which runs test_spot_ledger_validation."},
+        {"operator": "delete_guard", "line_text": "if (name.size() >= sizeof(asset.asset)) return false;", "index": 0, "reason": "Defence in depth, unreachable: apply_delta_to is only called with asset names that valid_canonical_execution already limited to at most 15 characters."},
+        {"operator": "true_false", "line_text": "return false;", "index": 0, "reason": "Defence in depth, unreachable: assets_required() refuses (CapacityExceeded) every event that would need a slot beyond the table before apply_delta_to can run out of slots."}
+      ]
     },
     "durable_spot_ledger": {
       "path": "native/include/hengyuan/durable_spot_ledger.hpp",
