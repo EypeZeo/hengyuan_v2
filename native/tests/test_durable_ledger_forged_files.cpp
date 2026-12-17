@@ -6,6 +6,7 @@
 #include <gtest/gtest.h>
 #include <hengyuan/durable_spot_ledger.hpp>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -87,6 +88,8 @@ protected:
         static std::atomic<std::uint64_t> sequence{0};
         directory_ = std::filesystem::temp_directory_path() /
                      ("hy-spot-forged-" + std::to_string(process_id()) + "-" + std::to_string(++sequence));
+        std::error_code stale;
+        std::filesystem::remove_all(directory_, stale);  // a directory a killed run left behind under a reused process id
         std::filesystem::create_directories(directory_);
         std::array<std::byte, hy::kKekSize> kek{};
         for (std::size_t i = 0; i < kek.size(); ++i) kek[i] = static_cast<std::byte>(0x20 + i);
@@ -108,6 +111,12 @@ protected:
     std::string opening_file() const { return hy::DurableSpotLedgerStore::opening_path(audit_path()); }
     std::string seed_file(std::uint64_t epoch) const { return hy::DurableSpotLedgerStore::seed_path(audit_path(), epoch); }
     std::string wal_file(std::uint64_t epoch) const { return hy::DurableSpotLedgerStore::wal_path(audit_path(), epoch); }
+    std::string tip_file(std::uint64_t epoch) const { return hy::DurableSpotLedgerStore::wal_tip_path(audit_path(), epoch); }
+    std::string checkpoint_file(std::uint64_t epoch) const { return hy::DurableSpotLedgerStore::checkpoint_path(audit_path(), epoch); }
+    static void remove_file(const std::string& path) {
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+    }
 
     static Bytes read_file(const std::string& path) {
         std::ifstream in(path, std::ios::binary);
@@ -127,6 +136,31 @@ protected:
     }
     // A record whose MAC is its last kMacLen bytes (the opening snapshot and the epoch seed).
     void resign_trailing(Bytes& bytes) const { sign(bytes, bytes.size() - hy::kMacLen, bytes.size() - hy::kMacLen); }
+
+    // An anchor file (tip or checkpoint) is two 512-byte slots, each starting with one record of kSpotLedgerTipSize bytes:
+    // magic 8 | version | sequence u64 | state hash u64 | frame MAC 32 | key id u32 | MAC.
+    static constexpr std::size_t kSlot = 512, kRecVersion = 8, kRecSequence = 9, kRecStateHash = 17, kRecKeyId = 57, kRecMacContent = 61;
+    static std::uint64_t slot_sequence(const Bytes& file, std::size_t slot) {
+        std::uint64_t v = 0;
+        for (std::size_t i = 0; i < 8; ++i) v |= static_cast<std::uint64_t>(file[slot * kSlot + kRecSequence + i]) << (8U * i);
+        return v;
+    }
+    static std::uint64_t newest_sequence(const std::string& path) {
+        const auto file = read_file(path);
+        return std::max(slot_sequence(file, 0), slot_sequence(file, 1));
+    }
+    // The anchor file with only its newest record kept (the other slot is zeros), `tweak` applied to that record, and the record signed again.
+    template <class Tweak>
+    Bytes forged_anchor(Bytes file, Tweak&& tweak) const {
+        const std::size_t keep = slot_sequence(file, 1) > slot_sequence(file, 0) ? 1 : 0;
+        Bytes record(file.begin() + static_cast<std::ptrdiff_t>(keep * kSlot),
+                     file.begin() + static_cast<std::ptrdiff_t>(keep * kSlot + hy::kSpotLedgerTipSize));
+        tweak(record);
+        sign(record, kRecMacContent, kRecMacContent);
+        std::fill(file.begin(), file.end(), static_cast<unsigned char>(0));
+        std::copy(record.begin(), record.end(), file.begin() + static_cast<std::ptrdiff_t>(keep * kSlot));
+        return file;
+    }
 
     // True when a fresh store accepts the files as they are on disk now.
     bool recovers() const {
@@ -235,6 +269,7 @@ TEST_F(ForgedOpeningTest, ASignedFileOfTheWrongSizeIsRefused) {
 // ---- the epoch seed --------------------------------------------------------------------------------------------------------------------------
 
 // magic 8 | version | environment | order count | reserved | fence count lo, hi | reserved | reserved | account | uuid_lo | uuid_hi | epoch | ...
+constexpr std::size_t kSdPrevSequence = 48, kSdPrevStateHash = 56, kSdPrevMac = 64;
 constexpr std::size_t kSdVersion = 8, kSdEnvironment = 9, kSdOrderCount = 10, kSdReservedA = 11, kSdFencesLo = 12, kSdFencesHi = 13, kSdReservedB = 14,
                       kSdReservedC = 15, kSdAccount = 16, kSdUuidLo = 24, kSdUuidHi = 32, kSdEpoch = 40;
 
@@ -253,13 +288,25 @@ protected:
         original_ = read_file(seed_file(1));
         ASSERT_EQ(original_.size(), hy::kSpotLedgerSeedSize);
     }
+    // The seed's MAC is the genesis of its epoch's frame chain, so a seed signed again no longer fits the WAL, tip and checkpoint the epoch already has
+    // and would be refused for that alone. Those three are taken away while the seed is tried (the epoch then starts afresh from the seed), so the
+    // verdict is the seed's own, and put back afterwards.
     template <class Tweak>
-    bool accepted_after(Tweak&& tweak) {
+    bool accepted_after(Tweak&& tweak, bool keep_previous_tip = true) {
         auto bytes = original_;
         tweak(bytes);
         resign_trailing(bytes);
+        const std::string files[] = {wal_file(1), tip_file(1), checkpoint_file(1)};
+        std::vector<Bytes> saved;
+        for (const auto& f : files) saved.push_back(read_file(f));
+        const Bytes previous_tip = read_file(tip_file(0));
+        for (const auto& f : files) remove_file(f);
+        if (!keep_previous_tip) remove_file(tip_file(0));
         write_file(seed_file(1), bytes);
         const bool ok = recovers();
+        for (const auto& f : files) remove_file(f);
+        for (std::size_t i = 0; i < saved.size(); ++i) write_file(files[i], saved[i]);
+        write_file(tip_file(0), previous_tip);
         write_file(seed_file(1), original_);
         return ok;
     }
@@ -295,6 +342,19 @@ TEST_F(ForgedSeedTest, ASignedSeedWithAWrongHeaderFieldIsRefused) {
     EXPECT_FALSE(accepted_after([](Bytes& b) { b[b.size() - hy::kMacLen - 4] ^= 0x01; }));  // the key id
 }
 
+TEST_F(ForgedSeedTest, TheSeedIsReadByItsOwnMeritsOnceTheEpochHasNoFilesOfItsOwn) {
+    EXPECT_TRUE(accepted_after([](Bytes&) {}));
+    EXPECT_TRUE(accepted_after([](Bytes& b) { put_u64(b, kSdPrevStateHash, 1); }));  // only the sequence and the MAC of the last frame are linked
+}
+
+TEST_F(ForgedSeedTest, ASeedThatDisagreesWithTheClosedEpochsTipIsRefused) {
+    EXPECT_FALSE(accepted_after([](Bytes& b) { put_u64(b, kSdPrevSequence, 1); }));
+    EXPECT_FALSE(accepted_after([](Bytes& b) { b[kSdPrevMac] ^= 0x01; }));
+    // with the closed epoch's tip archived away there is nothing to compare against, and the seed's own MAC is all there is
+    EXPECT_TRUE(accepted_after([](Bytes& b) { put_u64(b, kSdPrevSequence, 1); }, false));
+    EXPECT_TRUE(accepted_after([](Bytes& b) { b[kSdPrevMac] ^= 0x01; }, false));
+}
+
 TEST_F(ForgedSeedTest, ASeedOfTheWrongSizeIsRefused) {
     auto longer = original_;
     longer.push_back(0);
@@ -306,6 +366,247 @@ TEST_F(ForgedSeedTest, ASeedOfTheWrongSizeIsRefused) {
     EXPECT_FALSE(recovers());
     write_file(seed_file(1), original_);
     EXPECT_TRUE(recovers());
+}
+
+// ---- the frames, tips and checkpoints of an epoch ---------------------------------------------------------------------------------------------
+
+// frame: magic 8 | version | type | 0 | 0 | sequence u64 | time | trade id | order id | symbol id u32 | side | 4 scales | 3 zeros | ... | previous MAC 32 | key id u32 |
+// reserved | MAC. The state these tests build is the late-fsync window: one complete frame whose tip never landed and whose checkpoint is still the one of the
+// empty ledger, the only state in which a frame can be signed again without the tip and the checkpoint contradicting it.
+constexpr std::size_t kFrVersion = 8, kFrType = 9, kFrZeroA = 10, kFrZeroB = 11, kFrSequence = 12, kFrTradeId = 28, kFrSide = 48, kFrZeros = 53,
+                      kFrPreviousMac = hy::kSpotLedgerKeyIdOffset - hy::kMacLen, kFrKeyId = hy::kSpotLedgerKeyIdOffset, kFrReserved = hy::kSpotLedgerKeyIdOffset + 4;
+
+class ForgedWalTest : public ForgedFilesTest {
+protected:
+    void SetUp() override {
+        ForgedFilesTest::SetUp();
+        {
+            auto store = make_store();
+            ASSERT_TRUE(store->recover());
+            ASSERT_EQ(store->record_opening_snapshot(opening()), hy::OpeningRecordResult::Recorded);
+            checkpoint0_ = read_file(checkpoint_file(0));
+            ASSERT_EQ(store->append_execution(fill(9001, 1)), hy::LedgerAppendResult::Applied);
+        }
+        wal_ = read_file(wal_file(0));
+        ASSERT_EQ(wal_.size(), hy::kSpotLedgerFrameSize);
+        tip_ = read_file(tip_file(0));
+    }
+    void arrange(const Bytes& wal) const {
+        write_file(wal_file(0), wal);
+        remove_file(tip_file(0));
+        write_file(checkpoint_file(0), checkpoint0_);
+    }
+    template <class Tweak>
+    bool accepted_after(Tweak&& tweak) {
+        auto bytes = wal_;
+        tweak(bytes);
+        sign(bytes, hy::kSpotLedgerMacContentSize, hy::kSpotLedgerMacOffset);
+        arrange(bytes);
+        const bool ok = recovers();
+        arrange(wal_);
+        return ok;
+    }
+    Bytes wal_, tip_, checkpoint0_;
+};
+
+TEST_F(ForgedWalTest, TheLateFsyncWindowRecoversAndAnchorsTheTipAgain) {
+    EXPECT_TRUE(accepted_after([](Bytes&) {}));
+    arrange(wal_);
+    auto store = make_store();
+    const bool first = store->recover();
+    ASSERT_TRUE(first) << static_cast<int>(store->status());
+    EXPECT_EQ(store->status(), hy::DurableLedgerStatus::Ready);
+    EXPECT_EQ(newest_sequence(tip_file(0)), 1U);
+    EXPECT_EQ(newest_sequence(checkpoint_file(0)), 1U);
+    EXPECT_EQ(store->append_execution(fill(9002, 2)), hy::LedgerAppendResult::Applied);
+}
+
+TEST_F(ForgedWalTest, ASignedFrameWithAWrongHeaderFieldIsRefused) {
+    EXPECT_TRUE(accepted_after([](Bytes& b) { put_u64(b, kFrTradeId, 77); }));  // a different but legal fill is a legal frame
+    EXPECT_FALSE(accepted_after([](Bytes& b) { b[0] ^= 0x01; }));
+    EXPECT_FALSE(accepted_after([](Bytes& b) { b[7] ^= 0x01; }));
+    EXPECT_FALSE(accepted_after([](Bytes& b) { b[kFrVersion] = 0; }));
+    EXPECT_FALSE(accepted_after([](Bytes& b) { b[kFrVersion] = 2; }));
+    EXPECT_FALSE(accepted_after([](Bytes& b) { b[kFrType] = 0; }));
+    EXPECT_FALSE(accepted_after([](Bytes& b) { b[kFrType] = 2; }));
+    EXPECT_FALSE(accepted_after([](Bytes& b) { b[kFrZeroA] = 1; }));
+    EXPECT_FALSE(accepted_after([](Bytes& b) { b[kFrZeroB] = 1; }));
+    EXPECT_FALSE(accepted_after([](Bytes& b) { put_u64(b, kFrSequence, 2); }));
+    EXPECT_FALSE(accepted_after([](Bytes& b) { put_u64(b, kFrSequence, 0); }));
+    EXPECT_FALSE(accepted_after([](Bytes& b) { b[kFrPreviousMac] ^= 0x01; }));
+    EXPECT_FALSE(accepted_after([](Bytes& b) { b[kFrKeyId] ^= 0x01; }));
+    EXPECT_FALSE(accepted_after([](Bytes& b) { b[kFrReserved] = 1; }));
+}
+
+TEST_F(ForgedWalTest, ASignedFrameThatIsNotACanonicalExecutionIsRefused) {
+    EXPECT_FALSE(accepted_after([](Bytes& b) { b[kFrSide] = 7; }));
+}
+
+TEST_F(ForgedWalTest, TheSigningHelperReproducesTheFramesOwnMac) {
+    auto bytes = wal_;
+    sign(bytes, hy::kSpotLedgerMacContentSize, hy::kSpotLedgerMacOffset);
+    EXPECT_EQ(bytes, wal_);
+}
+
+TEST_F(ForgedWalTest, TheReservedBytesOfAWrittenFrameAreZero) {
+    for (const std::size_t at : {kFrZeroA, kFrZeroB, kFrZeros, kFrZeros + 1, kFrZeros + 2, kFrReserved}) EXPECT_EQ(wal_[at], 0) << "byte " << at;
+    EXPECT_EQ(wal_[kFrVersion], 1);
+    EXPECT_EQ(wal_[kFrType], 1);
+}
+
+class ForgedAnchorTest : public ForgedFilesTest {
+protected:
+    void SetUp() override {
+        ForgedFilesTest::SetUp();
+        {
+            auto store = make_store();
+            ASSERT_TRUE(store->recover());
+            ASSERT_EQ(store->record_opening_snapshot(opening()), hy::OpeningRecordResult::Recorded);
+            ASSERT_EQ(store->append_execution(fill(9001, 1)), hy::LedgerAppendResult::Applied);
+            checkpoint1_ = read_file(checkpoint_file(0));
+            ASSERT_EQ(store->append_execution(fill(9002, 2)), hy::LedgerAppendResult::Applied);
+        }
+        wal_ = read_file(wal_file(0));
+        tip_ = read_file(tip_file(0));
+        checkpoint2_ = read_file(checkpoint_file(0));
+        ASSERT_EQ(wal_.size(), 2 * hy::kSpotLedgerFrameSize);
+        ASSERT_EQ(newest_sequence(tip_file(0)), 2U);
+        ASSERT_EQ(newest_sequence(checkpoint_file(0)), 2U);
+    }
+    void restore() const {
+        write_file(wal_file(0), wal_);
+        write_file(tip_file(0), tip_);
+        write_file(checkpoint_file(0), checkpoint2_);
+    }
+    template <class Tweak>
+    bool tip_accepted_after(Tweak&& tweak) {
+        write_file(tip_file(0), forged_anchor(tip_, tweak));
+        const bool ok = recovers();
+        restore();
+        return ok;
+    }
+    template <class Tweak>
+    bool checkpoint_accepted_after(Tweak&& tweak) {
+        write_file(checkpoint_file(0), forged_anchor(checkpoint1_, tweak));
+        const bool ok = recovers();
+        restore();
+        return ok;
+    }
+    Bytes wal_, tip_, checkpoint1_, checkpoint2_;
+};
+
+TEST_F(ForgedAnchorTest, ASignedTipOrCheckpointWithAWrongVersionOrKeyIdIsRefused) {
+    EXPECT_TRUE(tip_accepted_after([](Bytes&) {}));
+    EXPECT_FALSE(tip_accepted_after([](Bytes& r) { r[kRecVersion] = 0; }));
+    EXPECT_FALSE(tip_accepted_after([](Bytes& r) { r[kRecVersion] = 2; }));
+    EXPECT_FALSE(tip_accepted_after([](Bytes& r) { r[kRecKeyId] ^= 0x01; }));
+    EXPECT_TRUE(checkpoint_accepted_after([](Bytes&) {}));
+    EXPECT_FALSE(checkpoint_accepted_after([](Bytes& r) { r[kRecVersion] = 0; }));
+    EXPECT_FALSE(checkpoint_accepted_after([](Bytes& r) { r[kRecKeyId] ^= 0x01; }));
+}
+
+TEST_F(ForgedAnchorTest, ACheckpointBehindTheWalWithAWrongStateHashIsRefused) {
+    EXPECT_TRUE(checkpoint_accepted_after([](Bytes&) {}));  // a checkpoint one frame behind is the normal crash window
+    EXPECT_FALSE(checkpoint_accepted_after([](Bytes& r) { r[kRecStateHash] ^= 0x01; }));
+    EXPECT_FALSE(checkpoint_accepted_after([](Bytes& r) { r[kRecStateHash + 7] ^= 0x80; }));
+}
+
+TEST_F(ForgedAnchorTest, ACheckpointBehindTheWalIsBroughtForwardAndOneInStepIsLeftAlone) {
+    const auto in_step = read_file(checkpoint_file(0));
+    {
+        auto store = make_store();
+        ASSERT_TRUE(store->recover());
+        EXPECT_TRUE(store->retry_checkpoint());  // nothing to retry on a Ready store
+    }
+    EXPECT_EQ(read_file(checkpoint_file(0)), in_step);
+    write_file(checkpoint_file(0), checkpoint1_);
+    ASSERT_EQ(newest_sequence(checkpoint_file(0)), 1U);
+    EXPECT_TRUE(recovers());
+    EXPECT_EQ(newest_sequence(checkpoint_file(0)), 2U);
+}
+
+class ForgedStoreTest : public ForgedFilesTest {};
+
+TEST_F(ForgedStoreTest, ATipMissingFromAnEmptyWalIsRefused) {
+    {
+        auto store = make_store();
+        ASSERT_TRUE(store->recover());  // an empty WAL with its tip and checkpoint
+    }
+    EXPECT_TRUE(recovers());
+    remove_file(tip_file(0));
+    EXPECT_FALSE(recovers());
+}
+
+TEST_F(ForgedStoreTest, AnOversizedWalIsCapacityExceededAndEveryLaterAppendSaysSo) {
+    {
+        auto store = make_store();
+        ASSERT_TRUE(store->recover());
+        ASSERT_EQ(store->append_execution(fill(9001, 1)), hy::LedgerAppendResult::Applied);
+    }
+    auto wal = read_file(wal_file(0));
+    wal.resize(hy::kSpotLedgerFrameSize * hy::kLedgerMaxEvents + 1, 0);
+    write_file(wal_file(0), wal);
+    auto store = make_store();
+    EXPECT_FALSE(store->recover());
+    EXPECT_EQ(store->status(), hy::DurableLedgerStatus::CapacityExceeded);
+    EXPECT_EQ(store->append_execution(fill(9002, 2)), hy::LedgerAppendResult::CapacityExceeded);
+    EXPECT_FALSE(store->retry_checkpoint());
+}
+
+TEST_F(ForgedStoreTest, ACorruptStoreRefusesAppendsAndHasNothingToRetry) {
+    auto store = make_store();
+    ASSERT_TRUE(store->recover());
+    ASSERT_EQ(store->append_execution(fill(9001, 1)), hy::LedgerAppendResult::Applied);
+    store.reset();
+    auto wal = read_file(wal_file(0));
+    wal[0] ^= 0x01;
+    write_file(wal_file(0), wal);
+    store = make_store();
+    EXPECT_FALSE(store->recover());
+    EXPECT_EQ(store->status(), hy::DurableLedgerStatus::Corrupt);
+    EXPECT_EQ(store->append_execution(fill(9002, 2)), hy::LedgerAppendResult::Corrupt);
+    EXPECT_FALSE(store->retry_checkpoint());
+}
+
+TEST_F(ForgedStoreTest, ASeedGapOrAStaleSeedTemporaryDecidesTheEpoch) {
+    {
+        auto store = make_store();
+        ASSERT_TRUE(store->recover());
+        ASSERT_EQ(store->record_opening_snapshot(opening()), hy::OpeningRecordResult::Recorded);
+        ASSERT_EQ(store->append_execution(fill(9001, 1)), hy::LedgerAppendResult::Applied);
+        ASSERT_EQ(store->rotate_epoch(std::span<const std::int64_t>{}, kNow), hy::RotationResult::Rotated);
+    }
+    ASSERT_TRUE(recovers());
+    const auto seed = read_file(seed_file(1));
+    // epoch 3 on disk with no epoch 2: a gap is not something to guess about
+    write_file(seed_file(3), seed);
+    EXPECT_FALSE(recovers());
+    remove_file(seed_file(3));
+    EXPECT_TRUE(recovers());
+    // a seed temporary of the next epoch is a write that never completed: removed, and the store opens in epoch 1
+    write_file(seed_file(2) + ".tmp", seed);
+    EXPECT_TRUE(recovers());
+    EXPECT_FALSE(std::filesystem::exists(seed_file(2) + ".tmp"));
+    // one that cannot be removed (a directory with something in it) fails closed
+    std::filesystem::create_directories(seed_file(2) + ".tmp");
+    write_file(seed_file(2) + ".tmp/x", seed);
+    EXPECT_FALSE(recovers());
+    std::error_code ec;
+    std::filesystem::remove_all(seed_file(2) + ".tmp", ec);
+    EXPECT_TRUE(recovers());
+}
+
+TEST_F(ForgedStoreTest, AConfigWithoutAnIdentityIsRefused) {
+    const auto status = [&](hy::StoreEnvironment env, std::uint64_t account, std::uint64_t lo, std::uint64_t hi, std::uint32_t key) {
+        hy::DurableSpotLedgerStore store(hy::DurableSpotLedgerConfig{audit_path(), env, account, lo, hi, key}, *keys_);
+        return store.recover();
+    };
+    EXPECT_FALSE(status(static_cast<hy::StoreEnvironment>(99), 42, 11, 31, 1));
+    EXPECT_FALSE(status(hy::StoreEnvironment::Testnet, 0, 11, 31, 1));
+    EXPECT_FALSE(status(hy::StoreEnvironment::Testnet, 42, 0, 0, 1));
+    EXPECT_FALSE(status(hy::StoreEnvironment::Testnet, 42, 11, 31, 0));
+    EXPECT_TRUE(status(hy::StoreEnvironment::Testnet, 42, 0, 31, 1));
+    EXPECT_TRUE(status(hy::StoreEnvironment::Testnet, 42, 11, 0, 1));
 }
 
 }  // namespace
