@@ -11,7 +11,7 @@
 | M2 | 随机序列 + 多次崩溃 + 撕裂尾部 + recover() 幂等 + 浸泡入口 | 已合并（2026-12-15） | [#384](https://github.com/EypeZeo/hengyuan_v2/pull/384) |
 | M3 | 纪元切换（会话内与启动时）与崩溃的组合，不变量 I4 | 已合并（2026-12-15） | [#385](https://github.com/EypeZeo/hengyuan_v2/pull/385) |
 | M4 | feeder 与 gate 层（经 drain_user_data_events 的真实 drain 路径），不变量 I5 I6 | 已提交，等 CI 与合并 | [#388](https://github.com/EypeZeo/hengyuan_v2/pull/388) |
-| M5 | 浸泡：address / none / thread 层，累计不少于 1,000,000 条随机序列，零违例 | 未开始 | |
+| M5 | 浸泡：address / none / thread 层，累计不少于 1,000,000 条随机序列，零违例 | 已完成（2026-12-17，累计 1,012,000 条，零违例）；thread 档不适用 | 本 PR |
 
 ## 不变量清单与依据
 
@@ -82,7 +82,21 @@ M1、M2、M3、M4 暂无缺陷。
 
 ## 浸泡结果
 
-尚未开始（M5）。
+M5 在远程验证机（GCC 14，2 核）上跑完，四个属性测试（`test_spot_ledger_property_sequences`、`_epochs`、`_feeder`、`_gate`）按块运行，每块用不同的起始种子，种子区间互不重叠。一个 `HY_PROP_SEEDS` 单位是 22 条序列，数字取自测试自己打印的 `sequences=`。账本的文件放在 tmpfs 上（fsync 在内存里完成，这是能跑到百万级的原因）。
+
+| 档 | 构建 | 序列数 | 块数 | 起始种子区间 | 失败 |
+|---|---|---|---|---|---|
+| none | GCC 14 Release，无 sanitizer | 704,000 | 64 | 2,000,000 – 2,252,000（每块 +4,000） | 0 |
+| address | GCC 14 RelWithDebInfo，ASan + UBSan，`detect_leaks=1`、`detect_stack_use_after_return=1`、`halt_on_error=1` | 308,000 | 28 | 10,000,000 起（每块 +4,000） | 0 |
+| 合计 | | 1,012,000 | | | 0 |
+
+分测试：none 档 sequences 128,000、epochs 128,000、feeder 192,000、gate 256,000；address 档 sequences 56,000、epochs 56,000、feeder 84,000、gate 112,000。每块每个测试的退出码都是 0，没有任何违例，没有保存任何失败日志。
+
+偏差和没做的事：
+
+- **thread 档不适用，没有跑。** 四个属性测试是单线程的，没有共享状态；CLAUDE.md 要求的"两个 `tsan_control_*` 负对照必须仍然失败"属于改动并发代码时的验证，本任务没有改并发代码，也没有改任何生产代码。
+- **没有跑完整的 `wsl_verify.sh all`。** 本机 WSL2 连续两次失败，按 CLAUDE.md 改用远程验证机；该机器上跑的是上面两档。完整矩阵（含 TSan 与 arm64 弱内存序）由 CI 在 PR 上跑。
+- address 档用 `HY_SANITIZER=address`（ASan + UBSan）、RelWithDebInfo，编译选项 `-O2 -DNDEBUG`；none 档是 Release。
 
 ## 待 Owner 决定
 
