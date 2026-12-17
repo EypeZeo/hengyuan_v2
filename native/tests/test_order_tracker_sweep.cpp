@@ -755,3 +755,53 @@ TEST_F(SweepDrainTest, ARealSweepEndToEndThroughTheRingsLeavesMemoryConsistentAt
     EXPECT_EQ(seen_.calls[0].net_qty, 100);
     EXPECT_EQ(seen_.calls[0].durable_frames, 1U);
 }
+
+TEST_F(SweepTrackerTest, CapacityDroppedInboundOrderFailsClosedInSweepUnresolved) {
+    const auto t0 = hy::test::reconcile_at_ms(1000);
+    char coid[32];
+    for (std::size_t i = 0; i < OrderTracker::capacity(); ++i) {
+        std::snprintf(coid, sizeof(coid), "HY-FULL-%zu", i);
+        ASSERT_TRUE(tracker_.track(InFlightHandle{i, 1}, make_record(coid, OrderState::Ambiguous), t0));
+        exchange_.answers[coid] = filled_all();
+    }
+    ASSERT_TRUE(inbound_.try_push(ReconcileIngress{InFlightHandle{99, 1}, make_record("HY-LOST", OrderState::Ambiguous)}));
+    ASSERT_TRUE(requests_.try_push(SweepRequest{1}));
+
+    // Poll enough ticks to answer/untrack all 64 tracked orders (max_queries_per_tick defaults to 16).
+    std::vector<ReconcileEvent> events;
+    for (int tick = 0; tick < 8; ++tick) {
+        poll_once(tracker_, inbound_, outbound_, port_, policy_, hy::test::reconcile_at_ms(1000 + tick * 100),
+                  OrderRecord::kClockUnset, &job_);
+        auto batch = pop_all(outbound_);
+        events.insert(events.end(), batch.begin(), batch.end());
+    }
+
+    EXPECT_EQ(tracker_.count(), 0U);
+    EXPECT_EQ(tracker_.ingress_stats().dropped_capacity_exhausted, 1U);
+    EXPECT_EQ(tracker_.ingress_stats().last_dropped_coid.view(), "HY-LOST");
+    ASSERT_EQ(marker_count(events), 1U);
+    const auto it = std::find_if(events.begin(), events.end(), is_marker);
+    ASSERT_NE(it, events.end());
+    EXPECT_EQ(it->sweep_epoch, 1U);
+    EXPECT_EQ(it->sweep_unresolved, 1U) << "capacity-dropped inbound order must keep sweep fail-closed";
+}
+
+TEST_F(SweepTrackerTest, DuplicateInboundDropIsObservedWithoutFalselyFailingSweep) {
+    const auto t0 = hy::test::reconcile_at_ms(1000);
+    ASSERT_TRUE(tracker_.track(InFlightHandle{0, 1}, make_record("HY-ONCE", OrderState::Ambiguous), t0));
+    exchange_.answers["HY-ONCE"] = filled_all();
+
+    ASSERT_TRUE(inbound_.try_push(ReconcileIngress{InFlightHandle{1, 1}, make_record("HY-ONCE", OrderState::Ambiguous)}));
+    ASSERT_TRUE(requests_.try_push(SweepRequest{2}));
+
+    poll_once(tracker_, inbound_, outbound_, port_, policy_, t0, OrderRecord::kClockUnset, &job_);
+    const auto events = pop_all(outbound_);
+
+    EXPECT_EQ(tracker_.ingress_stats().dropped_duplicate_coid, 1U);
+    EXPECT_EQ(tracker_.ingress_stats().last_dropped_status, OrderTrackStatus::DuplicateClientOrderId);
+    ASSERT_EQ(marker_count(events), 1U);
+    const auto it = std::find_if(events.begin(), events.end(), is_marker);
+    ASSERT_NE(it, events.end());
+    EXPECT_EQ(it->sweep_epoch, 2U);
+    EXPECT_EQ(it->sweep_unresolved, 0U) << "duplicate COID is already tracked and answered; sweep stays clean";
+}
