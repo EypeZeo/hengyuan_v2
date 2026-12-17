@@ -89,3 +89,21 @@ python tools/mutation_sweep.py --self-test
 | 1125 | `safe_delta_qty_ticks > 0` 改 `>=` | 等价 | `PositionTruth::apply_fill()` 入口即有 `if (qty_delta_ticks <= 0) return;`，传 0 为无操作 |
 
 被新测试杀死的 24 个存活变异（23 杀 + 1 编译期拦截）见 `native/tests/test_order_tracker_validation.cpp`（退避边界与零倍乘防除零、空 COID 拒绝、`for_each_active_record`、`is_legal_ambiguous_target`/`is_legal_query_target`、`is_valid_query_result` 负价/零量非零价/负与零交易所订单号、`pending_cancel` 错单号与在途重写、`ReconcileDurablePublisher` 重映射失败与重试不双写、`publish_planned` `intended_qty_ticks == 1` 边界）。
+
+### spot_ledger_feeder.hpp
+
+清扫结果：198 个变异（固定种子 1 抽样 200 个，2 个无法生成），175 杀、0 超时、7 无法编译、16 存活（全部在配置的 `equivalent` 里）、0 未决。首轮 48 个存活；新增 `test_spot_ledger_feeder_boundaries`（20 个用例）后降为 16。
+
+| 行 | 变异 | 结论 | 理由 |
+|---|---|---|---|
+| 93、181、279 | 循环 `<` 改 `<=` | 等价（仅满表才越界） | 多访问最后一槽之后的零值 Meta 或不存在的订单槽：不含交易所 id、未关闭、`order_at` 拒绝，都被跳过；只有表满时才会越界读 |
+| 117、164、165 | 局部变量初值 | 等价 | 初值从不被读：转换函数先赋值，失败时在使用前已返回 |
+| 119 | `out.count >= out.orders.size()` 改 `>` | 等价 | `orders` 与 feeder 的表都是 `kMaxInFlight` 个，每个订单至多加一个 bound，`count` 在最后一个订单之前到不了容量 |
+| 124、197 | `exchange_order_id > 0` 改 `>=` | 等价 | id 为 0 时 `posted_qty_balance_ticks` 找不到订单，置 0 并返回 true；`has_order(0)` 为 false |
+| 125 | `out.complete = false` 改 true | 死代码 | 账本里某订单的累计量，一定是同一数量以同样的 tick 记到基础资产余额后才存在，所以意图量能转换时它也不会溢出 |
+| 131、172、173 | 相邻赋值交换 | 等价 | 写互不相关的字段，顺序不可观察 |
+| 132 | `intended > posted` 改 `>=` | 等价 | 相等时两个分支都是 0 |
+| 218 | `exchange_order_id > 0` 改 `>=` | 等价 | `is_fenced(0)` 为 false：只有正的交易所 id 才会被围栏 |
+| 253 | `meta_count_ < meta_.size()` 改 `<=` | 等价 | `meta_` 与表同为 `kMaxInFlight`，Meta 只与表项一同新增，表接受订单时 Meta 表一定没满 |
+
+被新测试杀死的变异见 `native/tests/test_spot_ledger_feeder_boundaries.cpp`：交易所 id 为 1 的订单、没有 id 的订单从报告里取 id 且不被无 id 报告清掉、没有 id 的保留订单、关闭的订单、过小的输出表且不越界写、bound 等于意图量减账本已记、多订单各用各的数量、无法界定的订单（未知数量、未知 symbol、超出余额精度的 scale）、`order_side_entry` 的各项拒绝、非执行报告被忽略、trade id 为 0 与 -1、同一订单重复登记、表满的丢弃计数、仍被账本持有的已关闭订单不被驱逐、轮换后被驱逐订单的重复送达不算异常。
