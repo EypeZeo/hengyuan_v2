@@ -129,6 +129,36 @@
       "ctest_regex": "InFlightBoundsTest|OrderSideTest|ReconcileGateLabelTest|ReconcileGateOrderSideTest|ReconcileGateTest|ReconcileGateWiring",
       "skip": [],
       "equivalent": []
+    },
+    "order_tracker": {
+      "path": "native/include/hengyuan/order_tracker.hpp",
+      "targets": ["test_order_tracker", "test_order_tracker_sweep", "test_sweep_orchestrator", "test_order_tracker_validation"],
+      "ctest_regex": "DrainDurableTest|DrainEventsTest|OrderTrackerSweepBookkeeping|OrderTrackerTest|OrderTrackerValidation|ReconcileDurablePublisherSurface|ReconcileEventPriorState|SweepDrainTest|SweepOrchestratorTest|SweepTrackerTest",
+      "skip": [],
+      "equivalent": [
+        {"operator": "relational", "line_text": "if (policy.base_interval_ms <= 0 || policy.max_interval_ms <= 0) {", "index": 1, "reason": "When base_interval_ms > 0 and max_interval_ms == 0, line 198 (`interval > policy.max_interval_ms`) still returns 0; when base_interval_ms <= 0, the left arm already triggers."},
+        {"operator": "delete_guard", "line_text": "if (interval > policy.max_interval_ms) return policy.max_interval_ms;", "index": 0, "reason": "Redundant early return: both the loop overflow guard (line 202, for attempt > 0) and the final clamp (line 209, for attempt == 0) clamp any interval > max_interval_ms to max_interval_ms."},
+        {"operator": "relational", "line_text": "if (interval > policy.max_interval_ms) return policy.max_interval_ms;", "index": 0, "reason": "When interval == max_interval_ms, any positive multiplier >= 1 keeps interval == max_interval_ms or saturates at max_interval_ms via line 202/209."},
+        {"operator": "swap_assignments", "line_text": "slots_[i].last_poll_ms = kNeverPolled;", "index": 0, "reason": "The two assignments initialise independent fields of the same slot; their order cannot be observed."},
+        {"operator": "relational", "line_text": "if (count_ > 0) --count_;", "index": 0, "reason": "Defensive guard: untrack() only reaches this line after finding an active slot, so count_ >= 1 is an invariant and count_ > 0 and count_ >= 0 are both always true."},
+        {"operator": "relational", "line_text": "for (std::size_t i = 0; i < kMaxInFlight; ++i) {", "index": 0, "reason": "Out-of-bounds read of slots_[kMaxInFlight] (undefined behaviour): not reliably observable in an uninstrumented MSVC build, caught by the address sanitizer tier."},
+        {"operator": "relational", "line_text": "return n > std::numeric_limits<std::uint32_t>::max() ? std::numeric_limits<std::uint32_t>::max() : static_cast<std::uint32_t>(n);", "index": 0, "reason": "When n == UINT32_MAX, both ternary branches evaluate to UINT32_MAX."},
+        {"operator": "delete_guard", "line_text": "if (coid.empty()) return kNotFound;", "index": 0, "reason": "Equivalent short-circuit: track() rejects empty COIDs, so no active slot holds an empty COID and the full scan still returns kNotFound."},
+        {"operator": "swap_assignments", "line_text": "ar.resulting_state = ev.resulting_state;", "index": 0, "reason": "The two assignments set independent fields of a local AuditRecord; their order cannot be observed."},
+        {"operator": "swap_assignments", "line_text": "ar.resulting_state = OrderState::Ambiguous;", "index": 0, "reason": "The two assignments set independent fields of a local AuditRecord; their order cannot be observed."},
+        {"operator": "delete_guard", "line_text": "if (escalated.transition_to(OrderState::EscalatedToOperator) != TransitionResult::Ok) return;", "index": 0, "reason": "Unreachable defensive check: only reached inside `if (ambiguous)` where Ambiguous -> EscalatedToOperator always succeeds, and line 722 assigns ev.resulting_state directly without reading escalated.state."},
+        {"operator": "swap_assignments", "line_text": "ev.symbol_id = escalated.symbol_id;", "index": 0, "reason": "The two assignments set independent fields of a local ReconcileEvent; their order cannot be observed."},
+        {"operator": "swap_assignments", "line_text": "ev.exchange_order_id = escalated.exchange_order_id;", "index": 0, "reason": "The two assignments set independent fields of a local ReconcileEvent; their order cannot be observed."},
+        {"operator": "swap_assignments", "line_text": "attempted.filled_qty_ticks = result.filled_qty_ticks;", "index": 0, "reason": "The two assignments set independent fields of a local OrderRecord; their order cannot be observed."},
+        {"operator": "swap_assignments", "line_text": "ev.avg_fill_price_ticks = resolved.avg_fill_price_ticks;", "index": 0, "reason": "The two assignments set independent fields of a local ReconcileEvent; their order cannot be observed."},
+        {"operator": "swap_assignments", "line_text": "ev.symbol_id = resolved.symbol_id;", "index": 0, "reason": "The two assignments set independent fields of a local ReconcileEvent; their order cannot be observed."},
+        {"operator": "swap_assignments", "line_text": "marker.kind = ReconcileEventKind::SweepDone;", "index": 0, "reason": "The two assignments set independent fields of a local ReconcileEvent; their order cannot be observed."},
+        {"operator": "swap_assignments", "line_text": "marker.sweep_epoch = sweep_epoch;", "index": 0, "reason": "The two assignments set independent fields of a local ReconcileEvent; their order cannot be observed."},
+        {"operator": "swap_assignments", "line_text": "has_pending_ = true;", "index": 0, "reason": "The two assignments set independent boolean members of ReconcileDurablePublisher; their order cannot be observed."},
+        {"operator": "swap_assignments", "line_text": "record_out = record;", "index": 0, "reason": "The two assignments write independent targets (an output parameter and a member flag); their order cannot be observed."},
+        {"operator": "swap_assignments", "line_text": "ev_out = pending_;", "index": 0, "reason": "The two assignments write independent output parameters; their order cannot be observed."},
+        {"operator": "relational", "line_text": "if (position_truth && safe_delta_qty_ticks > 0) {", "index": 0, "reason": "PositionTruth::apply_fill() begins with `if (qty_delta_ticks <= 0) return;`, so passing 0 is an exact no-op."}
+      ]
     }
   }
 }

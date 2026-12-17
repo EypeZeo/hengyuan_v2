@@ -230,14 +230,16 @@ def test_run_risk_aware_registers_the_same_way(tmp_path: Any, monkeypatch: pytes
 # ---------------------------------------------------------------------------
 
 
-def blind_args(*, ohlcv: Path, signals: Path, registry: Path, access_log: Path, manifest: Path,
+def blind_args(*, ohlcv: Path, registry: Path, access_log: Path, manifest: Path,
                blind_set_id: str, trial_id: str, run_id: str | None = None) -> list[str]:
     argv = [
         "run",
         "--ohlcv",
         str(ohlcv),
-        "--signals",
-        str(signals),
+        "--strategy",
+        STRATEGY_SPEC,
+        "--strategy-params",
+        '{"fast_window": 3, "slow_window": 5}',
         "--fee-source",
         "research_assumption",
         "--experiment-registry",
@@ -258,16 +260,14 @@ def blind_args(*, ohlcv: Path, signals: Path, registry: Path, access_log: Path, 
 
 def test_a_fresh_blind_set_records_one_final_evaluation(tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     ohlcv = tmp_path / "ohlcv.csv"
-    signals = tmp_path / "signals.csv"
     registry_path = tmp_path / "experiments.jsonl"
     access_log = tmp_path / "blind_access.jsonl"
     manifest = tmp_path / "holdout_manifest.txt"
     manifest.write_text("frozen holdout content", encoding="utf-8")
     write_ohlcv_csv(ohlcv)
-    write_signals_csv(signals)
     monkeypatch.chdir(tmp_path)
 
-    argv = blind_args(ohlcv=ohlcv, signals=signals, registry=registry_path, access_log=access_log,
+    argv = blind_args(ohlcv=ohlcv, registry=registry_path, access_log=access_log,
                       manifest=manifest, blind_set_id="holdout-2026", trial_id="t-blind")
     assert cmd_run(build_parser().parse_args(argv)) == 0
 
@@ -278,18 +278,22 @@ def test_a_fresh_blind_set_records_one_final_evaluation(tmp_path: Any, monkeypat
 
     record = ExperimentRegistry(registry_path).all_records()[0]
     assert record.blind_set_id == "holdout-2026"
+    assert record.causal_check is CausalCheck.PREFIX_DIFFERENTIAL
     assert dict(record.parameters)["blind_set_sha256"].startswith("sha256:")
-    assert not is_admission_eligible(record)  # --signals 路径：index_only 不能承载冻结评估结论
+    assert not is_admission_eligible(record)  # 全样本回测无训练窗口，仍不满足准入必要条件
 
     # 复用同一个盲测库的第二次评估在事前被拒绝（一个盲测库只服务一次冻结评估）。
-    rerun = blind_args(ohlcv=ohlcv, signals=signals, registry=registry_path, access_log=access_log,
+    rerun = blind_args(ohlcv=ohlcv, registry=registry_path, access_log=access_log,
                        manifest=manifest, blind_set_id="holdout-2026", trial_id="t-blind-2", run_id="t-blind-2")
     assert cmd_run(build_parser().parse_args(rerun)) == 1
     assert len(ExperimentRegistry(registry_path).all_records()) == 1  # 登记未发生
     assert len(log.all_accesses()) == 1  # 访问日志没有新增违约记录
 
 
-def test_a_tainted_blind_set_is_refused_before_anything_runs(tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(("command", "runner"), [("run", cmd_run), ("run-risk-aware", cmd_run_risk_aware)])
+def test_precomputed_signals_are_refused_from_spending_a_blind_set(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch, capsys: Any, command: str, runner: Any
+) -> None:
     ohlcv = tmp_path / "ohlcv.csv"
     signals = tmp_path / "signals.csv"
     registry_path = tmp_path / "experiments.jsonl"
@@ -298,6 +302,40 @@ def test_a_tainted_blind_set_is_refused_before_anything_runs(tmp_path: Any, monk
     manifest.write_text("frozen holdout content", encoding="utf-8")
     write_ohlcv_csv(ohlcv)
     write_signals_csv(signals)
+    monkeypatch.chdir(tmp_path)
+
+    argv = [
+        command,
+        "--ohlcv",
+        str(ohlcv),
+        "--signals",
+        str(signals),
+        "--fee-source",
+        "research_assumption",
+        "--experiment-registry",
+        str(registry_path),
+        "--blind-set-access-log",
+        str(access_log),
+        "--blind-set-id",
+        "holdout-2026",
+        "--blind-set-manifest",
+        str(manifest),
+        "--trial-id",
+        "t-sig-blind",
+    ]
+    assert runner(build_parser().parse_args(argv)) == 1
+    assert "index_only" in capsys.readouterr().err
+    assert not registry_path.exists()
+    assert BlindSetAccessLog(access_log).status_of("holdout-2026") is BlindSetStatus.UNTOUCHED
+
+
+def test_a_tainted_blind_set_is_refused_before_anything_runs(tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    ohlcv = tmp_path / "ohlcv.csv"
+    registry_path = tmp_path / "experiments.jsonl"
+    access_log = tmp_path / "blind_access.jsonl"
+    manifest = tmp_path / "holdout_manifest.txt"
+    manifest.write_text("frozen holdout content", encoding="utf-8")
+    write_ohlcv_csv(ohlcv)
 
     # 研究目的的读取污染该集合（如实登记，V-16）。
     log = BlindSetAccessLog(access_log)
@@ -305,7 +343,7 @@ def test_a_tainted_blind_set_is_refused_before_anything_runs(tmp_path: Any, monk
                               accessed_at_utc=datetime.now(UTC), recorded_by="researcher-a", trial_id=None))
     monkeypatch.chdir(tmp_path)
 
-    argv = blind_args(ohlcv=ohlcv, signals=signals, registry=registry_path, access_log=access_log,
+    argv = blind_args(ohlcv=ohlcv, registry=registry_path, access_log=access_log,
                       manifest=manifest, blind_set_id="holdout-2026", trial_id="t-tainted")
     assert cmd_run(build_parser().parse_args(argv)) == 1
     assert not registry_path.exists()  # 登记未发生
@@ -314,19 +352,19 @@ def test_a_tainted_blind_set_is_refused_before_anything_runs(tmp_path: Any, monk
 
 def test_a_missing_manifest_is_a_parameter_error(tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     ohlcv = tmp_path / "ohlcv.csv"
-    signals = tmp_path / "signals.csv"
     registry_path = tmp_path / "experiments.jsonl"
     access_log = tmp_path / "blind_access.jsonl"
     write_ohlcv_csv(ohlcv)
-    write_signals_csv(signals)
     monkeypatch.chdir(tmp_path)
 
     argv = [
         "run",
         "--ohlcv",
         str(ohlcv),
-        "--signals",
-        str(signals),
+        "--strategy",
+        STRATEGY_SPEC,
+        "--strategy-params",
+        '{"fast_window": 3, "slow_window": 5}',
         "--fee-source",
         "research_assumption",
         "--experiment-registry",

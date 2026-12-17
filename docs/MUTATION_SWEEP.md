@@ -71,3 +71,21 @@ python tools/mutation_sweep.py --self-test
 | 867 | `decode_tip` 的长度检查（两个变异） | 死代码 | 唯一调用方传入的 span 恰为 `kSpotLedgerTipSize` 字节 |
 
 被新测试杀死的变异见 `native/tests/test_durable_ledger_forged_files.cpp`：开篇快照和种子的每个头字段与资产槽、种子与上一个 epoch 的 tip 的衔接、帧头与规范化校验、保留字节为零、tip/checkpoint 的版本与密钥号、checkpoint 落后时的状态哈希、WAL 超容量、种子缺口与残留临时文件、配置缺省身份、锚文件写失败。
+
+### order_tracker.hpp
+
+清扫结果：200 个变异（总计 417 个，固定种子 1 抽样 200 个），165 杀、2 超时（变异使测试挂起，按被检出计）、11 无法编译、22 存活（全部在配置的 `equivalent` 里）、0 未决。
+
+| 行 | 变异 | 结论 | 理由 |
+|---|---|---|---|
+| 194 | `max_interval_ms <= 0` 改 `<` | 等价 | `base > 0` 且 `max == 0` 时第 198 行仍返回 0；`base <= 0` 时左支已命中 |
+| 198 | 删除 `interval > max` 提前返回 / `>` 改 `>=` | 等价 | 第 202 行（`attempt > 0`）与第 209 行（`attempt == 0`）在所有路径上都把结果钳到 `max_interval_ms` |
+| 256、564、591、728、730、815、837、838、878、879、975、986、1029 | 相邻赋值交换（13 处） | 等价 | 两条赋值写互不相关的结构体字段或独立成员/输出参数，顺序不可观察 |
+| 269 | `count_ > 0` 改 `>=` | 防御性等价 | `untrack()` 仅在找到活跃槽后到达此处，`count_ >= 1` 恒为不变量 |
+| 335 | `i < kMaxInFlight` 改 `<=` | 仅越界读才可观察 | 越界读取 `slots_[kMaxInFlight]` 属未定义行为，普通 MSVC 构建不可靠观测，由 ASan（address 档）捕获 |
+| 350 | `n > UINT32_MAX` 改 `>=` | 等价 | `n == UINT32_MAX` 时三目两侧均返回 `UINT32_MAX` |
+| 370 | 删除 `if (coid.empty()) return kNotFound;` | 等价 | `track()` 拒绝空 COID，无活跃槽持有空串，完整线性扫描仍返回 `kNotFound` |
+| 718 | 删除 `escalated.transition_to(EscalatedToOperator)` 失败返回 | 死代码（防御） | 仅在 `ambiguous` 分支内到达，`Ambiguous -> EscalatedToOperator` 恒成功，且第 722 行直接赋 `ev.resulting_state` |
+| 1125 | `safe_delta_qty_ticks > 0` 改 `>=` | 等价 | `PositionTruth::apply_fill()` 入口即有 `if (qty_delta_ticks <= 0) return;`，传 0 为无操作 |
+
+被新测试杀死的 24 个存活变异（23 杀 + 1 编译期拦截）见 `native/tests/test_order_tracker_validation.cpp`（退避边界与零倍乘防除零、空 COID 拒绝、`for_each_active_record`、`is_legal_ambiguous_target`/`is_legal_query_target`、`is_valid_query_result` 负价/零量非零价/负与零交易所订单号、`pending_cancel` 错单号与在途重写、`ReconcileDurablePublisher` 重映射失败与重试不双写、`publish_planned` `intended_qty_ticks == 1` 边界）。

@@ -1206,6 +1206,18 @@ if(HY_BUILD_TESTS)
     hengyuan_set_warnings(test_strategy_spec_consistency)
     gtest_discover_tests(test_strategy_spec_consistency)
 
+    # PLAN-07: end-to-end Python <-> C++ replay parity (StreamingEvaluator ->
+    # TargetPositionPlanner -> SpotLedgerProjection / DurableSpotLedgerStore restart).
+    add_executable(test_plan07_parity tests/test_plan07_parity.cpp)
+    target_link_libraries(test_plan07_parity PRIVATE hengyuan_strategy_spec hengyuan_core simdjson GTest::gtest_main)
+    if(_simdjson_inc)
+        target_include_directories(test_plan07_parity SYSTEM PRIVATE ${_simdjson_inc})
+    endif()
+    target_compile_definitions(test_plan07_parity PRIVATE
+        HY_PLAN07_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/plan07")
+    hengyuan_set_warnings(test_plan07_parity)
+    gtest_discover_tests(test_plan07_parity)
+
     # 批次 6 6a-2: HoldingStateTracker -- pure value-type state machine, header-only
     # (hengyuan_core only, no Boost/OpenSSL/strategy_spec dependency of its own).
     add_executable(test_holding_state_tracker tests/test_holding_state_tracker.cpp)
@@ -1453,6 +1465,11 @@ if(HY_BUILD_TESTS)
     target_link_libraries(test_order_tracker PRIVATE hengyuan_core GTest::gtest_main)
     hengyuan_set_warnings(test_order_tracker)
     gtest_discover_tests(test_order_tracker)
+
+    add_executable(test_order_tracker_validation tests/test_order_tracker_validation.cpp)
+    target_link_libraries(test_order_tracker_validation PRIVATE hengyuan_core GTest::gtest_main)
+    hengyuan_set_warnings(test_order_tracker_validation)
+    gtest_discover_tests(test_order_tracker_validation)
 
     # SAFE-03 slice 1 guard (audit P1-002): drain_reconcile_events() takes its durable publisher as a trailing
     # DEFAULT argument, so a call site that leaves it out still compiles and publishes to memory with no
