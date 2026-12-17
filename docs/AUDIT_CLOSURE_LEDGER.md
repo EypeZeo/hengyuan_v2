@@ -120,7 +120,7 @@ Code 与 Contract 两段永不可 `NA`。仓库至今没有任何真实或测试
 | **P1-001** | HIGH | lib | CLOSED | 真实网络调用 | CLEARED | — |
 | **P1-002** | HIGH | live | PARTIAL | 订单生命周期 | BLOCKED | runtime, budget |
 | **P1-003** | HIGH | lib | CLOSED | 账户数据解析 | CLEARED | — |
-| **P1-004** | HIGH | lib | PARTIAL | 策略回测准入 | BLOCKED | contract |
+| **P1-004** | HIGH | lib | CLOSED | 策略回测准入 | CLEARED | — |
 | **P1-005** | HIGH | lib | CLOSED | 数据质量门禁 | CLEARED | — |
 | **P2-001** | MEDIUM | lib | CLOSED | REST 通信门禁 | CLEARED | — |
 | **P2-002** | MEDIUM | lib | CLOSED | REST 通信门禁 | CLEARED | — |
@@ -149,7 +149,7 @@ Code 与 Contract 两段永不可 `NA`。仓库至今没有任何真实或测试
 | 真实网络调用 | CLEARED | — |
 | 订单生命周期 | BLOCKED | P1-002 |
 | 账户数据解析 | CLEARED | — |
-| 策略回测准入 | BLOCKED | P1-004 |
+| 策略回测准入 | CLEARED | — |
 | 数据质量门禁 | CLEARED | — |
 | REST 通信门禁 | CLEARED | — |
 | 下单状态转换 | CLEARED | — |
@@ -163,7 +163,7 @@ Code 与 Contract 两段永不可 `NA`。仓库至今没有任何真实或测试
 | 供应链安全 | DEFERRED | P3-002 |
 | 无（蓝图 4.3 不登记阻塞门禁） | CLEARED | — |
 
-状态计数：REMEDIATING 3，DEFERRED 3，PARTIAL 2，CLOSED 18，合计 26。
+状态计数：REMEDIATING 3，DEFERRED 3，PARTIAL 1，CLOSED 19，合计 26。
 
 | 故障用例 | 门禁标签 | 级别 | 实装状态 | 结果 | 门禁结果 | 基线 |
 | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -346,19 +346,17 @@ legacy: P1-004
 title: 回测命令行与滚动验证放行未来函数策略
 severity: HIGH
 kind: lib
-status: PARTIAL
+status: CLOSED
 task: SAFE-05
 gate: 策略回测准入
-gate_result: BLOCKED
-open: open:py_core/backtests/vectorized_engine.py#'causal_check = "index_only"' open:py_core/strategies/base.py#"experiment_id: str | None = None"
-refs: pr:146@68c393a07 code:py_core/strategies/base.py#CausalEvidence test:py_core/tests/test_safe05_causal_gate.py#test_cli_run_labels_a_precomputed_signals_file_index_only
-seg.code: PRESENT code:py_core/strategies/base.py#checked_signals code:py_core/strategies/base.py#LookaheadBiasError code:py_core/backtests/vectorized_engine.py#validate_inputs -- 6 个取信号入口全部改走受检入口，引擎在重排之前校验原始索引，解析期拒绝 lag.n < 1
-seg.contract: MISSING doc:docs/STRATEGY_SPEC.md#checked_signals doc:docs/RESEARCH_EXECUTION_PLAN.md#"当前代码只在回测命令结束时把" bp:"任务 SAFE-05" -- 合同文字已有：STRATEGY_SPEC 2.3 定义了门禁与覆盖边界，研究执行计划 4.3 写明登记侧的准入下限（COMPLETED、prefix_differential、训练窗口三个必要条件）。缺的是执行：目前只有回测命令结束时打印 is_admission_eligible 的结果，没有环节拿它拦截候选，预计算信号仍能以 index_only 登记并跑完回测。合同的形式是“登记但不具备准入资格”，不是“不得入登记”
-seg.fault: PRESENT:UT test:py_core/tests/test_safe05_causal_gate.py#test_gate_rejects_each_realistic_leak test:py_core/tests/test_safe05_causal_gate.py#test_cli_run_refuses_a_peeking_strategy test:py_core/tests/test_safe05_causal_gate.py#test_walk_forward_rejects_a_peeking_strategy_and_accepts_an_honest_one -- 偷看下一根收盘、全样本归一化等泄露在每个入口都被拒；变异检查 17 个杀死 16 个，唯一幸存者是等价变异（PR #146 正文）
-seg.test: PRESENT test:py_core/tests/test_safe05_causal_gate.py#test_no_production_code_calls_generate_signals_outside_the_gate test:py_core/tests/test_safe05_causal_gate.py#test_engine_rejects_a_signal_index_shifted_by_a_day test:py_core/tests/test_safe05_causal_gate.py#test_schema_rejects_a_lag_that_does_not_look_back -- 37 个用例（含一条 AST 测试钉死“生产代码不绕过受检入口”），py_core 全量 691 → 728 通过，ruff 为零
-seg.runtime: PRESENT run:37618152776@68c393a07/ci-python.yml -- 合并提交上的 CI Python 全绿；同一探针在 2000 根小时线上的前后对比见 PR #146 正文（前：偷看策略夏普 49.67 且 is_valid=True；后：LookaheadBiasError）
-seg.budget: PRESENT pr:146@68c393a07 -- 实测开销见 PR #146 正文：20000 根 K 线下单次求值 157 ms，门禁 k=8 为 0.80 s（5.1 倍）、k=16 为 1.44 s（9.2 倍）；流水线 walk-forward 0.83 → 1.00 s，PBO 35.6 → 36.4 s，CPCV 4.8 → 5.0 s
-closure: D1 的实验登记强制 causal_check == prefix_differential（预计算信号不得入登记）；覆盖边界（仅采样 bar、0/1 信号可能漏检）写入准入合同
+gate_result: CLEARED
+refs: pr:146@68c393a07 pr:391@c3ffcbad7 code:py_core/strategies/base.py#CausalEvidence test:py_core/tests/test_safe05_causal_gate.py#test_cli_run_labels_a_precomputed_signals_file_index_only
+seg.code: PRESENT code:py_core/strategies/base.py#checked_signals code:py_core/strategies/base.py#LookaheadBiasError code:py_core/backtests/vectorized_engine.py#validate_inputs code:py_core/research/admission.py#evaluate_admission code:py_core/backtests/cli.py#cmd_check_admission -- 6 个取信号入口全部改走受检入口，引擎在重排之前校验原始索引，解析期拒绝 lag.n < 1；PR #391 补齐准入门禁 evaluate_admission()/assert_admission_eligible()、CLI check-admission 子命令，并在 precheck_blind_set() 事前拒绝 --signals（index_only）消耗一次性盲测库
+seg.contract: PRESENT doc:docs/STRATEGY_SPEC.md#checked_signals doc:docs/RESEARCH_EXECUTION_PLAN.md#"准入拦截已由 PR #391" code:py_core/research/admission.py#CAUSAL_COVERAGE_BOUNDARY_NOTICE code:py_core/research/admission.py#AdmissionRejectionCode bp:"任务 SAFE-05" -- STRATEGY_SPEC 2.3 与研究执行计划 4.3 定义的登记侧准入下限（COMPLETED、prefix_differential、训练窗口、盲测库访问纪律）已由 PR #391 强制执行：诊断性 --signals 仍可如实登记为 index_only，但不能消耗盲测库且在 check-admission / assert_admission_eligible 中以确定性拒绝码失败关闭；采样覆盖边界与 0/1 信号局限固化于 CAUSAL_COVERAGE_BOUNDARY_NOTICE 并随每次裁定输出
+seg.fault: PRESENT:UT test:py_core/tests/test_safe05_causal_gate.py#test_gate_rejects_each_realistic_leak test:py_core/tests/test_safe05_causal_gate.py#test_cli_run_refuses_a_peeking_strategy test:py_core/tests/test_safe05_causal_gate.py#test_walk_forward_rejects_a_peeking_strategy_and_accepts_an_honest_one test:py_core/tests/test_research_admission.py#test_weaker_causal_check_is_denied_by_admission_gate test:py_core/tests/test_cli_experiment_registry.py#test_precomputed_signals_are_refused_from_spending_a_blind_set -- 偷看下一根收盘、全样本归一化等泄露在每个入口都被拒；index_only / not_run、无训练窗口、盲测库污染/未记账/复用均在准入门禁或盲测事前检查被拒；PR #146 变异检查 17 个杀死 16 个（唯一幸存者为等价变异）
+seg.test: PRESENT test:py_core/tests/test_safe05_causal_gate.py#test_no_production_code_calls_generate_signals_outside_the_gate test:py_core/tests/test_safe05_causal_gate.py#test_engine_rejects_a_signal_index_shifted_by_a_day test:py_core/tests/test_safe05_causal_gate.py#test_schema_rejects_a_lag_that_does_not_look_back test:py_core/tests/test_research_admission.py#test_admitted_when_all_floor_and_blind_set_conditions_hold test:py_core/tests/test_research_admission.py#test_cli_check_admission_admitted_and_denied_human_and_json -- PR #146 的 37 个因果门用例（含 AST 防绕过测试）叠加 PR #391 新增准入门禁与 CLI 回归测试，research/admission.py 100% 语句与分支覆盖，py_core 全量 1208 通过、总分支覆盖 93.12%、ruff 与 mypy 为零
+seg.runtime: PRESENT run:37618152776@68c393a07/ci-python.yml run:"50046805721@c3ffcbad7/ci-python.yml[py_core: pytest]" -- PR #146 与 PR #391 合并提交上的主干 CI Python（pytest + 分支覆盖率门禁 + ruff + mypy）均真实运行全绿
+seg.budget: PRESENT pr:146@68c393a07 -- 实测开销见 PR #146 正文：20000 根 K 线下单次求值 157 ms，门禁 k=8 为 0.80 s（5.1 倍）、k=16 为 1.44 s（9.2 倍）；流水线 walk-forward 0.83 → 1.00 s，PBO 35.6 → 36.4 s，CPCV 4.8 → 5.0 s；PR #391 的准入裁定仅作台账内存/JSONL 线性核验，无额外回测运行期开销
 ```
 
 ```ledger
