@@ -360,6 +360,15 @@ TEST_F(FeederBoundariesTest, ATradeWithTradeIdZeroIsASeenFillAndANegativeOneIsNo
     EXPECT_EQ(feeder_->stats().trades_seen, 2u);
 }
 
+TEST_F(FeederBoundariesTest, AnOrderMayStillFillOnlyWhileItIsRetainedAndNoReportClosedIt) {
+    track(1);
+    EXPECT_TRUE(feeder_->may_still_fill(coid(1).view()));
+    EXPECT_FALSE(feeder_->may_still_fill(coid(2).view()));  // never registered
+    EXPECT_FALSE(feeder_->may_still_fill(std::string_view{}));
+    feeder_->on_report(news(1, 9001, hy::OrderState::Filled));
+    EXPECT_FALSE(feeder_->may_still_fill(coid(1).view()));
+}
+
 TEST_F(FeederBoundariesTest, AnOrderRegisteredTwiceIsNeitherADropNorASecondEntry) {
     track(1);
     const auto* entry = live_.find(coid(1).view());
