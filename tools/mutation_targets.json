@@ -118,8 +118,8 @@
     },
     "spot_ledger_feeder": {
       "path": "native/include/hengyuan/spot_ledger_feeder.hpp",
-      "targets": ["test_spot_ledger_feeder", "test_spot_ledger_session_rotation", "test_spot_ledger_property_feeder"],
-      "ctest_regex": "SpotLedgerFeederTest|OrderSideProbeTest|SessionRotationTest|SessionRotationWiring|LedgerPropertyFeederTest",
+      "targets": ["test_spot_ledger_feeder", "test_spot_ledger_session_rotation", "test_spot_ledger_property_feeder", "test_spot_ledger_feeder_boundaries"],
+      "ctest_regex": "SpotLedgerFeederTest|OrderSideProbeTest|SessionRotationTest|SessionRotationWiring|LedgerPropertyFeederTest|FeederBoundariesTest|FeederRetiredTest",
       "skip": [],
       "equivalent": []
     },
