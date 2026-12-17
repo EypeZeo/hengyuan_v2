@@ -107,3 +107,14 @@ python tools/mutation_sweep.py --self-test
 | 253 | `meta_count_ < meta_.size()` 改 `<=` | 等价 | `meta_` 与表同为 `kMaxInFlight`，Meta 只与表项一同新增，表接受订单时 Meta 表一定没满 |
 
 被新测试杀死的变异见 `native/tests/test_spot_ledger_feeder_boundaries.cpp`：交易所 id 为 1 的订单、没有 id 的订单从报告里取 id 且不被无 id 报告清掉、没有 id 的保留订单、关闭的订单、过小的输出表且不越界写、bound 等于意图量减账本已记、多订单各用各的数量、无法界定的订单（未知数量、未知 symbol、超出余额精度的 scale）、`order_side_entry` 的各项拒绝、非执行报告被忽略、trade id 为 0 与 -1、同一订单重复登记、表满的丢弃计数、仍被账本持有的已关闭订单不被驱逐、轮换后被驱逐订单的重复送达不算异常。
+
+### spot_ledger_reconcile_gate.hpp
+
+清扫结果：109 个变异（该头文件的全部变异，不到抽样上限 200），95 杀、0 超时、2 无法编译、12 存活（全部在配置的 `equivalent` 里）、0 未决。首轮 25 个存活；新增 `test_spot_ledger_reconcile_gate_boundaries`（8 个用例）后降为 12。
+
+| 行 | 变异 | 结论 | 理由 |
+|---|---|---|---|
+| 146、188、189、192、195、250、255、258、264、265、271 | 相邻赋值交换 | 等价 | 写 gate 里互不相关的成员，顺序不可观察 |
+| 238 | `if (!in_flight.valid()) return;` 删除守卫 | 等价 | `InFlightBoundsSource::fill` 本身是 `valid() && fn(...)`，没有来源时返回 false，下一行同样返回 |
+
+被新测试杀死的变异见 `native/tests/test_spot_ledger_reconcile_gate_boundaries.cpp`：开篇快照在第一次查看之后才变得可读时解除它自己造成的阻塞、账本不健康后恢复时保留自己的原因直到比较了快照、开篇快照读一次就保留（之后文件没了也不变）、快照戳恰好等于账本变更时刻时算延后并计数、差异之后又比较基线时清掉差异、一致比较后清掉第一条差异的数量和名字但不动它的种类、滞后在边界处仍是滞后而过边界一毫秒成为"成交未送达"。
