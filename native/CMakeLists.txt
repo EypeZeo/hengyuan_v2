@@ -512,6 +512,16 @@ if(HY_BUILD_TESTS)
     hengyuan_set_warnings(test_spot_ledger_property_epochs)
     gtest_discover_tests(test_spot_ledger_property_epochs)
 
+    add_executable(test_spot_ledger_property_feeder tests/test_spot_ledger_property_feeder.cpp)
+    target_link_libraries(test_spot_ledger_property_feeder PRIVATE hengyuan_core GTest::gtest_main)
+    hengyuan_set_warnings(test_spot_ledger_property_feeder)
+    gtest_discover_tests(test_spot_ledger_property_feeder)
+
+    add_executable(test_spot_ledger_property_gate tests/test_spot_ledger_property_gate.cpp)
+    target_link_libraries(test_spot_ledger_property_gate PRIVATE hengyuan_core GTest::gtest_main)
+    hengyuan_set_warnings(test_spot_ledger_property_gate)
+    gtest_discover_tests(test_spot_ledger_property_gate)
+
     # --- Fuzz targets for the parsers (native/fuzz, docs/FUZZ_AND_MUTATION_PROGRESS.md) ---
     # Beside the Clang-only libFuzzer harness of compaction_intent_codec (HY_BUILD_FUZZ, below) these run wherever the repo builds: every target is one
     # executable, hyfuzz_<name>, made of the driver (fuzz/fuzz_driver.cpp) and the target's LLVMFuzzerTestOneInput. With only corpus paths it replays them

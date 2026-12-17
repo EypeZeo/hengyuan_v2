@@ -9,7 +9,7 @@
 |---|---|---|---|
 | F1 | fuzz 驱动 + decimal、durable frame 两个目标 + 重放 ctest + 语料 | 已合并（2026-12-15，与 F2 同一个 PR） | [#386](https://github.com/EypeZeo/hengyuan_v2/pull/386) |
 | F2 | leading_error_code、用户数据成交转换、WS API codec 三个目标 | 已合并（2026-12-15，与 F1 同一个 PR） | [#386](https://github.com/EypeZeo/hengyuan_v2/pull/386) |
-| F3 | 在远程验证机上长跑（address 档），语料与结果入库 | 未开始 | |
+| F3 | 在远程验证机上长跑（address 档），语料与结果入库 | 已完成，等 CI 与合并 | [#389](https://github.com/EypeZeo/hengyuan_v2/pull/389) |
 | C1 | tools/mutation_sweep.py + mutation_targets.json + 自测 | 已提交，等 CI 与合并 | [#387](https://github.com/EypeZeo/hengyuan_v2/pull/387) |
 | C2 | 清扫 spot_ledger_projection、durable_spot_ledger、spot_ledger_feeder、spot_ledger_reconcile_gate | 进行中（projection 完成，durable 已清扫待补测试） | [#390](https://github.com/EypeZeo/hengyuan_v2/pull/390) |
 | C3 | 清扫 binance_private_rest 相关头、order_tracker | 未开始 | |
@@ -62,7 +62,19 @@ F1 暂无。
 
 ## 长跑结果
 
-尚未开始（F3）。
+F3 在远程验证机上跑完（2026-12-15 15:00 到 2026-12-16 05:35 UTC，一次只跑一个目标，`nice`，每轮 30 分钟，种子 1001 起每轮不同）。构建：GCC-14，RelWithDebInfo `-O2`，`HY_SANITIZER=address`（ASan+UBSan），`HY_FUZZ_COVERAGE=ON`。每个目标先回放已入库的语料与回归目录，再变异；达标条件是累计不少于 2 小时且不少于 5000 万次执行（上限 6 小时）。
+
+| 目标 | 轮数 | 累计秒数 | 累计执行次数 | 到达的边 | 发现 |
+|---|---|---|---|---|---|
+| decimal | 5 | 9000 | 56,033,395 | 240 | 0 |
+| durable_frame | 6 | 10800 | 52,433,798 | 292 | 0 |
+| ws_api_codec | 7 | 12600 | 56,763,672 | 779 | 0 |
+| user_data_feed | 6 | 10800 | 59,642,830 | 815 | 0 |
+| leading_error_code | 5 | 9000 | 55,067,352 | 132 | 0 |
+
+所有轮次退出码 0，没有 sanitizer 报告、没有失败检查、没有超时输入，所以没有新的回归目录。每个目标结束后用 `--minimize` 求出覆盖同样的边的最小子集，只把种子里没有的条目并入 `native/fuzz/corpus/<目标>/`（文件名 `f3_` 加内容哈希前缀）：decimal 1 个、durable_frame 3 个、ws_api_codec 73 个、user_data_feed 36 个、leading_error_code 1 个，共 114 个，合计不到 100 KB。语料全部来自仓库已有的种子经变异产生，不含任何真实账户数据、签名、密钥或录制数据。
+
+没有覆盖的：compaction_intent 的 libFuzzer 目标（需要 clang）不在此次范围内；这些目标是纯解析器，长跑没有连接任何交易所或行情端点。
 
 ## 变异清扫工具（C1）
 
