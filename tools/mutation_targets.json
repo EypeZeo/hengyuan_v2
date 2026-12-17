@@ -29,7 +29,92 @@
       "targets": ["test_spot_ledger_projection", "test_spot_ledger_epoch", "test_spot_ledger_opening", "test_spot_ledger_property", "test_spot_ledger_property_sequences", "test_spot_ledger_property_epochs", "test_durable_ledger_forged_files"],
       "ctest_regex": "DurableSpotLedgerTest|EpochRotationTest|OpeningSnapshotTest|LedgerPropertyTest|LedgerPropertySequenceTest|LedgerPropertyEpochTest|ForgedOpeningTest|ForgedSeedTest|ForgedWalTest|ForgedAnchorTest|ForgedStoreTest",
       "skip": [],
-      "equivalent": []
+      "equivalent": [
+        {
+          "operator": "and_or",
+          "line_text": "if (ec || exists(stale_seed)) return fail_recovery(DurableLedgerStatus::Corrupt);",
+          "index": 0,
+          "reason": "Only a removal that reports an error yet leaves no file (or reports success and leaves the file) tells `||` from `&&`; a temporary that cannot be removed (a directory with a file in it, covered by ASeedGapOrAStaleSeedTemporaryDecidesTheEpoch) has both set."
+        },
+        {
+          "operator": "swap_assignments",
+          "line_text": "projected_sequence_ = 0;",
+          "index": 0,
+          "reason": "The two assignments reset independent members to the same value; their order cannot be observed."
+        },
+        {
+          "operator": "swap_assignments",
+          "line_text": "seed.epoch = epoch_ + 1;",
+          "index": 0,
+          "reason": "Fills independent fields of a local SeedRecord; their order cannot be observed."
+        },
+        {
+          "operator": "swap_assignments",
+          "line_text": "wal_sequence_ = 0;",
+          "index": 0,
+          "reason": "The two assignments reset independent members to the same value; their order cannot be observed."
+        },
+        {
+          "operator": "swap_assignments",
+          "line_text": "checkpoint_anchor_ = std::move(checkpoint_anchor);",
+          "index": 0,
+          "reason": "Moves independent members (the store's WAL, checkpoint and tip handles); their order cannot be observed."
+        },
+        {
+          "operator": "true_false",
+          "line_text": "if (!balance.total(total) || name.empty() || name.size() >= kLedgerAssetNameLen) return false;",
+          "index": 0,
+          "reason": "Defensive: AccountSnapshot's builder already refuses an empty or over-long asset name and a total that does not fit, so a snapshot that reaches encode_opening never fails here."
+        },
+        {
+          "operator": "true_false",
+          "line_text": "return false;",
+          "index": 0,
+          "reason": "The catch of reserve_events, reached only when a vector reserve throws bad_alloc; there is no allocation-failure seam to reach it."
+        },
+        {
+          "operator": "true_false",
+          "line_text": "if (detail::read_u8(p) != 1 || detail::read_u8(p) != 1 || detail::read_u8(p) != 0 || detail::read_u8(p) != 0) return false;",
+          "index": 0,
+          "reason": "The mutant returns true from decode_frame with an event that was never filled in; recover() then applies a zero event, which the projection refuses (the same Corrupt verdict), and the append path never decodes."
+        },
+        {
+          "operator": "delete_guard",
+          "line_text": "if (status_ == DurableLedgerStatus::Corrupt || status_ == DurableLedgerStatus::CapacityExceeded) return false;",
+          "index": 0,
+          "reason": "Defensive: every caller of write_checkpoint (recover, append, rotate, retry) runs it with the status already Ready or Degraded; retry_checkpoint is guarded before it."
+        },
+        {
+          "operator": "true_false",
+          "line_text": "if (!DurableAnchorFile::read_image(path, image)) return false;",
+          "index": 0,
+          "reason": "The image is value-initialised to zeros; when read_image fails the loop finds no valid record in it and returns false all the same."
+        },
+        {
+          "operator": "relational",
+          "line_text": "for (std::size_t i = 0; i < DurableAnchorFile::kSlots; ++i) {",
+          "index": 0,
+          "reason": "`<=` reads a third slot past the end of the image, which is undefined behaviour with no defined observable result; `!=` is the same loop."
+        },
+        {
+          "operator": "swap_assignments",
+          "line_text": "slot = i;",
+          "index": 0,
+          "reason": "Independent assignments (the slot index and the record found); their order cannot be observed."
+        },
+        {
+          "operator": "delete_guard",
+          "line_text": "if (raw.size() != kSpotLedgerTipSize) return false;",
+          "index": 0,
+          "reason": "Dead: the only caller passes a span of exactly kSpotLedgerTipSize bytes."
+        },
+        {
+          "operator": "true_false",
+          "line_text": "if (raw.size() != kSpotLedgerTipSize) return false;",
+          "index": 0,
+          "reason": "Dead: the only caller passes a span of exactly kSpotLedgerTipSize bytes."
+        }
+      ]
     },
     "spot_ledger_feeder": {
       "path": "native/include/hengyuan/spot_ledger_feeder.hpp",

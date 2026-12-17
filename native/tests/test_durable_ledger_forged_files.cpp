@@ -6,6 +6,8 @@
 #include <gtest/gtest.h>
 #include <hengyuan/durable_spot_ledger.hpp>
 
+#include "durable_log_store_test_hooks.hpp"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -594,6 +596,15 @@ TEST_F(ForgedStoreTest, ASeedGapOrAStaleSeedTemporaryDecidesTheEpoch) {
     std::error_code ec;
     std::filesystem::remove_all(seed_file(2) + ".tmp", ec);
     EXPECT_TRUE(recovers());
+}
+
+TEST_F(ForgedStoreTest, AnAnchorWriteThatFailsIsNotConfirmed) {
+    auto store = make_store();
+    ASSERT_TRUE(store->recover());
+    hy::AnchorWriteFailureSeamGuard fail(1);
+    EXPECT_EQ(store->append_execution(fill(9001, 1)), hy::LedgerAppendResult::WriteUnconfirmed);
+    EXPECT_EQ(store->status(), hy::DurableLedgerStatus::Degraded);
+    EXPECT_EQ(hy::DurableLogStoreTestHooks::pending_anchor_write_failures(), 0U);
 }
 
 TEST_F(ForgedStoreTest, AConfigWithoutAnIdentityIsRefused) {
