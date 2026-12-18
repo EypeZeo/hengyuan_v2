@@ -26,24 +26,309 @@
     },
     "durable_spot_ledger": {
       "path": "native/include/hengyuan/durable_spot_ledger.hpp",
-      "targets": ["test_spot_ledger_projection", "test_spot_ledger_epoch", "test_spot_ledger_opening", "test_spot_ledger_property", "test_spot_ledger_property_sequences", "test_spot_ledger_property_epochs"],
-      "ctest_regex": "DurableSpotLedgerTest|EpochRotationTest|OpeningSnapshotTest|LedgerPropertyTest|LedgerPropertySequenceTest|LedgerPropertyEpochTest",
+      "targets": ["test_spot_ledger_projection", "test_spot_ledger_epoch", "test_spot_ledger_opening", "test_spot_ledger_property", "test_spot_ledger_property_sequences", "test_spot_ledger_property_epochs", "test_durable_ledger_forged_files"],
+      "ctest_regex": "DurableSpotLedgerTest|EpochRotationTest|OpeningSnapshotTest|LedgerPropertyTest|LedgerPropertySequenceTest|LedgerPropertyEpochTest|ForgedOpeningTest|ForgedSeedTest|ForgedWalTest|ForgedAnchorTest|ForgedStoreTest",
       "skip": [],
-      "equivalent": []
+      "equivalent": [
+        {
+          "operator": "and_or",
+          "line_text": "if (ec || exists(stale_seed)) return fail_recovery(DurableLedgerStatus::Corrupt);",
+          "index": 0,
+          "reason": "Only a removal that reports an error yet leaves no file (or reports success and leaves the file) tells `||` from `&&`; a temporary that cannot be removed (a directory with a file in it, covered by ASeedGapOrAStaleSeedTemporaryDecidesTheEpoch) has both set."
+        },
+        {
+          "operator": "swap_assignments",
+          "line_text": "projected_sequence_ = 0;",
+          "index": 0,
+          "reason": "The two assignments reset independent members to the same value; their order cannot be observed."
+        },
+        {
+          "operator": "swap_assignments",
+          "line_text": "seed.epoch = epoch_ + 1;",
+          "index": 0,
+          "reason": "Fills independent fields of a local SeedRecord; their order cannot be observed."
+        },
+        {
+          "operator": "swap_assignments",
+          "line_text": "wal_sequence_ = 0;",
+          "index": 0,
+          "reason": "The two assignments reset independent members to the same value; their order cannot be observed."
+        },
+        {
+          "operator": "swap_assignments",
+          "line_text": "checkpoint_anchor_ = std::move(checkpoint_anchor);",
+          "index": 0,
+          "reason": "Moves independent members (the store's WAL, checkpoint and tip handles); their order cannot be observed."
+        },
+        {
+          "operator": "true_false",
+          "line_text": "if (!balance.total(total) || name.empty() || name.size() >= kLedgerAssetNameLen) return false;",
+          "index": 0,
+          "reason": "Defensive: AccountSnapshot's builder already refuses an empty or over-long asset name and a total that does not fit, so a snapshot that reaches encode_opening never fails here."
+        },
+        {
+          "operator": "true_false",
+          "line_text": "return false;",
+          "index": 0,
+          "reason": "The catch of reserve_events, reached only when a vector reserve throws bad_alloc; there is no allocation-failure seam to reach it."
+        },
+        {
+          "operator": "true_false",
+          "line_text": "if (detail::read_u8(p) != 1 || detail::read_u8(p) != 1 || detail::read_u8(p) != 0 || detail::read_u8(p) != 0) return false;",
+          "index": 0,
+          "reason": "The mutant returns true from decode_frame with an event that was never filled in; recover() then applies a zero event, which the projection refuses (the same Corrupt verdict), and the append path never decodes."
+        },
+        {
+          "operator": "delete_guard",
+          "line_text": "if (status_ == DurableLedgerStatus::Corrupt || status_ == DurableLedgerStatus::CapacityExceeded) return false;",
+          "index": 0,
+          "reason": "Defensive: every caller of write_checkpoint (recover, append, rotate, retry) runs it with the status already Ready or Degraded; retry_checkpoint is guarded before it."
+        },
+        {
+          "operator": "true_false",
+          "line_text": "if (!DurableAnchorFile::read_image(path, image)) return false;",
+          "index": 0,
+          "reason": "The image is value-initialised to zeros; when read_image fails the loop finds no valid record in it and returns false all the same."
+        },
+        {
+          "operator": "relational",
+          "line_text": "for (std::size_t i = 0; i < DurableAnchorFile::kSlots; ++i) {",
+          "index": 0,
+          "reason": "`<=` reads a third slot past the end of the image, which is undefined behaviour with no defined observable result; `!=` is the same loop."
+        },
+        {
+          "operator": "swap_assignments",
+          "line_text": "slot = i;",
+          "index": 0,
+          "reason": "Independent assignments (the slot index and the record found); their order cannot be observed."
+        },
+        {
+          "operator": "delete_guard",
+          "line_text": "if (raw.size() != kSpotLedgerTipSize) return false;",
+          "index": 0,
+          "reason": "Dead: the only caller passes a span of exactly kSpotLedgerTipSize bytes."
+        },
+        {
+          "operator": "true_false",
+          "line_text": "if (raw.size() != kSpotLedgerTipSize) return false;",
+          "index": 0,
+          "reason": "Dead: the only caller passes a span of exactly kSpotLedgerTipSize bytes."
+        }
+      ]
     },
     "spot_ledger_feeder": {
       "path": "native/include/hengyuan/spot_ledger_feeder.hpp",
-      "targets": ["test_spot_ledger_feeder", "test_spot_ledger_session_rotation"],
-      "ctest_regex": "SpotLedgerFeederTest|OrderSideProbeTest|SessionRotationTest|SessionRotationWiring",
+      "targets": ["test_spot_ledger_feeder", "test_spot_ledger_session_rotation", "test_spot_ledger_property_feeder", "test_spot_ledger_feeder_boundaries"],
+      "ctest_regex": "SpotLedgerFeederTest|OrderSideProbeTest|SessionRotationTest|SessionRotationWiring|LedgerPropertyFeederTest|FeederBoundariesTest|FeederRetiredTest",
       "skip": [],
-      "equivalent": []
+      "equivalent": [
+        {
+          "operator": "relational",
+          "line_text": "for (std::size_t i = 0; i < meta_count_; ++i) {",
+          "index": 0,
+          "reason": "`<=` also visits the slot after the last one, a zeroed Meta that has no exchange id and is not closed: collect_live_orders skips it (its id is not above 0) and closed_untracked skips it (not closed). Only a full table would read past the end."
+        },
+        {
+          "operator": "int_plus",
+          "line_text": "std::int64_t intended = 0;",
+          "index": 0,
+          "reason": "The initial value is never read: it is assigned by inflight_qty_to_balance_ticks, and when that fails the order is skipped before the value is used."
+        },
+        {
+          "operator": "relational",
+          "line_text": "!inflight_qty_to_balance_ticks(entry->intended_qty_ticks, entry->qty_scale, intended) || out.count >= out.orders.size()) {",
+          "index": 0,
+          "reason": "out.orders and the feeder's table both hold kMaxInFlight entries and each retained order adds at most one bound, so count never reaches the size before the last order: `>=` and `>` give the same answer."
+        },
+        {
+          "operator": "relational",
+          "line_text": "if (m.exchange_order_id > 0 && !posted_qty_balance_ticks(m.exchange_order_id, entry->qty_scale, posted)) {",
+          "index": 0,
+          "reason": "With an exchange id of 0 posted_qty_balance_ticks finds no order, sets 0 and returns true, so `>=` takes the same path as skipping the call."
+        },
+        {
+          "operator": "true_false",
+          "line_text": "out.complete = false;",
+          "index": 0,
+          "reason": "Unreachable: the ledger holds an order's cumulative quantity only after the same quantity was posted to the base balance in the same ticks, so converting it to balance ticks cannot overflow once the intended quantity converted."
+        },
+        {
+          "operator": "swap_assignments",
+          "line_text": "b.side = entry->side;",
+          "index": 0,
+          "reason": "Sets independent fields of the bound; their order cannot be observed."
+        },
+        {
+          "operator": "relational",
+          "line_text": "b.max_base_ticks = intended > posted ? intended - posted : 0;",
+          "index": 0,
+          "reason": "At intended == posted both branches give 0, so `>=` is the same."
+        },
+        {
+          "operator": "int_plus",
+          "line_text": "std::int64_t exchange_ticks = 0;",
+          "index": 0,
+          "reason": "The initial value is never read: the conversion assigns it, and on failure the function returns before it is used."
+        },
+        {
+          "operator": "int_plus",
+          "line_text": "std::int64_t posted_ticks = 0;",
+          "index": 0,
+          "reason": "The initial value is never read: posted_qty_balance_ticks sets its output to 0 first."
+        },
+        {
+          "operator": "swap_assignments",
+          "line_text": "out.side = entry->side;",
+          "index": 0,
+          "reason": "Sets independent fields of the output line; their order cannot be observed."
+        },
+        {
+          "operator": "swap_assignments",
+          "line_text": "out.exchange_filled_ticks = exchange_ticks;",
+          "index": 0,
+          "reason": "Sets independent fields of the output line; their order cannot be observed."
+        },
+        {
+          "operator": "relational",
+          "line_text": "for (std::size_t i = 0; i < meta_count_; ++i) {",
+          "index": 1,
+          "reason": "`<=` also visits the slot after the last one, a zeroed Meta that is not closed: closed_untracked skips it. Only a full table would read past the end."
+        },
+        {
+          "operator": "relational",
+          "line_text": "if (m.exchange_order_id > 0 && store_.projection().has_order(m.exchange_order_id)) continue;",
+          "index": 0,
+          "reason": "With an exchange id of 0 has_order(0) is false (the ledger holds no order under id 0), so `>=` takes the same path."
+        },
+        {
+          "operator": "relational",
+          "line_text": "if (outcome.conversion == SpotFeedResult::UnknownOrder && ev.exchange_order_id > 0 &&",
+          "index": 0,
+          "reason": "is_fenced(0) is false: a fence is only ever written for an order that had a positive exchange id, so `>=` gives the same result."
+        },
+        {
+          "operator": "relational",
+          "line_text": "} else if (kept && meta_count_ < meta_.size()) {",
+          "index": 0,
+          "reason": "meta_ and the feeder's table both hold kMaxInFlight entries and a Meta is added only together with its table entry, so when the table accepted an order the Meta table is not full: `<=` gives the same answer."
+        },
+        {
+          "operator": "relational",
+          "line_text": "for (std::size_t i = 0; i < projection.order_count(); ++i) {",
+          "index": 0,
+          "reason": "`<=` also asks for the slot after the last one; order_at refuses it and the loop continues."
+        }
+      ]
     },
     "spot_ledger_reconcile_gate": {
       "path": "native/include/hengyuan/spot_ledger_reconcile_gate.hpp",
-      "targets": ["test_spot_ledger_reconcile_gate"],
-      "ctest_regex": "InFlightBoundsTest|OrderSideTest|ReconcileGateLabelTest|ReconcileGateOrderSideTest|ReconcileGateTest|ReconcileGateWiring",
+      "targets": ["test_spot_ledger_reconcile_gate", "test_spot_ledger_property_gate", "test_spot_ledger_reconcile_gate_boundaries"],
+      "ctest_regex": "InFlightBoundsTest|OrderSideTest|ReconcileGateLabelTest|ReconcileGateOrderSideTest|ReconcileGateTest|ReconcileGateWiring|LedgerPropertyGateTest|GateBoundariesTest",
       "skip": [],
-      "equivalent": []
+      "equivalent": [
+        {
+          "operator": "swap_assignments",
+          "line_text": "state_ = state;",
+          "index": 0,
+          "reason": "Sets independent members of the gate; their order cannot be observed."
+        },
+        {
+          "operator": "swap_assignments",
+          "line_text": "compared_any_ = true;",
+          "index": 0,
+          "reason": "Sets independent members of the gate; their order cannot be observed."
+        },
+        {
+          "operator": "swap_assignments",
+          "line_text": "last_stamp_ = stamp;",
+          "index": 0,
+          "reason": "Sets independent members of the gate; their order cannot be observed."
+        },
+        {
+          "operator": "swap_assignments",
+          "line_text": "mismatch_in_flight_ = false;",
+          "index": 0,
+          "reason": "Sets independent members of the gate; their order cannot be observed."
+        },
+        {
+          "operator": "swap_assignments",
+          "line_text": "last_differences_ = 0;",
+          "index": 0,
+          "reason": "Sets independent members of the gate; their order cannot be observed."
+        },
+        {
+          "operator": "delete_guard",
+          "line_text": "if (!in_flight.valid()) return;",
+          "index": 0,
+          "reason": "InFlightBoundsSource::fill is `valid() && fn(...)`, so with no source it returns false and the next line returns all the same."
+        },
+        {
+          "operator": "swap_assignments",
+          "line_text": "events_known_ = true;",
+          "index": 0,
+          "reason": "Sets independent members of the gate; their order cannot be observed."
+        },
+        {
+          "operator": "swap_assignments",
+          "line_text": "events_seen_ = events;",
+          "index": 0,
+          "reason": "Sets independent members of the gate; their order cannot be observed."
+        },
+        {
+          "operator": "swap_assignments",
+          "line_text": "change_pending_ = true;",
+          "index": 0,
+          "reason": "Sets independent members of the gate; their order cannot be observed."
+        },
+        {
+          "operator": "swap_assignments",
+          "line_text": "first_subject_[0] = '\\0';",
+          "index": 0,
+          "reason": "Sets independent members of the gate; their order cannot be observed."
+        },
+        {
+          "operator": "swap_assignments",
+          "line_text": "first_expected_ = 0;",
+          "index": 0,
+          "reason": "Sets independent members of the gate; their order cannot be observed."
+        },
+        {
+          "operator": "swap_assignments",
+          "line_text": "first_expected_ = first.expected;",
+          "index": 0,
+          "reason": "Sets independent members of the gate; their order cannot be observed."
+        }
+      ]
+    },
+    "order_tracker": {
+      "path": "native/include/hengyuan/order_tracker.hpp",
+      "targets": ["test_order_tracker", "test_order_tracker_sweep", "test_sweep_orchestrator", "test_order_tracker_validation"],
+      "ctest_regex": "DrainDurableTest|DrainEventsTest|OrderTrackerSweepBookkeeping|OrderTrackerTest|OrderTrackerValidation|ReconcileDurablePublisherSurface|ReconcileEventPriorState|SweepDrainTest|SweepOrchestratorTest|SweepTrackerTest",
+      "skip": [],
+      "equivalent": [
+        {"operator": "relational", "line_text": "if (policy.base_interval_ms <= 0 || policy.max_interval_ms <= 0) {", "index": 1, "reason": "When base_interval_ms > 0 and max_interval_ms == 0, line 198 (`interval > policy.max_interval_ms`) still returns 0; when base_interval_ms <= 0, the left arm already triggers."},
+        {"operator": "delete_guard", "line_text": "if (interval > policy.max_interval_ms) return policy.max_interval_ms;", "index": 0, "reason": "Redundant early return: both the loop overflow guard (line 202, for attempt > 0) and the final clamp (line 209, for attempt == 0) clamp any interval > max_interval_ms to max_interval_ms."},
+        {"operator": "relational", "line_text": "if (interval > policy.max_interval_ms) return policy.max_interval_ms;", "index": 0, "reason": "When interval == max_interval_ms, any positive multiplier >= 1 keeps interval == max_interval_ms or saturates at max_interval_ms via line 202/209."},
+        {"operator": "swap_assignments", "line_text": "slots_[i].last_poll_ms = kNeverPolled;", "index": 0, "reason": "The two assignments initialise independent fields of the same slot; their order cannot be observed."},
+        {"operator": "relational", "line_text": "if (count_ > 0) --count_;", "index": 0, "reason": "Defensive guard: untrack() only reaches this line after finding an active slot, so count_ >= 1 is an invariant and count_ > 0 and count_ >= 0 are both always true."},
+        {"operator": "relational", "line_text": "for (std::size_t i = 0; i < kMaxInFlight; ++i) {", "index": 0, "reason": "Out-of-bounds read of slots_[kMaxInFlight] (undefined behaviour): not reliably observable in an uninstrumented MSVC build, caught by the address sanitizer tier."},
+        {"operator": "relational", "line_text": "return n > std::numeric_limits<std::uint32_t>::max() ? std::numeric_limits<std::uint32_t>::max() : static_cast<std::uint32_t>(n);", "index": 0, "reason": "When n == UINT32_MAX, both ternary branches evaluate to UINT32_MAX."},
+        {"operator": "delete_guard", "line_text": "if (coid.empty()) return kNotFound;", "index": 0, "reason": "Equivalent short-circuit: track() rejects empty COIDs, so no active slot holds an empty COID and the full scan still returns kNotFound."},
+        {"operator": "swap_assignments", "line_text": "ar.resulting_state = ev.resulting_state;", "index": 0, "reason": "The two assignments set independent fields of a local AuditRecord; their order cannot be observed."},
+        {"operator": "swap_assignments", "line_text": "ar.resulting_state = OrderState::Ambiguous;", "index": 0, "reason": "The two assignments set independent fields of a local AuditRecord; their order cannot be observed."},
+        {"operator": "delete_guard", "line_text": "if (escalated.transition_to(OrderState::EscalatedToOperator) != TransitionResult::Ok) return;", "index": 0, "reason": "Unreachable defensive check: only reached inside `if (ambiguous)` where Ambiguous -> EscalatedToOperator always succeeds, and line 722 assigns ev.resulting_state directly without reading escalated.state."},
+        {"operator": "swap_assignments", "line_text": "ev.symbol_id = escalated.symbol_id;", "index": 0, "reason": "The two assignments set independent fields of a local ReconcileEvent; their order cannot be observed."},
+        {"operator": "swap_assignments", "line_text": "ev.exchange_order_id = escalated.exchange_order_id;", "index": 0, "reason": "The two assignments set independent fields of a local ReconcileEvent; their order cannot be observed."},
+        {"operator": "swap_assignments", "line_text": "attempted.filled_qty_ticks = result.filled_qty_ticks;", "index": 0, "reason": "The two assignments set independent fields of a local OrderRecord; their order cannot be observed."},
+        {"operator": "swap_assignments", "line_text": "ev.avg_fill_price_ticks = resolved.avg_fill_price_ticks;", "index": 0, "reason": "The two assignments set independent fields of a local ReconcileEvent; their order cannot be observed."},
+        {"operator": "swap_assignments", "line_text": "ev.symbol_id = resolved.symbol_id;", "index": 0, "reason": "The two assignments set independent fields of a local ReconcileEvent; their order cannot be observed."},
+        {"operator": "swap_assignments", "line_text": "marker.kind = ReconcileEventKind::SweepDone;", "index": 0, "reason": "The two assignments set independent fields of a local ReconcileEvent; their order cannot be observed."},
+        {"operator": "swap_assignments", "line_text": "marker.sweep_epoch = sweep_epoch;", "index": 0, "reason": "The two assignments set independent fields of a local ReconcileEvent; their order cannot be observed."},
+        {"operator": "swap_assignments", "line_text": "has_pending_ = true;", "index": 0, "reason": "The two assignments set independent boolean members of ReconcileDurablePublisher; their order cannot be observed."},
+        {"operator": "swap_assignments", "line_text": "record_out = record;", "index": 0, "reason": "The two assignments write independent targets (an output parameter and a member flag); their order cannot be observed."},
+        {"operator": "swap_assignments", "line_text": "ev_out = pending_;", "index": 0, "reason": "The two assignments write independent output parameters; their order cannot be observed."},
+        {"operator": "relational", "line_text": "if (position_truth && safe_delta_qty_ticks > 0) {", "index": 0, "reason": "PositionTruth::apply_fill() begins with `if (qty_delta_ticks <= 0) return;`, so passing 0 is an exact no-op."}
+      ]
     }
   }
 }

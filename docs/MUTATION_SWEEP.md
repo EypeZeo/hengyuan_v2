@@ -53,3 +53,68 @@ python tools/mutation_sweep.py --self-test
 | 576 | `apply_delta_to` 末尾的 `return false` | 死代码（防御） | `assets_required()` 已先拒绝需要超过表容量的事件 |
 
 被新测试杀死的 60 个存活变异见 `native/tests/test_spot_ledger_validation.cpp`（校验、缩放、`check()` 干跑、容量、种子、哈希黄金值）。
+
+### durable_spot_ledger.hpp
+
+清扫结果：200 个变异，175 杀、0 超时、11 无法编译、14 存活（全部在配置的 `equivalent` 里）、0 未决。首轮 41 个存活；新增 `test_durable_ledger_forged_files`（带密钥的人把字段改掉再重新签名，账本仍须拒绝）和锚文件写失败用例后降为 14。
+
+| 行 | 变异 | 结论 | 理由 |
+|---|---|---|---|
+| 162 | 临时种子清理处 `\|\|` 改 `&&` | 等价 | 区分两者要求"删除报错但文件已不在"或"报成功但文件还在"；删不掉的目录（带文件）两项都成立，已有用例覆盖 |
+| 192、342、368、438、818 | 相邻赋值交换 | 等价 | 两条赋值写互不相关的成员（或同值重置），顺序不可观察 |
+| 588 | `encode_opening` 的资产检查 | 死代码（防御） | `AccountSnapshot` 构造时已拒绝空名、超长名和放不下的总额 |
+| 679 | `reserve_events` 的 `catch` 返回值 | 死代码（防御） | 只在 `bad_alloc` 时到达，没有分配失败注入点 |
+| 746 | 帧头版本/类型/保留字节检查的 `return false` 改 `return true` | 等价 | 变异后 `decode_frame` 返回未填充的事件，`recover()` 随即对零事件 `apply` 被拒，仍是 Corrupt；追加路径不解码 |
+| 792 | `write_checkpoint` 的状态守卫 | 死代码（防御） | 所有调用方（recover、append、rotate、retry）调用时状态都是 Ready 或 Degraded，`retry_checkpoint` 先有自己的守卫 |
+| 810 | `read_image` 失败的 `return false` | 等价 | 镜像按零初始化，读失败时循环找不到有效记录，同样返回 false |
+| 812 | 槽循环 `<` 改 `<=` | 仅越界读才可观察 | 多读第三个槽，越过镜像末尾，未定义行为，没有定义的可观察结果 |
+| 867 | `decode_tip` 的长度检查（两个变异） | 死代码 | 唯一调用方传入的 span 恰为 `kSpotLedgerTipSize` 字节 |
+
+被新测试杀死的变异见 `native/tests/test_durable_ledger_forged_files.cpp`：开篇快照和种子的每个头字段与资产槽、种子与上一个 epoch 的 tip 的衔接、帧头与规范化校验、保留字节为零、tip/checkpoint 的版本与密钥号、checkpoint 落后时的状态哈希、WAL 超容量、种子缺口与残留临时文件、配置缺省身份、锚文件写失败。
+
+### order_tracker.hpp
+
+清扫结果：200 个变异（总计 417 个，固定种子 1 抽样 200 个），165 杀、2 超时（变异使测试挂起，按被检出计）、11 无法编译、22 存活（全部在配置的 `equivalent` 里）、0 未决。
+
+| 行 | 变异 | 结论 | 理由 |
+|---|---|---|---|
+| 194 | `max_interval_ms <= 0` 改 `<` | 等价 | `base > 0` 且 `max == 0` 时第 198 行仍返回 0；`base <= 0` 时左支已命中 |
+| 198 | 删除 `interval > max` 提前返回 / `>` 改 `>=` | 等价 | 第 202 行（`attempt > 0`）与第 209 行（`attempt == 0`）在所有路径上都把结果钳到 `max_interval_ms` |
+| 256、564、591、728、730、815、837、838、878、879、975、986、1029 | 相邻赋值交换（13 处） | 等价 | 两条赋值写互不相关的结构体字段或独立成员/输出参数，顺序不可观察 |
+| 269 | `count_ > 0` 改 `>=` | 防御性等价 | `untrack()` 仅在找到活跃槽后到达此处，`count_ >= 1` 恒为不变量 |
+| 335 | `i < kMaxInFlight` 改 `<=` | 仅越界读才可观察 | 越界读取 `slots_[kMaxInFlight]` 属未定义行为，普通 MSVC 构建不可靠观测，由 ASan（address 档）捕获 |
+| 350 | `n > UINT32_MAX` 改 `>=` | 等价 | `n == UINT32_MAX` 时三目两侧均返回 `UINT32_MAX` |
+| 370 | 删除 `if (coid.empty()) return kNotFound;` | 等价 | `track()` 拒绝空 COID，无活跃槽持有空串，完整线性扫描仍返回 `kNotFound` |
+| 718 | 删除 `escalated.transition_to(EscalatedToOperator)` 失败返回 | 死代码（防御） | 仅在 `ambiguous` 分支内到达，`Ambiguous -> EscalatedToOperator` 恒成功，且第 722 行直接赋 `ev.resulting_state` |
+| 1125 | `safe_delta_qty_ticks > 0` 改 `>=` | 等价 | `PositionTruth::apply_fill()` 入口即有 `if (qty_delta_ticks <= 0) return;`，传 0 为无操作 |
+
+被新测试杀死的 24 个存活变异（23 杀 + 1 编译期拦截）见 `native/tests/test_order_tracker_validation.cpp`（退避边界与零倍乘防除零、空 COID 拒绝、`for_each_active_record`、`is_legal_ambiguous_target`/`is_legal_query_target`、`is_valid_query_result` 负价/零量非零价/负与零交易所订单号、`pending_cancel` 错单号与在途重写、`ReconcileDurablePublisher` 重映射失败与重试不双写、`publish_planned` `intended_qty_ticks == 1` 边界）。
+
+### spot_ledger_feeder.hpp
+
+清扫结果：198 个变异（该头文件的全部变异，不到抽样上限 200），175 杀、0 超时、7 无法编译、16 存活（全部在配置的 `equivalent` 里）、0 未决。首轮 48 个存活；新增 `test_spot_ledger_feeder_boundaries`（20 个用例）后降为 16。
+
+| 行 | 变异 | 结论 | 理由 |
+|---|---|---|---|
+| 93、181、279 | 循环 `<` 改 `<=` | 等价（仅满表才越界） | 多访问最后一槽之后的零值 Meta 或不存在的订单槽：不含交易所 id、未关闭、`order_at` 拒绝，都被跳过；只有表满时才会越界读 |
+| 117、164、165 | 局部变量初值 | 等价 | 初值从不被读：转换函数先赋值，失败时在使用前已返回 |
+| 119 | `out.count >= out.orders.size()` 改 `>` | 等价 | `orders` 与 feeder 的表都是 `kMaxInFlight` 个，每个订单至多加一个 bound，`count` 在最后一个订单之前到不了容量 |
+| 124、197 | `exchange_order_id > 0` 改 `>=` | 等价 | id 为 0 时 `posted_qty_balance_ticks` 找不到订单，置 0 并返回 true；`has_order(0)` 为 false |
+| 125 | `out.complete = false` 改 true | 死代码 | 账本里某订单的累计量，一定是同一数量以同样的 tick 记到基础资产余额后才存在，所以意图量能转换时它也不会溢出 |
+| 131、172、173 | 相邻赋值交换 | 等价 | 写互不相关的字段，顺序不可观察 |
+| 132 | `intended > posted` 改 `>=` | 等价 | 相等时两个分支都是 0 |
+| 218 | `exchange_order_id > 0` 改 `>=` | 等价 | `is_fenced(0)` 为 false：只有正的交易所 id 才会被围栏 |
+| 253 | `meta_count_ < meta_.size()` 改 `<=` | 等价 | `meta_` 与表同为 `kMaxInFlight`，Meta 只与表项一同新增，表接受订单时 Meta 表一定没满 |
+
+被新测试杀死的变异见 `native/tests/test_spot_ledger_feeder_boundaries.cpp`：交易所 id 为 1 的订单、没有 id 的订单从报告里取 id 且不被无 id 报告清掉、没有 id 的保留订单、关闭的订单、过小的输出表且不越界写、bound 等于意图量减账本已记、多订单各用各的数量、无法界定的订单（未知数量、未知 symbol、超出余额精度的 scale）、`order_side_entry` 的各项拒绝、非执行报告被忽略、trade id 为 0 与 -1、同一订单重复登记、表满的丢弃计数、仍被账本持有的已关闭订单不被驱逐、轮换后被驱逐订单的重复送达不算异常。
+
+### spot_ledger_reconcile_gate.hpp
+
+清扫结果：109 个变异（该头文件的全部变异，不到抽样上限 200），95 杀、0 超时、2 无法编译、12 存活（全部在配置的 `equivalent` 里）、0 未决。首轮 25 个存活；新增 `test_spot_ledger_reconcile_gate_boundaries`（8 个用例）后降为 12。
+
+| 行 | 变异 | 结论 | 理由 |
+|---|---|---|---|
+| 146、188、189、192、195、250、255、258、264、265、271 | 相邻赋值交换 | 等价 | 写 gate 里互不相关的成员，顺序不可观察 |
+| 238 | `if (!in_flight.valid()) return;` 删除守卫 | 等价 | `InFlightBoundsSource::fill` 本身是 `valid() && fn(...)`，没有来源时返回 false，下一行同样返回 |
+
+被新测试杀死的变异见 `native/tests/test_spot_ledger_reconcile_gate_boundaries.cpp`：开篇快照在第一次查看之后才变得可读时解除它自己造成的阻塞、账本不健康后恢复时保留自己的原因直到比较了快照、开篇快照读一次就保留（之后文件没了也不变）、快照戳恰好等于账本变更时刻时算延后并计数、差异之后又比较基线时清掉差异、一致比较后清掉第一条差异的数量和名字但不动它的种类、滞后在边界处仍是滞后而过边界一毫秒成为"成交未送达"。

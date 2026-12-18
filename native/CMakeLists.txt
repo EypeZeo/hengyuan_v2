@@ -446,6 +446,11 @@ if(HY_BUILD_TESTS)
     hengyuan_set_warnings(test_spot_ledger_validation)
     gtest_discover_tests(test_spot_ledger_validation)
 
+    add_executable(test_durable_ledger_forged_files tests/test_durable_ledger_forged_files.cpp)
+    target_link_libraries(test_durable_ledger_forged_files PRIVATE hengyuan_core GTest::gtest_main)
+    hengyuan_set_warnings(test_durable_ledger_forged_files)
+    gtest_discover_tests(test_durable_ledger_forged_files)
+
     add_executable(test_spot_ledger_reconciler tests/test_spot_ledger_reconciler.cpp)
     target_link_libraries(test_spot_ledger_reconciler PRIVATE hengyuan_core GTest::gtest_main)
     hengyuan_set_warnings(test_spot_ledger_reconciler)
@@ -465,6 +470,11 @@ if(HY_BUILD_TESTS)
     target_link_libraries(test_spot_ledger_feeder PRIVATE hengyuan_core GTest::gtest_main)
     hengyuan_set_warnings(test_spot_ledger_feeder)
     gtest_discover_tests(test_spot_ledger_feeder)
+
+    add_executable(test_spot_ledger_feeder_boundaries tests/test_spot_ledger_feeder_boundaries.cpp)
+    target_link_libraries(test_spot_ledger_feeder_boundaries PRIVATE hengyuan_core GTest::gtest_main)
+    hengyuan_set_warnings(test_spot_ledger_feeder_boundaries)
+    gtest_discover_tests(test_spot_ledger_feeder_boundaries)
 
     add_executable(test_spot_ledger_epoch tests/test_spot_ledger_epoch.cpp)
     target_link_libraries(test_spot_ledger_epoch PRIVATE hengyuan_core GTest::gtest_main)
@@ -491,6 +501,11 @@ if(HY_BUILD_TESTS)
         HY_NATIVE_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
     hengyuan_set_warnings(test_spot_ledger_reconcile_gate)
     gtest_discover_tests(test_spot_ledger_reconcile_gate)
+
+    add_executable(test_spot_ledger_reconcile_gate_boundaries tests/test_spot_ledger_reconcile_gate_boundaries.cpp)
+    target_link_libraries(test_spot_ledger_reconcile_gate_boundaries PRIVATE hengyuan_core GTest::gtest_main)
+    hengyuan_set_warnings(test_spot_ledger_reconcile_gate_boundaries)
+    gtest_discover_tests(test_spot_ledger_reconcile_gate_boundaries)
 
     add_executable(test_spot_ledger_property tests/test_spot_ledger_property.cpp)
     target_link_libraries(test_spot_ledger_property PRIVATE hengyuan_core GTest::gtest_main)
@@ -1460,6 +1475,11 @@ if(HY_BUILD_TESTS)
     target_link_libraries(test_order_tracker PRIVATE hengyuan_core GTest::gtest_main)
     hengyuan_set_warnings(test_order_tracker)
     gtest_discover_tests(test_order_tracker)
+
+    add_executable(test_order_tracker_validation tests/test_order_tracker_validation.cpp)
+    target_link_libraries(test_order_tracker_validation PRIVATE hengyuan_core GTest::gtest_main)
+    hengyuan_set_warnings(test_order_tracker_validation)
+    gtest_discover_tests(test_order_tracker_validation)
 
     # SAFE-03 slice 1 guard (audit P1-002): drain_reconcile_events() takes its durable publisher as a trailing
     # DEFAULT argument, so a call site that leaves it out still compiles and publishes to memory with no
