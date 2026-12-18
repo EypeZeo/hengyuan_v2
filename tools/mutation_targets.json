@@ -118,17 +118,187 @@
     },
     "spot_ledger_feeder": {
       "path": "native/include/hengyuan/spot_ledger_feeder.hpp",
-      "targets": ["test_spot_ledger_feeder", "test_spot_ledger_session_rotation"],
-      "ctest_regex": "SpotLedgerFeederTest|OrderSideProbeTest|SessionRotationTest|SessionRotationWiring",
+      "targets": ["test_spot_ledger_feeder", "test_spot_ledger_session_rotation", "test_spot_ledger_property_feeder", "test_spot_ledger_feeder_boundaries"],
+      "ctest_regex": "SpotLedgerFeederTest|OrderSideProbeTest|SessionRotationTest|SessionRotationWiring|LedgerPropertyFeederTest|FeederBoundariesTest|FeederRetiredTest",
       "skip": [],
-      "equivalent": []
+      "equivalent": [
+        {
+          "operator": "relational",
+          "line_text": "for (std::size_t i = 0; i < meta_count_; ++i) {",
+          "index": 0,
+          "reason": "`<=` also visits the slot after the last one, a zeroed Meta that has no exchange id and is not closed: collect_live_orders skips it (its id is not above 0) and closed_untracked skips it (not closed). Only a full table would read past the end."
+        },
+        {
+          "operator": "int_plus",
+          "line_text": "std::int64_t intended = 0;",
+          "index": 0,
+          "reason": "The initial value is never read: it is assigned by inflight_qty_to_balance_ticks, and when that fails the order is skipped before the value is used."
+        },
+        {
+          "operator": "relational",
+          "line_text": "!inflight_qty_to_balance_ticks(entry->intended_qty_ticks, entry->qty_scale, intended) || out.count >= out.orders.size()) {",
+          "index": 0,
+          "reason": "out.orders and the feeder's table both hold kMaxInFlight entries and each retained order adds at most one bound, so count never reaches the size before the last order: `>=` and `>` give the same answer."
+        },
+        {
+          "operator": "relational",
+          "line_text": "if (m.exchange_order_id > 0 && !posted_qty_balance_ticks(m.exchange_order_id, entry->qty_scale, posted)) {",
+          "index": 0,
+          "reason": "With an exchange id of 0 posted_qty_balance_ticks finds no order, sets 0 and returns true, so `>=` takes the same path as skipping the call."
+        },
+        {
+          "operator": "true_false",
+          "line_text": "out.complete = false;",
+          "index": 0,
+          "reason": "Unreachable: the ledger holds an order's cumulative quantity only after the same quantity was posted to the base balance in the same ticks, so converting it to balance ticks cannot overflow once the intended quantity converted."
+        },
+        {
+          "operator": "swap_assignments",
+          "line_text": "b.side = entry->side;",
+          "index": 0,
+          "reason": "Sets independent fields of the bound; their order cannot be observed."
+        },
+        {
+          "operator": "relational",
+          "line_text": "b.max_base_ticks = intended > posted ? intended - posted : 0;",
+          "index": 0,
+          "reason": "At intended == posted both branches give 0, so `>=` is the same."
+        },
+        {
+          "operator": "int_plus",
+          "line_text": "std::int64_t exchange_ticks = 0;",
+          "index": 0,
+          "reason": "The initial value is never read: the conversion assigns it, and on failure the function returns before it is used."
+        },
+        {
+          "operator": "int_plus",
+          "line_text": "std::int64_t posted_ticks = 0;",
+          "index": 0,
+          "reason": "The initial value is never read: posted_qty_balance_ticks sets its output to 0 first."
+        },
+        {
+          "operator": "swap_assignments",
+          "line_text": "out.side = entry->side;",
+          "index": 0,
+          "reason": "Sets independent fields of the output line; their order cannot be observed."
+        },
+        {
+          "operator": "swap_assignments",
+          "line_text": "out.exchange_filled_ticks = exchange_ticks;",
+          "index": 0,
+          "reason": "Sets independent fields of the output line; their order cannot be observed."
+        },
+        {
+          "operator": "relational",
+          "line_text": "for (std::size_t i = 0; i < meta_count_; ++i) {",
+          "index": 1,
+          "reason": "`<=` also visits the slot after the last one, a zeroed Meta that is not closed: closed_untracked skips it. Only a full table would read past the end."
+        },
+        {
+          "operator": "relational",
+          "line_text": "if (m.exchange_order_id > 0 && store_.projection().has_order(m.exchange_order_id)) continue;",
+          "index": 0,
+          "reason": "With an exchange id of 0 has_order(0) is false (the ledger holds no order under id 0), so `>=` takes the same path."
+        },
+        {
+          "operator": "relational",
+          "line_text": "if (outcome.conversion == SpotFeedResult::UnknownOrder && ev.exchange_order_id > 0 &&",
+          "index": 0,
+          "reason": "is_fenced(0) is false: a fence is only ever written for an order that had a positive exchange id, so `>=` gives the same result."
+        },
+        {
+          "operator": "relational",
+          "line_text": "} else if (kept && meta_count_ < meta_.size()) {",
+          "index": 0,
+          "reason": "meta_ and the feeder's table both hold kMaxInFlight entries and a Meta is added only together with its table entry, so when the table accepted an order the Meta table is not full: `<=` gives the same answer."
+        },
+        {
+          "operator": "relational",
+          "line_text": "for (std::size_t i = 0; i < projection.order_count(); ++i) {",
+          "index": 0,
+          "reason": "`<=` also asks for the slot after the last one; order_at refuses it and the loop continues."
+        }
+      ]
     },
     "spot_ledger_reconcile_gate": {
       "path": "native/include/hengyuan/spot_ledger_reconcile_gate.hpp",
-      "targets": ["test_spot_ledger_reconcile_gate"],
-      "ctest_regex": "InFlightBoundsTest|OrderSideTest|ReconcileGateLabelTest|ReconcileGateOrderSideTest|ReconcileGateTest|ReconcileGateWiring",
+      "targets": ["test_spot_ledger_reconcile_gate", "test_spot_ledger_property_gate", "test_spot_ledger_reconcile_gate_boundaries"],
+      "ctest_regex": "InFlightBoundsTest|OrderSideTest|ReconcileGateLabelTest|ReconcileGateOrderSideTest|ReconcileGateTest|ReconcileGateWiring|LedgerPropertyGateTest|GateBoundariesTest",
       "skip": [],
-      "equivalent": []
+      "equivalent": [
+        {
+          "operator": "swap_assignments",
+          "line_text": "state_ = state;",
+          "index": 0,
+          "reason": "Sets independent members of the gate; their order cannot be observed."
+        },
+        {
+          "operator": "swap_assignments",
+          "line_text": "compared_any_ = true;",
+          "index": 0,
+          "reason": "Sets independent members of the gate; their order cannot be observed."
+        },
+        {
+          "operator": "swap_assignments",
+          "line_text": "last_stamp_ = stamp;",
+          "index": 0,
+          "reason": "Sets independent members of the gate; their order cannot be observed."
+        },
+        {
+          "operator": "swap_assignments",
+          "line_text": "mismatch_in_flight_ = false;",
+          "index": 0,
+          "reason": "Sets independent members of the gate; their order cannot be observed."
+        },
+        {
+          "operator": "swap_assignments",
+          "line_text": "last_differences_ = 0;",
+          "index": 0,
+          "reason": "Sets independent members of the gate; their order cannot be observed."
+        },
+        {
+          "operator": "delete_guard",
+          "line_text": "if (!in_flight.valid()) return;",
+          "index": 0,
+          "reason": "InFlightBoundsSource::fill is `valid() && fn(...)`, so with no source it returns false and the next line returns all the same."
+        },
+        {
+          "operator": "swap_assignments",
+          "line_text": "events_known_ = true;",
+          "index": 0,
+          "reason": "Sets independent members of the gate; their order cannot be observed."
+        },
+        {
+          "operator": "swap_assignments",
+          "line_text": "events_seen_ = events;",
+          "index": 0,
+          "reason": "Sets independent members of the gate; their order cannot be observed."
+        },
+        {
+          "operator": "swap_assignments",
+          "line_text": "change_pending_ = true;",
+          "index": 0,
+          "reason": "Sets independent members of the gate; their order cannot be observed."
+        },
+        {
+          "operator": "swap_assignments",
+          "line_text": "first_subject_[0] = '\\0';",
+          "index": 0,
+          "reason": "Sets independent members of the gate; their order cannot be observed."
+        },
+        {
+          "operator": "swap_assignments",
+          "line_text": "first_expected_ = 0;",
+          "index": 0,
+          "reason": "Sets independent members of the gate; their order cannot be observed."
+        },
+        {
+          "operator": "swap_assignments",
+          "line_text": "first_expected_ = first.expected;",
+          "index": 0,
+          "reason": "Sets independent members of the gate; their order cannot be observed."
+        }
+      ]
     },
     "order_tracker": {
       "path": "native/include/hengyuan/order_tracker.hpp",
