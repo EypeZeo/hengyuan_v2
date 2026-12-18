@@ -40,7 +40,7 @@ import shutil
 import sys
 import uuid
 from datetime import UTC, datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
@@ -67,6 +67,7 @@ from py_core.manual_ohlcv import (
     OhlcvTimeframe,
 )
 from py_core.research.admission import evaluate_admission
+from py_core.research.data_time import TimeInfoQuality
 from py_core.research.experiments import (
     BlindAccessKind,
     BlindSetAccess,
@@ -82,6 +83,15 @@ from py_core.research.experiments import (
     params_from_mapping,
     verify_blind_set_usage,
 )
+from py_core.research.paper_replay import (
+    ShadowExecutionConfig,
+    ShadowFillStatus,
+    build_paper_bars_from_strategy,
+    compare_shadow_vs_reference,
+    run_paper_replay,
+    verify_paper_restart_equivalence,
+)
+from py_core.research.parity_harness import PlannerConfig
 from py_core.risk.risk_config import RiskConfig
 from py_core.strategies.base import (
     DEFAULT_CAUSAL_POINTS,
@@ -976,6 +986,222 @@ def cmd_check_admission(args: argparse.Namespace) -> int:
     return 0 if decision.admitted else 1
 
 
+def _resolve_assets(
+    symbol: str,
+    base_override: str | None,
+    quote_override: str | None,
+) -> tuple[str, str]:
+    if base_override is not None and quote_override is not None:
+        return base_override, quote_override
+    if "/" in symbol:
+        parts = symbol.split("/", 1)
+        default_base, default_quote = parts[0].strip(), parts[1].strip()
+    else:
+        default_base, default_quote = "BTC", "USDT"
+    return (
+        base_override if base_override is not None else default_base,
+        quote_override if quote_override is not None else default_quote,
+    )
+
+
+def _format_decimal_opt(value: Decimal | None) -> str | None:
+    return None if value is None else str(value)
+
+
+def cmd_paper_replay(args: argparse.Namespace) -> int:
+    """运行 PLAN-10 离线纸面影子回放与观测对比（无网络、无实盘授权）。"""
+    ohlcv_path = Path(args.ohlcv).resolve()
+    if not ohlcv_path.exists():
+        print(f"[ERROR] OHLCV 文件不存在: {ohlcv_path}", file=sys.stderr)
+        return 1
+
+    try:
+        initial_quote_deposit = Decimal(args.initial_quote_deposit)
+        fx_quote_to_cny = Decimal(args.fx_quote_to_cny)
+        slippage_bps = Decimal(args.slippage_bps)
+        fee_bps = Decimal(args.fee_bps)
+        fill_ratio = Decimal(args.fill_ratio)
+        min_notional_quote = Decimal(args.min_notional_quote)
+        strategy_params = _parse_strategy_params(args.strategy_params)
+        timeframe = OhlcvTimeframe(args.timeframe)
+        quality = TimeInfoQuality(args.time_quality)
+        base_asset, quote_asset = _resolve_assets(
+            args.symbol, args.base_asset, args.quote_asset
+        )
+        run_id = args.run_id or uuid.uuid4().hex[:8]
+        validate_run_id(run_id)
+        records = load_ohlcv_csv(
+            ohlcv_path,
+            market=args.market,
+            symbol=args.symbol,
+            timeframe=args.timeframe,
+        )
+        df = records_to_dataframe(records)
+        strategy = load_strategy(
+            args.strategy,
+            allow_external=args.allow_external_strategy,
+            **strategy_params,
+        )
+        config = ShadowExecutionConfig(
+            symbol=args.symbol,
+            base_asset=base_asset,
+            quote_asset=quote_asset,
+            qty_scale=args.qty_scale,
+            price_scale=args.price_scale,
+            planner_config=PlannerConfig(
+                target_qty_ticks=args.target_qty_ticks,
+                min_qty_ticks=args.min_qty_ticks,
+                step_size_ticks=args.step_size_ticks,
+                max_qty_ticks=args.max_qty_ticks,
+                base_reserve_ticks=0,
+                cooldown_bars=args.cooldown_bars,
+            ),
+            slippage_bps=slippage_bps,
+            fee_bps=fee_bps,
+            fill_ratio=fill_ratio,
+            min_notional_quote=min_notional_quote,
+            require_receipt=args.require_receipt,
+            timeframe=timeframe,
+        )
+        bars = build_paper_bars_from_strategy(
+            df,
+            strategy,
+            timeframe=timeframe,
+            source_id=args.source_id,
+            quality=quality,
+            fx_quote_to_cny=fx_quote_to_cny,
+        )
+        result = run_paper_replay(
+            bars,
+            config,
+            initial_quote_deposit=initial_quote_deposit,
+            initial_fx_quote_to_cny=fx_quote_to_cny,
+        )
+        drift = None
+        if args.compare_zero_cost_reference:
+            ref_cfg = ShadowExecutionConfig(
+                symbol=config.symbol,
+                base_asset=config.base_asset,
+                quote_asset=config.quote_asset,
+                qty_scale=config.qty_scale,
+                price_scale=config.price_scale,
+                planner_config=config.planner_config,
+                slippage_bps=Decimal(0),
+                fee_bps=Decimal(0),
+                fill_ratio=Decimal(1),
+                min_notional_quote=config.min_notional_quote,
+                require_receipt=config.require_receipt,
+                timeframe=config.timeframe,
+            )
+            ref_result = run_paper_replay(
+                bars,
+                ref_cfg,
+                initial_quote_deposit=initial_quote_deposit,
+                initial_fx_quote_to_cny=fx_quote_to_cny,
+            )
+            drift = compare_shadow_vs_reference(result, ref_result)
+
+        restart_equivalent: bool | None = None
+        if args.verify_restart_split is not None:
+            restart_equivalent = verify_paper_restart_equivalence(
+                bars,
+                args.verify_restart_split,
+                config,
+                initial_quote_deposit=initial_quote_deposit,
+                initial_fx_quote_to_cny=fx_quote_to_cny,
+            )
+            if not restart_equivalent:
+                print("[ERROR] 断点续跑一致性验证未通过", file=sys.stderr)
+                return 1
+    except (
+        InvalidOperation,
+        LookaheadBiasError,
+        PermissionError,
+        ValueError,
+        TypeError,
+        ImportError,
+        AttributeError,
+        OSError,
+    ) as exc:
+        print(f"[ERROR] paper-replay 执行失败: {exc}", file=sys.stderr)
+        return 1
+
+    obs = result.observations
+    summary: dict[str, Any] = {
+        "non_authorizing": True,
+        "run_id": run_id,
+        "symbol": args.symbol,
+        "base_asset": base_asset,
+        "quote_asset": quote_asset,
+        "timeframe": args.timeframe,
+        "strategy": args.strategy,
+        "bar_count": len(obs),
+        "filled_count": sum(1 for o in obs if o.fill.status is ShadowFillStatus.FILLED),
+        "partially_filled_count": sum(
+            1 for o in obs if o.fill.status is ShadowFillStatus.PARTIALLY_FILLED
+        ),
+        "rejected_data_time_count": sum(
+            1 for o in obs if o.fill.status is ShadowFillStatus.REJECTED_DATA_TIME
+        ),
+        "rejected_safety_gate_count": sum(
+            1 for o in obs if o.fill.status is ShadowFillStatus.REJECTED_SAFETY_GATE
+        ),
+        "infeasible_capital_count": sum(
+            1 for o in obs if o.fill.status is ShadowFillStatus.INFEASIBLE_CAPITAL
+        ),
+        "final_balances": {k: str(v) for k, v in sorted(result.final_balances.items())},
+        "final_nav": _format_decimal_opt(result.final_nav),
+        "final_drawdown": _format_decimal_opt(result.final_drawdown),
+        "cny_summary": {k: _format_decimal_opt(v) for k, v in result.cny_summary.items()},
+        "notification_count": len(result.notifications),
+        "grid_gap_count": len(result.grid_report.gaps) if result.grid_report is not None else 0,
+        "data_fingerprint": ohlcv_fingerprint(ohlcv_path, records),
+        "strategy_fingerprint": strategy_source_fingerprint(args.strategy),
+    }
+    if drift is not None:
+        summary["drift_report"] = {
+            "total_bars": drift.total_bars,
+            "diverged_step_count": len(drift.diverged_steps),
+            "shadow_total_fee_quote": str(drift.shadow_total_fee_quote),
+            "reference_total_fee_quote": str(drift.reference_total_fee_quote),
+            "shadow_total_slippage_quote": str(drift.shadow_total_slippage_quote),
+            "reference_total_slippage_quote": str(drift.reference_total_slippage_quote),
+            "final_valuation_diff_quote": str(drift.final_valuation_diff_quote),
+            "all_in_pnl_diff_cny": _format_decimal_opt(drift.all_in_pnl_diff_cny),
+        }
+    if restart_equivalent is not None:
+        summary["restart_equivalent"] = restart_equivalent
+
+    if args.output_dir is not None:
+        out_dir = Path(args.output_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        obs_path = out_dir / f"{run_id}_observations.jsonl"
+        summary_path = out_dir / f"{run_id}_summary.json"
+        written_rows = result.export_jsonl(obs_path)
+        summary["artifacts"] = {
+            "observations_jsonl": str(obs_path),
+            "observations_rows": written_rows,
+            "summary_json": str(summary_path),
+        }
+        summary_path.write_text(_dumps(summary), encoding="utf-8")
+
+    if args.json:
+        print(_dumps(summary))
+    else:
+        print("\n===== 纸面影子回放摘要 (PLAN-10) =====")
+        print(f"  run_id                 : {run_id}")
+        print(f"  symbol / timeframe     : {args.symbol} / {args.timeframe}")
+        print(f"  bar_count              : {summary['bar_count']}")
+        print(f"  filled / partial       : {summary['filled_count']} / {summary['partially_filled_count']}")
+        print(f"  rejected (time / safe) : {summary['rejected_data_time_count']} / {summary['rejected_safety_gate_count']}")
+        print(f"  final_nav              : {summary['final_nav']}")
+        print(f"  final_drawdown         : {summary['final_drawdown']}")
+        print(f"  all_in_pnl_cny         : {summary['cny_summary'].get('all_in_pnl_cny')}")
+        print("=======================================")
+        print(NON_AUTH_NOTICE)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m research.backtests.cli",
@@ -1213,6 +1439,60 @@ def build_parser() -> argparse.ArgumentParser:
         help="以确定性 JSON 格式输出准入裁定结果（含覆盖边界声明）",
     )
 
+    # ── paper-replay subcommand (PLAN-10) ────────────────────────────────────
+    pr_parser = subparsers.add_parser(
+        "paper-replay",
+        help="运行离线纸面影子回放（点时门禁 + 4D 风控 + 影子成交 + 三账本，无实盘授权）",
+    )
+    pr_parser.add_argument("--ohlcv", required=True, help="OHLCV CSV 文件路径")
+    pr_parser.add_argument("--strategy", required=True, help="策略 spec（module:ClassName）")
+    pr_parser.add_argument("--strategy-params", default=None, help="策略构造参数 JSON 对象字符串")
+    pr_parser.add_argument(
+        "--allow-external-strategy",
+        action="store_true",
+        help="允许加载 py_core.strategies 命名空间之外的策略模块",
+    )
+    pr_parser.add_argument("--market", default="crypto_spot", help="市场类型（默认 crypto_spot）")
+    pr_parser.add_argument("--symbol", default="BTC/USDT", help="交易对符号（默认 BTC/USDT）")
+    pr_parser.add_argument("--base-asset", default=None, help="显式覆盖基础资产符号")
+    pr_parser.add_argument("--quote-asset", default=None, help="显式覆盖报价资产符号")
+    pr_parser.add_argument("--timeframe", default="4h", help="K 线周期（默认 4h）")
+    pr_parser.add_argument("--source-id", default="offline_csv", help="数据源 ID（默认 offline_csv）")
+    pr_parser.add_argument(
+        "--time-quality",
+        choices=[q.value for q in TimeInfoQuality],
+        default=TimeInfoQuality.OBSERVED.value,
+        help="点时时间质量（默认 observed）",
+    )
+    pr_parser.add_argument("--require-receipt", action="store_true", help="要求存在真实接收时间回执")
+    pr_parser.add_argument("--initial-quote-deposit", default="1000", help="初始报价资产入金（默认 1000）")
+    pr_parser.add_argument("--fx-quote-to-cny", default="7.2", help="报价货币兑 CNY 汇率（默认 7.2）")
+    pr_parser.add_argument("--qty-scale", type=int, default=3, help="数量精度标度（默认 3）")
+    pr_parser.add_argument("--price-scale", type=int, default=2, help="价格精度标度（默认 2）")
+    pr_parser.add_argument("--target-qty-ticks", type=int, default=100, help="满仓目标数量 ticks（默认 100）")
+    pr_parser.add_argument("--min-qty-ticks", type=int, default=10, help="最小下单数量 ticks（默认 10）")
+    pr_parser.add_argument("--step-size-ticks", type=int, default=10, help="下单数量步长 ticks（默认 10）")
+    pr_parser.add_argument("--max-qty-ticks", type=int, default=200, help="单笔最大数量 ticks（默认 200）")
+    pr_parser.add_argument("--cooldown-bars", type=int, default=1, help="未成交冷却 bar 数（默认 1）")
+    pr_parser.add_argument("--slippage-bps", default="5", help="单边保守滑点 bps（默认 5）")
+    pr_parser.add_argument("--fee-bps", default="10", help="手续费 bps（默认 10）")
+    pr_parser.add_argument("--fill-ratio", default="1", help="成交比例 (0, 1]（默认 1）")
+    pr_parser.add_argument("--min-notional-quote", default="5", help="最小名义金额（默认 5）")
+    pr_parser.add_argument("--run-id", default=None, help="自定义 run_id（用于产物命名）")
+    pr_parser.add_argument("--output-dir", default=None, help="导出 JSONL 观测日志与汇总 JSON 的目录")
+    pr_parser.add_argument(
+        "--compare-zero-cost-reference",
+        action="store_true",
+        help="同时运行零滑点/零手续费参考路径并输出偏差报告",
+    )
+    pr_parser.add_argument(
+        "--verify-restart-split",
+        type=int,
+        default=None,
+        help="在指定 bar 索引拆分运行，验证断点续跑等价性",
+    )
+    pr_parser.add_argument("--json", action="store_true", help="输出确定性 JSON 汇总")
+
     return parser
 
 
@@ -1226,6 +1506,8 @@ def main() -> None:
         sys.exit(cmd_run_risk_aware(args))
     elif args.command == "check-admission":
         sys.exit(cmd_check_admission(args))
+    elif args.command == "paper-replay":
+        sys.exit(cmd_paper_replay(args))
     else:
         parser.print_help()
         sys.exit(1)
