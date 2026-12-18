@@ -8,7 +8,6 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 
-import numpy as np
 import pandas as pd
 import pytest
 
@@ -18,7 +17,12 @@ from py_core.research.data_time import (
     DecisionReadVerdict,
     TimeInfoQuality,
 )
-from py_core.research.ledgers import FlowEvent, FlowEventKind, LedgerEvent, LedgerEventKind
+from py_core.research.ledgers import (
+    FlowEvent,
+    FlowEventKind,
+    LedgerEvent,
+    LedgerEventKind,
+)
 from py_core.research.market_filter import (
     DimensionStatus,
     RiskDimensions,
@@ -110,7 +114,7 @@ def _make_bar(
         high_price=p,
         low_price=p,
         close_price=p,
-        volume=Decimal("10"),
+        volume=Decimal(10),
         fx_quote_to_cny=Decimal(fx_quote_to_cny),
         target_signal=target_signal,
         warmup_complete=warmup_complete,
@@ -140,10 +144,10 @@ def _base_config(**overrides: object) -> ShadowExecutionConfig:
             base_reserve_ticks=0,
             cooldown_bars=2,
         ),
-        "slippage_bps": Decimal("10"),
-        "fee_bps": Decimal("10"),
-        "fill_ratio": Decimal("1"),
-        "min_notional_quote": Decimal("5"),
+        "slippage_bps": Decimal(10),
+        "fee_bps": Decimal(10),
+        "fill_ratio": Decimal(1),
+        "min_notional_quote": Decimal(5),
         "require_receipt": False,
         "timeframe": None,
     }
@@ -162,11 +166,11 @@ def test_validation_guards_fail_closed_on_invalid_configs_bars_and_notifications
             period_end_utc=bar.period_end_utc,
             decision_time_utc=bar.decision_time_utc,
             time_info=bar.time_info,
-            open_price=Decimal("100"),
-            high_price=Decimal("100"),
-            low_price=Decimal("100"),
-            close_price=Decimal("100"),
-            volume=Decimal("1"),
+            open_price=Decimal(100),
+            high_price=Decimal(100),
+            low_price=Decimal(100),
+            close_price=Decimal(100),
+            volume=Decimal(1),
         )
     with pytest.raises(ValueError, match="period_end_utc"):
         PaperBar(
@@ -175,11 +179,11 @@ def test_validation_guards_fail_closed_on_invalid_configs_bars_and_notifications
             period_end_utc=bar.event_time_utc,
             decision_time_utc=bar.decision_time_utc,
             time_info=bar.time_info,
-            open_price=Decimal("100"),
-            high_price=Decimal("100"),
-            low_price=Decimal("100"),
-            close_price=Decimal("100"),
-            volume=Decimal("1"),
+            open_price=Decimal(100),
+            high_price=Decimal(100),
+            low_price=Decimal(100),
+            close_price=Decimal(100),
+            volume=Decimal(1),
         )
     with pytest.raises(ValueError, match="high_price"):
         PaperBar(
@@ -188,11 +192,11 @@ def test_validation_guards_fail_closed_on_invalid_configs_bars_and_notifications
             period_end_utc=bar.period_end_utc,
             decision_time_utc=bar.decision_time_utc,
             time_info=bar.time_info,
-            open_price=Decimal("100"),
-            high_price=Decimal("90"),
-            low_price=Decimal("95"),
-            close_price=Decimal("100"),
-            volume=Decimal("1"),
+            open_price=Decimal(100),
+            high_price=Decimal(90),
+            low_price=Decimal(95),
+            close_price=Decimal(100),
+            volume=Decimal(1),
         )
     with pytest.raises(ValueError, match="bar_index"):
         _make_bar(-1)
@@ -206,15 +210,15 @@ def test_validation_guards_fail_closed_on_invalid_configs_bars_and_notifications
     with pytest.raises(ValueError, match="qty_scale"):
         _base_config(qty_scale=9)
     with pytest.raises(ValueError, match="slippage_bps"):
-        _base_config(slippage_bps=Decimal("10000"))
+        _base_config(slippage_bps=Decimal(10000))
     with pytest.raises(ValueError, match="fee_bps"):
-        _base_config(fee_bps=Decimal("10000"))
+        _base_config(fee_bps=Decimal(10000))
     with pytest.raises(ValueError, match="fill_ratio"):
         _base_config(fill_ratio=Decimal("1.5"))
     with pytest.raises(ValueError, match="fee_asset_price_in_quote"):
         _base_config(fee_asset_override="BNB", fee_asset_price_in_quote=None)
     with pytest.raises(ValueError, match="third-party"):
-        _base_config(fee_asset_override="USDT", fee_asset_price_in_quote=Decimal("1"))
+        _base_config(fee_asset_override="USDT", fee_asset_price_in_quote=Decimal(1))
 
     with pytest.raises(ValueError, match="trading authority"):
         NotificationRecord(
@@ -284,7 +288,7 @@ def test_data_time_gate_blocks_future_unclosed_and_missing_receipt() -> None:
         # Bar 3: UNKNOWN quality -> UNKNOWN_AVAILABLE_TIME
         _make_bar(3, target_signal=1.0, quality=TimeInfoQuality.UNKNOWN),
     )
-    res = run_paper_replay(bars, cfg, initial_quote_deposit=Decimal("100"))
+    res = run_paper_replay(bars, cfg, initial_quote_deposit=Decimal(100))
     assert [o.read_verdict for o in res.observations] == [
         DecisionReadVerdict.PERIOD_NOT_CLOSED,
         DecisionReadVerdict.AVAILABLE_AFTER_DECISION,
@@ -292,14 +296,14 @@ def test_data_time_gate_blocks_future_unclosed_and_missing_receipt() -> None:
         DecisionReadVerdict.UNKNOWN_AVAILABLE_TIME,
     ]
     assert all(o.fill.status is ShadowFillStatus.REJECTED_DATA_TIME for o in res.observations)
-    assert res.final_balances["USDT"] == Decimal("100")
+    assert res.final_balances["USDT"] == Decimal(100)
     assert all(n.category == "data_time_rejected" and not n.grants_trading_authority for n in res.notifications)
 
 
 def test_4d_risk_gate_blocks_new_buy_while_allowing_sell_exit_and_caps_weight() -> None:
     cfg = _base_config(
-        slippage_bps=Decimal("0"),
-        fee_bps=Decimal("0"),
+        slippage_bps=Decimal(0),
+        fee_bps=Decimal(0),
         planner_config=PlannerConfig(
             target_qty_ticks=100,
             min_qty_ticks=10,
@@ -345,7 +349,7 @@ def test_4d_risk_gate_blocks_new_buy_while_allowing_sell_exit_and_caps_weight() 
             risk_dimensions=bad_budget,
         ),
     )
-    res = run_paper_replay(bars, cfg, initial_quote_deposit=Decimal("20"))
+    res = run_paper_replay(bars, cfg, initial_quote_deposit=Decimal(20))
     obs = res.observations
 
     assert obs[0].effective_target_signal == 0.5
@@ -362,16 +366,16 @@ def test_4d_risk_gate_blocks_new_buy_while_allowing_sell_exit_and_caps_weight() 
     assert obs[2].fill.side is PlannedSide.SELL
     assert obs[2].fill.status is ShadowFillStatus.FILLED
     assert obs[2].fill.filled_qty_ticks == 50
-    assert res.final_balances["BTC"] == Decimal("0")
+    assert res.final_balances["BTC"] == Decimal(0)
     assert res.final_balances["USDT"] == Decimal("20.5")  # 20 - 5 + 5.5 = 20.5
 
 
 def test_buy_base_fee_sell_quote_fee_partial_fill_deposit_and_external_cost() -> None:
     cfg = _base_config(
-        slippage_bps=Decimal("10"),  # 100 * 1.001 = 100.10 buy, 110 * 0.999 = 109.89 sell
-        fee_bps=Decimal("10"),       # 0.1%
+        slippage_bps=Decimal(10),  # 100 * 1.001 = 100.10 buy, 110 * 0.999 = 109.89 sell
+        fee_bps=Decimal(10),       # 0.1%
         fill_ratio=Decimal("0.5"),   # 100 -> 50 ticks -> PARTIALLY_FILLED
-        min_notional_quote=Decimal("1"),
+        min_notional_quote=Decimal(1),
     )
     bars = (
         # Bar 0: buy 50 ticks (0.050 BTC) @ 100.10 -> quote spent 5.005, base fee 0.00005 BTC -> net 0.04995 BTC
@@ -379,7 +383,7 @@ def test_buy_base_fee_sell_quote_fee_partial_fill_deposit_and_external_cost() ->
         # Bar 1: deposit 100 USDT mid-run (NAV unchanged at deposit) + external cost 7.2 CNY
         _make_bar(1, close="110", target_signal=0.0, deposit_quote="100", external_cost_cny="7.2"),
     )
-    res = run_paper_replay(bars, cfg, initial_quote_deposit=Decimal("20"))
+    res = run_paper_replay(bars, cfg, initial_quote_deposit=Decimal(20))
     b0, b1 = res.observations
 
     assert b0.fill.status is ShadowFillStatus.PARTIALLY_FILLED
@@ -398,32 +402,32 @@ def test_buy_base_fee_sell_quote_fee_partial_fill_deposit_and_external_cost() ->
 
 def test_third_party_bnb_fee_and_infeasible_capital_paths() -> None:
     cfg_bnb = _base_config(
-        slippage_bps=Decimal("0"),
-        fee_bps=Decimal("10"),
+        slippage_bps=Decimal(0),
+        fee_bps=Decimal(10),
         fee_asset_override="BNB",
-        fee_asset_price_in_quote=Decimal("200"),
-        min_notional_quote=Decimal("5"),
+        fee_asset_price_in_quote=Decimal(200),
+        min_notional_quote=Decimal(5),
     )
     # Only 2 USDT balance -> notional 10 USDT -> insufficient_balance preserves 2 USDT untouched
     res_low = run_paper_replay(
         (_make_bar(0, close="100", target_signal=1.0),),
         cfg_bnb,
-        initial_quote_deposit=Decimal("2"),
-        initial_fee_asset_deposit=Decimal("1"),
+        initial_quote_deposit=Decimal(2),
+        initial_fee_asset_deposit=Decimal(1),
     )
     assert res_low.observations[0].fill.status is ShadowFillStatus.INFEASIBLE_CAPITAL
-    assert res_low.final_balances["USDT"] == Decimal("2")
-    assert res_low.final_balances["BNB"] == Decimal("1")
+    assert res_low.final_balances["USDT"] == Decimal(2)
+    assert res_low.final_balances["BNB"] == Decimal(1)
 
     # Tiny fill_ratio reducing qty below min_qty_ticks -> INFEASIBLE_CAPITAL ("below_min_qty")
     cfg_tiny = _base_config(fill_ratio=Decimal("0.05"))
-    res_tiny = run_paper_replay((_make_bar(0, close="100", target_signal=1.0),), cfg_tiny, initial_quote_deposit=Decimal("50"))
+    res_tiny = run_paper_replay((_make_bar(0, close="100", target_signal=1.0),), cfg_tiny, initial_quote_deposit=Decimal(50))
     assert res_tiny.observations[0].fill.status is ShadowFillStatus.INFEASIBLE_CAPITAL
     assert res_tiny.observations[0].fill.reason == "below_min_qty"
 
     # High min_notional_quote -> INFEASIBLE_CAPITAL ("below_min_notional")
-    cfg_min_not = _base_config(min_notional_quote=Decimal("1000"))
-    res_not = run_paper_replay((_make_bar(0, close="100", target_signal=1.0),), cfg_min_not, initial_quote_deposit=Decimal("50"))
+    cfg_min_not = _base_config(min_notional_quote=Decimal(1000))
+    res_not = run_paper_replay((_make_bar(0, close="100", target_signal=1.0),), cfg_min_not, initial_quote_deposit=Decimal(50))
     assert res_not.observations[0].fill.status is ShadowFillStatus.INFEASIBLE_CAPITAL
     assert res_not.observations[0].fill.reason == "below_min_notional"
 
@@ -431,17 +435,17 @@ def test_third_party_bnb_fee_and_infeasible_capital_paths() -> None:
     res_no_bnb = run_paper_replay(
         (_make_bar(0, close="100", target_signal=1.0),),
         cfg_bnb,
-        initial_quote_deposit=Decimal("50"),
+        initial_quote_deposit=Decimal(50),
         initial_fee_asset_deposit=Decimal("0.00001"),
     )
     assert res_no_bnb.observations[0].fill.status is ShadowFillStatus.INFEASIBLE_CAPITAL
-    assert res_no_bnb.final_balances["USDT"] == Decimal("50")
+    assert res_no_bnb.final_balances["USDT"] == Decimal(50)
 
     # Non-finite target_signal -> sanitized to 0.0 (no intent)
     res_nan = run_paper_replay(
         (_make_bar(0, close="100", target_signal=float("nan")),),
         _base_config(),
-        initial_quote_deposit=Decimal("50"),
+        initial_quote_deposit=Decimal(50),
     )
     assert res_nan.observations[0].effective_target_signal == 0.0
     assert res_nan.observations[0].fill.status is ShadowFillStatus.NO_INTENT
@@ -450,15 +454,15 @@ def test_third_party_bnb_fee_and_infeasible_capital_paths() -> None:
     res_bnb = run_paper_replay(
         (_make_bar(0, close="100", target_signal=1.0),),
         cfg_bnb,
-        initial_quote_deposit=Decimal("50"),
-        initial_fee_asset_deposit=Decimal("1"),
+        initial_quote_deposit=Decimal(50),
+        initial_fee_asset_deposit=Decimal(1),
     )
     assert res_bnb.observations[0].fill.fee_asset == "BNB"
-    assert res_bnb.final_balances["BNB"] < Decimal("1")
+    assert res_bnb.final_balances["BNB"] < Decimal(1)
     assert res_bnb.final_balances["BTC"] == Decimal("0.100")
 
     with pytest.raises(ValueError, match="fee_asset_override"):
-        PaperReplayEngine(_base_config(), initial_quote_deposit=Decimal("10"), initial_fee_asset_deposit=Decimal("1"))
+        PaperReplayEngine(_base_config(), initial_quote_deposit=Decimal(10), initial_fee_asset_deposit=Decimal(1))
 
 
 def test_shadow_vs_reference_drift_and_grid_gap_notifications() -> None:
@@ -468,31 +472,31 @@ def test_shadow_vs_reference_drift_and_grid_gap_notifications() -> None:
         # Skip bar time slot (hours=3*4 instead of 2*4) to trigger find_grid_gaps warning
         _make_bar(3, close="110", target_signal=0.0),
     )
-    ref_cfg = _base_config(slippage_bps=Decimal("0"), fee_bps=Decimal("0"), timeframe=OhlcvTimeframe("4h"))
-    shd_cfg = _base_config(slippage_bps=Decimal("20"), fee_bps=Decimal("10"), fill_ratio=Decimal("0.6"), timeframe=OhlcvTimeframe("4h"))
+    ref_cfg = _base_config(slippage_bps=Decimal(0), fee_bps=Decimal(0), timeframe=OhlcvTimeframe("4h"))
+    shd_cfg = _base_config(slippage_bps=Decimal(20), fee_bps=Decimal(10), fill_ratio=Decimal("0.6"), timeframe=OhlcvTimeframe("4h"))
 
-    ref = run_paper_replay(bars, ref_cfg, initial_quote_deposit=Decimal("100"))
-    shd = run_paper_replay(bars, shd_cfg, initial_quote_deposit=Decimal("100"))
+    ref = run_paper_replay(bars, ref_cfg, initial_quote_deposit=Decimal(100))
+    shd = run_paper_replay(bars, shd_cfg, initial_quote_deposit=Decimal(100))
 
     same = compare_shadow_vs_reference(ref, ref)
     assert len(same.diverged_steps) == 0
-    assert same.final_valuation_diff_quote == Decimal("0")
+    assert same.final_valuation_diff_quote == Decimal(0)
 
     drift = compare_shadow_vs_reference(shd, ref)
     assert drift.non_authorizing is True
     assert drift.total_bars == 3
     assert len(drift.diverged_steps) == 3
-    assert drift.shadow_total_fee_quote > Decimal("0")
-    assert drift.shadow_total_slippage_quote > Decimal("0")
-    assert drift.final_valuation_diff_quote != Decimal("0")
+    assert drift.shadow_total_fee_quote > Decimal(0)
+    assert drift.shadow_total_slippage_quote > Decimal(0)
+    assert drift.final_valuation_diff_quote != Decimal(0)
     assert ref.grid_report is not None and len(ref.grid_report.gaps) == 1
     assert any(n.category == "grid_gap_detected" for n in ref.notifications)
 
     with pytest.raises(ValueError, match="length mismatch"):
         compare_shadow_vs_reference(shd, PaperReplayResult((), (), None, {}, None, None, {}, shd.checkpoint))
     with pytest.raises(ValueError, match="bar_index mismatch"):
-        altered = run_paper_replay((_make_bar(1, close="100"),), ref_cfg, initial_quote_deposit=Decimal("100"))
-        compare_shadow_vs_reference(altered, run_paper_replay((_make_bar(0, close="100"),), ref_cfg, initial_quote_deposit=Decimal("100")))
+        altered = run_paper_replay((_make_bar(1, close="100"),), ref_cfg, initial_quote_deposit=Decimal(100))
+        compare_shadow_vs_reference(altered, run_paper_replay((_make_bar(0, close="100"),), ref_cfg, initial_quote_deposit=Decimal(100)))
 
 
 def test_notification_sink_stages_failures_and_jsonl_export(tmp_path: Path) -> None:
@@ -523,7 +527,7 @@ def test_notification_sink_stages_failures_and_jsonl_export(tmp_path: Path) -> N
     with pytest.raises(KeyError):
         sink.mark_delivered("notif-missing")
 
-    res = run_paper_replay((_make_bar(0, close="100", target_signal=1.0),), _base_config(), initial_quote_deposit=Decimal("50"))
+    res = run_paper_replay((_make_bar(0, close="100", target_signal=1.0),), _base_config(), initial_quote_deposit=Decimal(50))
     out_file = tmp_path / "sub" / "observations.jsonl"
     count = res.export_jsonl(out_file)
     assert count == 1
@@ -535,7 +539,7 @@ def test_notification_sink_stages_failures_and_jsonl_export(tmp_path: Path) -> N
 
 
 def test_restart_equivalence_preserves_cooldown_nav_and_cny_summary() -> None:
-    cfg = _base_config(slippage_bps=Decimal("10"), fee_bps=Decimal("10"), fill_ratio=Decimal("0.7"))
+    cfg = _base_config(slippage_bps=Decimal(10), fee_bps=Decimal(10), fill_ratio=Decimal("0.7"))
     bad_op = RiskDimensions(
         operational_safety=DimensionStatus(ok=False, reason="halt", since_index=1),
         owner_risk_budget=DimensionStatus(ok=True, reason="ok", since_index=0),
@@ -555,7 +559,7 @@ def test_restart_equivalence_preserves_cooldown_nav_and_cny_summary() -> None:
             bars,
             split,
             cfg,
-            initial_quote_deposit=Decimal("100"),
+            initial_quote_deposit=Decimal(100),
             initial_fx_quote_to_cny=Decimal("7.2"),
         )
 
@@ -563,7 +567,7 @@ def test_restart_equivalence_preserves_cooldown_nav_and_cny_summary() -> None:
     dummy_cp = PaperReplayCheckpoint(
         last_bar_index=0,
         last_cooldown_trigger_bar=None,
-        asset_events=(LedgerEvent(event_id="d1", kind=LedgerEventKind.DEPOSIT, asset="USDT", quantity=Decimal("10")),),
+        asset_events=(LedgerEvent(event_id="d1", kind=LedgerEventKind.DEPOSIT, asset="USDT", quantity=Decimal(10)),),
         perf_history=(PerfHistoryEntry(kind="flow", flow=None),),
         cny_history=(),
         next_event_seq=2,
@@ -575,7 +579,7 @@ def test_restart_equivalence_preserves_cooldown_nav_and_cny_summary() -> None:
         last_bar_index=0,
         last_cooldown_trigger_bar=None,
         asset_events=(),
-        perf_history=(PerfHistoryEntry(kind="flow", flow=FlowEvent("f1", FlowEventKind.DEPOSIT, Decimal("10"))),),
+        perf_history=(PerfHistoryEntry(kind="flow", flow=FlowEvent("f1", FlowEventKind.DEPOSIT, Decimal(10))),),
         cny_history=(CnyHistoryEntry(kind="mark", valuation_cny=None),),
         next_event_seq=2,
     )
@@ -618,8 +622,8 @@ def test_end_to_end_strategy_builders_for_trend_and_pullback() -> None:
         source_id="binance_4h_pullback",
     )
 
-    trend_res = run_paper_replay(trend_bars, cfg, initial_quote_deposit=Decimal("200"))
-    pb_res = run_paper_replay(pullback_bars, cfg, initial_quote_deposit=Decimal("200"))
+    trend_res = run_paper_replay(trend_bars, cfg, initial_quote_deposit=Decimal(200))
+    pb_res = run_paper_replay(pullback_bars, cfg, initial_quote_deposit=Decimal(200))
 
     assert trend_res.observations[0].planned_intent.side is PlannedSide.NONE
     assert any(o.fill.status is ShadowFillStatus.FILLED for o in trend_res.observations)
@@ -651,9 +655,9 @@ def test_end_to_end_strategy_builders_for_trend_and_pullback() -> None:
             receipt_delay=timedelta(seconds=-1),
         )
     # Non-increasing bar_index rejected
-    engine = PaperReplayEngine(cfg, initial_quote_deposit=Decimal("100"))
+    engine = PaperReplayEngine(cfg, initial_quote_deposit=Decimal(100))
     engine.step(_make_bar(0))
     with pytest.raises(ValueError, match="strictly increase"):
         engine.step(_make_bar(0))
     with pytest.raises(ValueError, match="split_index"):
-        verify_paper_restart_equivalence((_make_bar(0), _make_bar(1)), 2, cfg, initial_quote_deposit=Decimal("100"))
+        verify_paper_restart_equivalence((_make_bar(0), _make_bar(1)), 2, cfg, initial_quote_deposit=Decimal(100))

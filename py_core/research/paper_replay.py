@@ -63,11 +63,11 @@ from py_core.research.market_filter import (
 )
 from py_core.research.parity_harness import (
     BALANCE_SCALE,
-    PlanReason,
     PlannedIntent,
     PlannedSide,
     PlannerConfig,
     PlannerInputs,
+    PlanReason,
     TargetPositionPlanner,
     balance_to_qty_ticks,
 )
@@ -97,7 +97,7 @@ __all__ = [
 
 _BALANCE_TEN = Decimal(10) ** BALANCE_SCALE
 _BALANCE_QUANT = Decimal("1e-8")
-_BPS_DENOM = Decimal("10000")
+_BPS_DENOM = Decimal(10000)
 _ZERO = Decimal(0)
 
 
@@ -234,12 +234,12 @@ class ShadowExecutionConfig:
     qty_scale: int
     price_scale: int
     planner_config: PlannerConfig
-    slippage_bps: Decimal = Decimal("5")
-    fee_bps: Decimal = Decimal("10")
+    slippage_bps: Decimal = Decimal(5)
+    fee_bps: Decimal = Decimal(10)
     fee_asset_override: str | None = None
     fee_asset_price_in_quote: Decimal | None = None
-    fill_ratio: Decimal = Decimal("1")
-    min_notional_quote: Decimal = Decimal("10")
+    fill_ratio: Decimal = Decimal(1)
+    min_notional_quote: Decimal = Decimal(10)
     require_receipt: bool = False
     timeframe: OhlcvTimeframe | None = None
 
@@ -259,7 +259,7 @@ class ShadowExecutionConfig:
         if self.fee_bps >= _BPS_DENOM:
             raise ValueError(f"fee_bps must be < 10000, got {self.fee_bps!r}")
         _require_decimal_positive(self.fill_ratio, "fill_ratio")
-        if self.fill_ratio > Decimal("1"):
+        if self.fill_ratio > Decimal(1):
             raise ValueError(f"fill_ratio must be <= 1, got {self.fill_ratio!r}")
         _require_decimal_nonnegative(self.min_notional_quote, "min_notional_quote")
         if self.fee_asset_override is not None:
@@ -905,13 +905,15 @@ class PaperReplayEngine:
                 fee_quote_equiv = fee_qty
 
         balances = self._asset_account.state()
-        insufficient = False
-        if intent.side is PlannedSide.BUY and balances.available(cfg.quote_asset) < notional_quote:
-            insufficient = True
-        elif intent.side is PlannedSide.SELL and balances.available(cfg.base_asset) < qty:
-            insufficient = True
-        elif fee_asset is not None and cfg.fee_asset_override is not None and balances.available(fee_asset) < fee_qty:
-            insufficient = True
+        insufficient = (
+            (intent.side is PlannedSide.BUY and balances.available(cfg.quote_asset) < notional_quote)
+            or (intent.side is PlannedSide.SELL and balances.available(cfg.base_asset) < qty)
+            or (
+                fee_asset is not None
+                and cfg.fee_asset_override is not None
+                and balances.available(fee_asset) < fee_qty
+            )
+        )
 
         if insufficient:
             self._trigger_cooldown(bar.bar_index)
