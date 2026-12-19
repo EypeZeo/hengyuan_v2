@@ -720,3 +720,48 @@ TEST_F(RawReadTest, TheTradingPathsReadStillTurnsANon200IntoAnErrorWithoutABody)
     hy::AccountSnapshot snapshot{};
     EXPECT_EQ(client_->fetch_account(snapshot), PrivateRestError::HttpStatus);
 }
+
+// --- mutation sweep of binance_private_rest.hpp: what the tests above left open ----------------------------------------------------------------
+
+TEST_F(RawReadTest, EveryReadIsAnHttpOnePointOneRequest) {
+    for (const NamedRead& read : reads()) {
+        wire(always(Reply::answer(200, "{}")));
+        RawHttpAnswer out;
+        ASSERT_EQ(read.call(*client_, out), PrivateRestError::None) << read.name;
+        const std::vector<Request> seen = server_->requests();
+        ASSERT_EQ(seen.size(), 1u) << read.name;
+        EXPECT_EQ(seen[0].http_version, 11u) << read.name;
+    }
+}
+
+TEST_F(RawReadTest, AllOrdersTakesSingleDigitTimesAndALimitOfOne) {
+    wire(always(Reply::answer(200, "[]")));
+    RawHttpAnswer out;
+    ASSERT_EQ(client_->fetch_all_orders_raw("BTCUSDT", 5, 9, 1, out), PrivateRestError::None);
+    const std::vector<Request> seen = server_->requests();
+    ASSERT_EQ(seen.size(), 1u);
+    EXPECT_NE(seen[0].target.find("startTime=5&"), std::string::npos) << seen[0].target;
+    EXPECT_NE(seen[0].target.find("endTime=9&"), std::string::npos) << seen[0].target;
+    EXPECT_NE(seen[0].target.find("limit=1&"), std::string::npos) << seen[0].target;
+}
+
+TEST_F(RawReadTest, ABodyCutOffInTheServerTimeReadFailsCleanlyWithNoDiagnosticsToFill) {
+    wire(always(Reply::cut_short(R"({"serverTime":1700000000000})")), false);
+    std::int64_t server_time_ms = 77;
+    EXPECT_EQ(client_->read_server_time(server_time_ms), PrivateRestError::Read);
+    EXPECT_EQ(server_time_ms, 77) << "left untouched on every failure";
+}
+
+TEST_F(RawReadTest, AServerTimeAnswerThatIsNotHttpIsMalformedButACutOffOneIsNot) {
+    wire(always(Reply::raw("this is not http\r\n\r\n")), false);
+    hy::ServerTimeReadDiagnostics garbled;
+    std::int64_t server_time_ms = 77;
+    EXPECT_EQ(client_->read_server_time(server_time_ms, &garbled), PrivateRestError::Read);
+    EXPECT_TRUE(garbled.malformed_http) << "bytes that are not a response are a malformed response";
+
+    wire(always(Reply::cut_short(R"({"serverTime":1700000000000})")), false);
+    hy::ServerTimeReadDiagnostics cut;
+    EXPECT_EQ(client_->read_server_time(server_time_ms, &cut), PrivateRestError::Read);
+    EXPECT_FALSE(cut.malformed_http) << "a body that stops early is an interrupted answer, not a malformed one";
+    EXPECT_EQ(server_time_ms, 77);
+}

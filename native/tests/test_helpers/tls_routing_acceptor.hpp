@@ -52,10 +52,11 @@ public:
         std::string api_key_header;
         std::string host_header;
         std::string body;
+        unsigned http_version{0};  // 10 for HTTP/1.0, 11 for HTTP/1.1, as the request line said
     };
 
     struct Reply {
-        enum class Kind : std::uint8_t { Answer, Silent, CutShort, Drop };
+        enum class Kind : std::uint8_t { Answer, Silent, CutShort, Drop, Raw };
         Kind kind{Kind::Answer};
         int status{200};
         std::string body;
@@ -69,6 +70,8 @@ public:
         static Reply cut_short(std::string body) { return cut_short(200, std::move(body)); }
         static Reply cut_short(int status, std::string body) { return Reply{Kind::CutShort, status, std::move(body), 0}; }
         static Reply drop() { return Reply{Kind::Drop, 0, {}, 0}; }
+        // Exactly these bytes, whatever they are (a response that is not HTTP at all), then the connection is closed.
+        static Reply raw(std::string bytes) { return Reply{Kind::Raw, 0, std::move(bytes), 0}; }
     };
 
     using Handler = std::function<Reply(const Request&)>;
@@ -157,6 +160,7 @@ private:
             const auto host_it = req->find(routing_http::field::host);
             if (host_it != req->end()) rec.host_header = std::string(host_it->value());
             rec.body = req->body();
+            rec.http_version = req->version();
             Reply reply;
             {
                 std::lock_guard<std::mutex> lk(mu_);
@@ -186,6 +190,14 @@ private:
                 auto wire = std::make_shared<std::string>(status_line + "Content-Type: application/json\r\nContent-Length: " +
                                                           std::to_string(reply.body.size()) + "\r\nConnection: close\r\n\r\n" +
                                                           reply.body.substr(0, reply.body.size() / 2));
+                routing_net::async_write(*stream, routing_net::buffer(*wire), [stream, wire](boost::system::error_code, std::size_t) {
+                    boost::system::error_code ignored;
+                    stream->lowest_layer().close(ignored);
+                });
+                return;
+            }
+            case Reply::Kind::Raw: {
+                auto wire = std::make_shared<std::string>(reply.body);
                 routing_net::async_write(*stream, routing_net::buffer(*wire), [stream, wire](boost::system::error_code, std::size_t) {
                     boost::system::error_code ignored;
                     stream->lowest_layer().close(ignored);
