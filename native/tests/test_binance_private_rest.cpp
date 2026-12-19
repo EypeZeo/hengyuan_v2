@@ -4791,7 +4791,6 @@ protected:
     RecoveredCancelAttempt attempt(std::string_view coid, std::int64_t now_ms,
                                    std::uint64_t max_frames = kMaxDurableLogBytes / kOrderEventFrameSize,
                                    std::string account_body = durable_cancel_account_body()) {
-        using Server = hy::test_helpers::TlsRoutingAcceptor;
         RecoveredCancelAttempt out;
         hy::SpotRateLimitTracker limiter;
         EXPECT_TRUE(limiter.configure(1000, 0, 1000, 0, 1000, 0));
@@ -4832,7 +4831,6 @@ protected:
     // The same call through the owner-authorized entry, with `mutate` applied to an otherwise valid request.
     template <typename Mutate>
     RecoveredCancelAttempt authorized_attempt(Mutate mutate) {
-        using Server = hy::test_helpers::TlsRoutingAcceptor;
         RecoveredCancelAttempt out;
         OwnerCancelSigningFixture signer;
         hy::SpotRateLimitTracker limiter;
