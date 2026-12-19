@@ -9,10 +9,10 @@
 |---|---|---|---|
 | F1 | fuzz 驱动 + decimal、durable frame 两个目标 + 重放 ctest + 语料 | 已合并（2026-12-15，与 F2 同一个 PR） | [#386](https://github.com/EypeZeo/hengyuan_v2/pull/386) |
 | F2 | leading_error_code、用户数据成交转换、WS API codec 三个目标 | 已合并（2026-12-15，与 F1 同一个 PR） | [#386](https://github.com/EypeZeo/hengyuan_v2/pull/386) |
-| F3 | 在远程验证机上长跑（address 档），语料与结果入库 | 已完成，等 CI 与合并 | [#389](https://github.com/EypeZeo/hengyuan_v2/pull/389) |
-| C1 | tools/mutation_sweep.py + mutation_targets.json + 自测 | 已提交，等 CI 与合并 | [#387](https://github.com/EypeZeo/hengyuan_v2/pull/387) |
-| C2 | 清扫 spot_ledger_projection、durable_spot_ledger、spot_ledger_feeder、spot_ledger_reconcile_gate | 四个头文件全部清扫完成、0 未决（projection [#390](https://github.com/EypeZeo/hengyuan_v2/pull/390)、durable [#398](https://github.com/EypeZeo/hengyuan_v2/pull/398)；feeder 与 reconcile_gate 在本 PR） | 本 PR |
-| C3 | 清扫 binance_private_rest 相关头、order_tracker | 全部完成、0 未决：order_tracker [#395](https://github.com/EypeZeo/hengyuan_v2/pull/395)、binance_private_rest.hpp [#403](https://github.com/EypeZeo/hengyuan_v2/pull/403)；binance_query_signing、binance_signer、binance_environment、rest_account_fetcher、binance_submit_adapter 在本 PR | 本 PR |
+| F3 | 在远程验证机上长跑（address 档），语料与结果入库 | 已合并 | [#389](https://github.com/EypeZeo/hengyuan_v2/pull/389) |
+| C1 | tools/mutation_sweep.py + mutation_targets.json + 自测 | 已合并 | [#387](https://github.com/EypeZeo/hengyuan_v2/pull/387) |
+| C2 | 清扫 spot_ledger_projection、durable_spot_ledger、spot_ledger_feeder、spot_ledger_reconcile_gate | 四个头文件全部清扫完成、0 未决（projection [#390](https://github.com/EypeZeo/hengyuan_v2/pull/390)、durable [#398](https://github.com/EypeZeo/hengyuan_v2/pull/398)；feeder 与 reconcile_gate [#400](https://github.com/EypeZeo/hengyuan_v2/pull/400)） | 已合并 |
+| C3 | 清扫 binance_private_rest 相关头、order_tracker | 全部完成、0 未决：order_tracker [#395](https://github.com/EypeZeo/hengyuan_v2/pull/395)、binance_private_rest.hpp [#403](https://github.com/EypeZeo/hengyuan_v2/pull/403)；binance_query_signing、binance_signer、binance_environment、rest_account_fetcher、binance_submit_adapter [#405](https://github.com/EypeZeo/hengyuan_v2/pull/405) | 已合并 |
 
 ## fuzz 基础设施（F1）
 
