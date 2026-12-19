@@ -217,6 +217,40 @@ inline std::int64_t reconcile_backoff_delay_ms(const ReconcilePollPolicy& policy
 // five performance mandates are scoped to -- a few dozen nanoseconds of
 // scanning, a handful of times per second, is not worth the complexity of a
 // bitmask index kept in sync as a second source of truth.
+
+enum class OrderTrackStatus : std::uint8_t {
+    Tracked = 0,
+    EmptyClientOrderId = 1,
+    DuplicateClientOrderId = 2,
+    CapacityExhausted = 3,
+};
+
+// Reconcile-thread-owned observability counters for inbound ReconcileIngress
+// items that poll_once() could not admit into OrderTracker (Task 1A.5).
+// All counters saturate at UINT32_MAX; zero heap allocation, noexcept.
+struct OrderTrackerIngressStats {
+    std::uint32_t dropped_empty_coid{0};
+    std::uint32_t dropped_duplicate_coid{0};
+    std::uint32_t dropped_capacity_exhausted{0};
+    OrderTrackStatus last_dropped_status{OrderTrackStatus::Tracked};
+    ClientOrderId last_dropped_coid{};
+
+    [[nodiscard]] std::uint64_t dropped_total() const noexcept {
+        return static_cast<std::uint64_t>(dropped_empty_coid) +
+               static_cast<std::uint64_t>(dropped_duplicate_coid) +
+               static_cast<std::uint64_t>(dropped_capacity_exhausted);
+    }
+
+    // Dropped inbound items representing orders that are NOT tracked in the
+    // table (CapacityExhausted and EmptyClientOrderId). DuplicateClientOrderId
+    // is excluded because an active slot for that COID is already tracked and
+    // polled.
+    [[nodiscard]] std::uint64_t dropped_untracked_orders() const noexcept {
+        return static_cast<std::uint64_t>(dropped_empty_coid) +
+               static_cast<std::uint64_t>(dropped_capacity_exhausted);
+    }
+};
+
 class OrderTracker {
 public:
     // Sentinel for "never polled yet" -- distinct from any real timestamp
@@ -225,9 +259,8 @@ public:
     // against its own tracking time.
     static constexpr std::int64_t kNeverPolled = std::numeric_limits<std::int64_t>::min();
 
-    // Begin tracking a record for reconciliation. Returns false (fail-closed)
-    // if the table is full or this coid is already tracked -- mirrors
-    // InFlightRegistry::register_submit_handle()'s own contract deliberately.
+    // Typed tracking API distinguishing empty COID, duplicate COID, and
+    // capacity exhaustion (mirrors InFlightRegistry::register_submit_detailed).
     //
     // R-10: an Ambiguous record is stamped here with the moment the reconcile loop first sees
     // it, on `now` (the monotonic clock this loop runs its backoff on) and `wall_now_ms` (the
@@ -240,11 +273,11 @@ public:
     // back to draining its ring -- one poll_once() iteration, which can include blocking
     // queries (up to max_queries_per_tick times the REST timeout in the worst case). The lag can
     // only postpone escalation, never advance it. An anchor already set on the record is kept.
-    bool track(InFlightHandle handle, const OrderRecord& record, ReconcileTime now,
-               std::int64_t wall_now_ms = OrderRecord::kClockUnset) noexcept {
+    [[nodiscard]] OrderTrackStatus track_detailed(InFlightHandle handle, const OrderRecord& record, ReconcileTime now,
+                                                  std::int64_t wall_now_ms = OrderRecord::kClockUnset) noexcept {
         auto coid = record.client_order_id.view();
-        if (coid.empty()) return false;
-        if (find_index(coid) != kNotFound) return false;
+        if (coid.empty()) return OrderTrackStatus::EmptyClientOrderId;
+        if (find_index(coid) != kNotFound) return OrderTrackStatus::DuplicateClientOrderId;
         for (std::size_t i = 0; i < kMaxInFlight; ++i) {
             if (!slots_[i].active) {
                 slots_[i].active = true;
@@ -256,10 +289,18 @@ public:
                 slots_[i].last_poll_ms = kNeverPolled;
                 slots_[i].answered_epoch = 0;
                 ++count_;
-                return true;
+                return OrderTrackStatus::Tracked;
             }
         }
-        return false;  // capacity exhausted -> fail-closed
+        return OrderTrackStatus::CapacityExhausted;  // capacity exhausted -> fail-closed
+    }
+
+    // Begin tracking a record for reconciliation. Returns false (fail-closed)
+    // if the table is full or this coid is already tracked -- mirrors
+    // InFlightRegistry::register_submit_handle()'s own contract deliberately.
+    bool track(InFlightHandle handle, const OrderRecord& record, ReconcileTime now,
+               std::int64_t wall_now_ms = OrderRecord::kClockUnset) noexcept {
+        return track_detailed(handle, record, now, wall_now_ms) == OrderTrackStatus::Tracked;
     }
 
     void untrack(std::string_view coid) noexcept {
@@ -323,6 +364,31 @@ public:
         return idx == kNotFound ? std::uint64_t{0} : slots_[idx].answered_epoch;
     }
 
+    // Record an inbound ReconcileIngress item that track_detailed() could not
+    // admit (Task 1A.5). CapacityExhausted and EmptyClientOrderId drops represent
+    // orders whose fate this loop will never poll, so they stay in
+    // count_unknown_fate() for the life of the process (matching note_escalated).
+    void note_inbound_dropped(OrderTrackStatus status, const ClientOrderId& coid) noexcept {
+        constexpr auto kMax32 = std::numeric_limits<std::uint32_t>::max();
+        switch (status) {
+            case OrderTrackStatus::Tracked:
+                return;
+            case OrderTrackStatus::EmptyClientOrderId:
+                if (ingress_stats_.dropped_empty_coid < kMax32) ++ingress_stats_.dropped_empty_coid;
+                break;
+            case OrderTrackStatus::DuplicateClientOrderId:
+                if (ingress_stats_.dropped_duplicate_coid < kMax32) ++ingress_stats_.dropped_duplicate_coid;
+                break;
+            case OrderTrackStatus::CapacityExhausted:
+                if (ingress_stats_.dropped_capacity_exhausted < kMax32) ++ingress_stats_.dropped_capacity_exhausted;
+                break;
+        }
+        ingress_stats_.last_dropped_status = status;
+        ingress_stats_.last_dropped_coid = coid;
+    }
+
+    [[nodiscard]] const OrderTrackerIngressStats& ingress_stats() const noexcept { return ingress_stats_; }
+
     // An order left this table for the operator (R-10 escalation) with its fate unknown. It is no longer polled and nothing in the tree resolves it
     // yet, so a sweep must never forget it: it stays in count_unknown_fate() for the life of the process.
     void note_escalated() noexcept {
@@ -339,10 +405,11 @@ public:
         return n;
     }
 
-    // Orders whose fate is unknown and that this loop will not ask about: the ones escalated to the operator (no longer tracked) plus any tracked,
-    // non-final order in a state poll_once() skips. A sweep reports them as unresolved, whatever else it learned.
+    // Orders whose fate is unknown and that this loop will not ask about: the ones escalated to the operator (no longer tracked),
+    // any inbound order dropped untracked (capacity exhaustion / empty COID), plus any tracked, non-final order in a state poll_once() skips.
+    // A sweep reports them as unresolved, whatever else it learned.
     std::uint32_t count_unknown_fate() const noexcept {
-        std::uint64_t n = escalated_open_;
+        std::uint64_t n = static_cast<std::uint64_t>(escalated_open_) + ingress_stats_.dropped_untracked_orders();
         for (std::size_t i = 0; i < kMaxInFlight; ++i) {
             if (!slots_[i].active || is_exchange_final(slots_[i].record.state)) continue;
             if (!is_pollable(slots_[i].record.state)) ++n;
@@ -377,6 +444,7 @@ private:
     std::array<Slot, kMaxInFlight> slots_{};
     std::size_t count_{0};
     std::uint32_t escalated_open_{0};  // M3b: escalated to the operator and never resolved; see note_escalated()
+    OrderTrackerIngressStats ingress_stats_{};
 };
 
 // --- Cross-thread messages ---
@@ -675,13 +743,14 @@ inline void poll_once(OrderTracker& tracker,
 
     ReconcileIngress in{};
     while (inbound.try_pop(in)) {
-        (void)tracker.track(in.handle, in.record, now, wall_now_ms);
-        // A false return (capacity exhausted / duplicate coid) is silently
-        // dropped here rather than asserted: ToReconcileRing's capacity already
-        // equals kMaxInFlight, matching InFlightRegistry's own cap, so under
-        // correct wiring this cannot happen -- see the ToReconcileRing capacity
-        // note below. Not treated as fatal because this function is noexcept
-        // and has no error-reporting channel back to the hot thread.
+        const OrderTrackStatus track_status = tracker.track_detailed(in.handle, in.record, now, wall_now_ms);
+        if (track_status != OrderTrackStatus::Tracked) {
+            // Task 1A.5: never silently drop an unadmitted inbound order. Record the
+            // exact failure reason and last COID in reconcile-thread-owned stats;
+            // CapacityExhausted and EmptyClientOrderId also increment
+            // count_unknown_fate() so barrier sweeps fail closed.
+            tracker.note_inbound_dropped(track_status, in.record.client_order_id);
+        }
     }
 
     std::uint32_t queries_this_tick = 0;
