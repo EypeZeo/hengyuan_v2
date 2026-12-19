@@ -118,3 +118,26 @@ python tools/mutation_sweep.py --self-test
 | 238 | `if (!in_flight.valid()) return;` 删除守卫 | 等价 | `InFlightBoundsSource::fill` 本身是 `valid() && fn(...)`，没有来源时返回 false，下一行同样返回 |
 
 被新测试杀死的变异见 `native/tests/test_spot_ledger_reconcile_gate_boundaries.cpp`：开篇快照在第一次查看之后才变得可读时解除它自己造成的阻塞、账本不健康后恢复时保留自己的原因直到比较了快照、开篇快照读一次就保留（之后文件没了也不变）、快照戳恰好等于账本变更时刻时算延后并计数、差异之后又比较基线时清掉差异、一致比较后清掉第一条差异的数量和名字但不动它的种类、滞后在边界处仍是滞后而过边界一毫秒成为"成交未送达"。
+
+### binance_private_rest.hpp
+
+清扫结果：200 个变异（全量 1399 个，种子 1 抽样），160 杀、0 超时、9 无法编译、31 存活（全部在配置的 `equivalent` 里）、0 未决。首轮 68 个存活。其中 49 个靠把 `test_binance_submit_adapter`、`test_operator_resolution_transport`、`test_rest_account_fetcher`、`test_account_snapshot_boundary` 加进目标集就被杀（这些测试本来就在测这个头，只是没进扫描）；其余的补了测试，见下。1238、2189、2324 三行另做了定点重测（含抽样之外的 6 个变异），全部被杀。
+
+| 行 | 变异 | 结论 | 理由 |
+|---|---|---|---|
+| 258、712、733、1047、2547 | 局部变量初值改 | 等价 | 初值从不被读：解析/拷贝函数成功时先赋值，失败时在使用前已返回 |
+| 453 | `digits > 1` 改 `> 0` | 等价 | 只在单个数字 '0' 时不同，两边都返回 0 |
+| 454 | `i >= size` 改 `>` | 等价（越界读） | 只在 `i == size()` 时不同，那是读视图末尾之后一个字节（未定义行为）；任何调用方那里都不会是 ',' 或 '}'，只有对精确大小缓冲区的 sanitizer 才能分辨 |
+| 517、1785、1976、2331、2529 | 24 字节缓冲区改 23 或 25 | 等价 | int64 的 `%lld` 或 `to_chars` 最多 20 个字符加结束符 |
+| 719、1366、2245、2246 | 相邻赋值交换 | 等价 | 写互不相关的成员，顺序不可观察 |
+| 1309 | 删除 `SSL_set_tlsext_host_name` 失败分支 | 不可达 | 该调用只在内存分配失败时失败，测试造不出来 |
+| 1714 | 请求中点 `rtt / 2` 改 `/ 3` | **不可测，不是已证等价** | 只在时钟偏差恰好落在 recv window 边界 rtt/6 毫秒之内时结论才变；客户端读的是真实时钟，没有时钟接缝，无法确定性地摆到那里 |
+| 1788、1979、2335、2435、2436 | `snprintf` 返回值检查 | 不可达或等价 | `%lld`/`%zu` 至少输出 1 个字符、永不截断进 24 或 8 字节缓冲区，所以 `n <= 0` 与 `n < 0` 一致，失败分支走不到 |
+| 1997 | 删除 `build_canonical_query` 失败的守卫 | 等价 | 失败时 query 是默认的空对象，下一行的 `build_signed_query` 拒绝空 query，返回同一个 `not_sent()` |
+| 2101 | 删除 `endpoint_permit` 失败的守卫 | 不可达 | 主机与策略都取自客户端自己的绑定，两个环境都会签出 permit |
+| 2116、2548 | `key_len == 0` 改 `== 1` | 不可达 | 绑定时 `is_valid_api_key()` 保证密钥非空，`key_len` 到不了 0 或 1 |
+| 2352、2544 | 删除 `build_signed_query` 失败的守卫 | 不可达 | 该函数只在 query 为空（上一个检查已排除）或时间戳越界（时钟令牌带的是校验过的服务器时间）时失败 |
+| 2396 | noexcept 函数的 catch-all 返回值 | 不可达 | try 块里没有任何测试能造出的输入会抛出，只有内存分配失败才会 |
+| 2535 | `business_params.size() + 1` 改 `+ 2` | 不可达 | 所有调用方最多传 4 个业务参数，上限 8 远没碰到 |
+
+被新测试杀死的变异见 `native/tests/test_binance_private_rest.cpp` 末尾（连接超时 0 回落到默认值、取消查询的最小订单号与零数量零价格拒绝、`percent_encode_append` 的非保留集边界字符、`orderId` 为 0 仍是 Found 订单、提交应答每一条拒绝路径的完整 NetworkError 形状与平均价溢出、`record_tls_handshake_failure` 的库来源判定、本地拒绝时不外发任何请求与完整失败形状、单位数 recvWindow、价格与数量 scale 越界、恢复式取消的各道守卫：时钟、绑定缺失、绑定环境不符、订单未知、订单交易所 id 冲突、DryRun、尚未进入工作状态、账户不可交易、账户 uid 不符、预备帧未能落盘、授权请求的无效句柄、代数为 0、COID 无终止符）、`native/tests/test_binance_private_rest_raw.cpp` 末尾（原始读取的 HTTP/1.1 版本、单位数 startTime/endTime/limit、服务器时间应答被截断时不带诊断也干净失败、非 HTTP 应答记 `malformed_http` 而截断应答不记）。测试帮手 `tls_routing_acceptor.hpp` 新增 `Request::http_version` 与 `Reply::raw()`。
