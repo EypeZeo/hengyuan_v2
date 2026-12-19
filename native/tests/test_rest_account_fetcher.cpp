@@ -215,6 +215,25 @@ TEST(FetchExchangeAccountUid, AnErrorLeavesTheUidAlone) {
     }
 }
 
+
+namespace {
+
+// A client that answers "no error" but reports no uid at all.
+struct SilentUidClient {
+    PrivateRestError fetch_account(AccountSnapshot& out, std::uint64_t&) {
+        out = make_snapshot(5);
+        return PrivateRestError::None;
+    }
+};
+
+}  // namespace
+
+TEST(FetchExchangeAccountUid, AGoodAnswerThatReportsNoUidHandsOverZeroNotTheCallersOldValue) {
+    SilentUidClient client;
+    std::uint64_t uid = 4242;
+    EXPECT_EQ(fetch_exchange_account_uid(client, uid), PrivateRestError::None);
+    EXPECT_EQ(uid, 0U) << "the helper starts from zero; whatever the caller held is replaced, never kept";
+}
 TEST(FetchExchangeAccountUid, AnExceptionIsAReadFailureAndNeverEscapes) {
     FakeClient client;
     client.throws = true;

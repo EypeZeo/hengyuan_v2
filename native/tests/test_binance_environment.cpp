@@ -584,3 +584,71 @@ TEST_F(BoundHmacCredentialsTest, AFileThatHoldsTheTradingNamesIsNotLoadedByTheOp
     EXPECT_EQ(r.parse_result.status, hy::EnvParseStatus::UnknownKey) << "a credentials file with the trading key in it is refused outright";
     EXPECT_TRUE(loader.get("HENGYUAN_BINANCE_TESTNET_API_KEY").empty());
 }
+
+// --- Mutation sweep of binance_environment.hpp ----------------------------------------------------------------------------------------------
+
+TEST(EnvironmentBinding, TheTestnetRestAllowlistHoldsItsHostAndNothingElse) {
+    const auto testnet = EnvironmentBinding::testnet();
+    const auto& al = testnet.transport_policy().endpoint_allowlist;
+    EXPECT_EQ(al.count, 1u);
+    EXPECT_EQ(al.hosts[0], "testnet.binance.vision");
+    EXPECT_TRUE(al.hosts[1].empty()) << "no second slot is part of the list";
+}
+
+TEST_F(BoundHmacCredentialsTest, TheApiKeyIsCopiedIntoABufferOfExactlyItsLengthAndRefusedOneByteShort) {
+    write_valid_env();
+    SecureEnvLoader loader;
+    ASSERT_EQ(loader.load(tmp_path_.c_str(), kTestnetAllowlist).status, hy::EnvLoadStatus::Ok);
+    auto binding = EnvironmentBinding::testnet();
+    auto [err, creds] = BoundHmacCredentials::load_and_bind_credentials(binding, loader);
+    ASSERT_EQ(err, QuerySigningError::Ok);
+
+    std::string exact(kSyntheticApiKey.size(), '#');
+    std::size_t written = 0;
+    EXPECT_TRUE(creds->copy_api_key(std::span<char>(exact.data(), exact.size()), written));
+    EXPECT_EQ(written, kSyntheticApiKey.size());
+    EXPECT_EQ(exact, kSyntheticApiKey);
+
+    std::string short_by_one(kSyntheticApiKey.size() - 1, '#');
+    written = 999;
+    EXPECT_FALSE(creds->copy_api_key(std::span<char>(short_by_one.data(), short_by_one.size()), written));
+    EXPECT_EQ(written, 999u);
+}
+
+TEST_F(BoundHmacCredentialsTest, AnIncompleteLockBehaviorIsRefusedWhicheverHalfIsMissing) {
+    write_valid_env();
+    SecureEnvLoader loader;
+    ASSERT_EQ(loader.load(tmp_path_.c_str(), kTestnetAllowlist).status, hy::EnvLoadStatus::Ok);
+    auto binding = EnvironmentBinding::testnet();
+
+    auto [no_lock_err, no_lock] = BoundHmacCredentialsTestHooks::load_and_bind_credentials_with_lock_behavior(
+        binding, loader, {nullptr, &stub_unlock});
+    EXPECT_EQ(no_lock_err, QuerySigningError::LockUnavailable);
+    EXPECT_EQ(no_lock, nullptr);
+
+    auto [no_unlock_err, no_unlock] = BoundHmacCredentialsTestHooks::load_and_bind_credentials_with_lock_behavior(
+        binding, loader, {&stub_lock, nullptr});
+    EXPECT_EQ(no_unlock_err, QuerySigningError::LockUnavailable);
+    EXPECT_EQ(no_unlock, nullptr);
+
+    EXPECT_EQ(g_lock_calls, 0) << "a behavior with a missing half is refused before anything is locked";
+}
+
+TEST_F(BoundHmacCredentialsTest, ASecretTheSignerRefusesUnlocksTheApiKeyExactlyOnce) {
+    {
+        std::ofstream f(tmp_path_, std::ios::binary);
+        f << "HENGYUAN_BINANCE_TESTNET_API_KEY=" << kSyntheticApiKey << "\n"
+          << "HENGYUAN_BINANCE_TESTNET_SECRET=" << std::string(257, 's') << "\n";
+    }
+    chmod_owner_only();
+    SecureEnvLoader loader;
+    ASSERT_EQ(loader.load(tmp_path_.c_str(), kTestnetAllowlist).status, hy::EnvLoadStatus::Ok);
+
+    auto binding = EnvironmentBinding::testnet();
+    auto [err, creds] = BoundHmacCredentialsTestHooks::load_and_bind_credentials_with_lock_behavior(
+        binding, loader, {&stub_lock, &stub_unlock});
+    EXPECT_EQ(err, QuerySigningError::SignerInitFailed);
+    EXPECT_EQ(creds, nullptr);
+    EXPECT_EQ(g_lock_calls, 1) << "only the api key was locked: the signer refused the secret before locking";
+    EXPECT_EQ(g_unlock_calls, 1) << "the failed load unlocks the key once; tearing the half-built object down must not unlock it again";
+}

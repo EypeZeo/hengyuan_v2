@@ -141,3 +141,51 @@ python tools/mutation_sweep.py --self-test
 | 2535 | `business_params.size() + 1` 改 `+ 2` | 不可达 | 所有调用方最多传 4 个业务参数，上限 8 远没碰到 |
 
 被新测试杀死的变异见 `native/tests/test_binance_private_rest.cpp` 末尾（连接超时 0 回落到默认值、取消查询的最小订单号与零数量零价格拒绝、`percent_encode_append` 的非保留集边界字符、`orderId` 为 0 仍是 Found 订单、提交应答每一条拒绝路径的完整 NetworkError 形状与平均价溢出、`record_tls_handshake_failure` 的库来源判定、本地拒绝时不外发任何请求与完整失败形状、单位数 recvWindow、价格与数量 scale 越界、恢复式取消的各道守卫：时钟、绑定缺失、绑定环境不符、订单未知、订单交易所 id 冲突、DryRun、尚未进入工作状态、账户不可交易、账户 uid 不符、预备帧未能落盘、授权请求的无效句柄、代数为 0、COID 无终止符）、`native/tests/test_binance_private_rest_raw.cpp` 末尾（原始读取的 HTTP/1.1 版本、单位数 startTime/endTime/limit、服务器时间应答被截断时不带诊断也干净失败、非 HTTP 应答记 `malformed_http` 而截断应答不记）。测试帮手 `tls_routing_acceptor.hpp` 新增 `Request::http_version` 与 `Reply::raw()`。
+
+### rest_account_fetcher.hpp
+
+清扫结果：4 个变异（全量），3 杀、1 无法编译、0 存活。首轮 1 个存活：`fetch_exchange_account_uid` 里 `uid` 的初值 0 改 1。`test_rest_account_fetcher.cpp` 新增一个应答 None 却不写 uid 的客户端，证明助手交出的是 0、不是调用方原来的值，杀死该变异。无等价条目。
+
+### binance_submit_adapter.hpp
+
+清扫结果：17 个变异（全量），17 杀、0 存活。首轮 3 个存活：客户端为空时返回 `{NetworkError, 0, -1}` 里的 `0` 与 `-1`。`test_binance_submit_adapter.cpp` 的两个空指针测试现在断言完整的失败形态（`exchange_order_id == 0`、`error_code == -1`），全部杀死。无等价条目。
+
+### binance_signer.hpp
+
+清扫结果：73 个变异（全量），41 杀、0 超时、1 无法编译、31 存活（全部在配置的 `equivalent` 里）、0 未决。首轮 34 个存活：3 个靠新测试杀死（`MemoryLockBehavior` 缺一半时拒绝、恰为缓冲区大小的 256 字节密钥被接受、成功后再被拒绝的重新初始化只解锁一次）。
+
+| 行 | 变异 | 结论 | 理由 |
+|---|---|---|---|
+| 118、123、130、131、220、223、225、230、243 | OpenSSL 1.1 旧分支里的各种变异 | 不可测 | 在 `#else` 里，OpenSSL 3 的本构建与 CI 都不编译；token 级变异器改的是从未进入目标文件的代码 |
+| 95、208 | `OSSL_PARAM_construct_utf8_string` 的 `bsize` 0 改 1 | 等价（观察得出） | OpenSSL 的 HMAC provider 通过指针把摘要名当 C 字符串读，签名结果不变 |
+| 98 | `EVP_MAC_init(ctx_, nullptr, 0, ...)` 的 key 长度 0 改 1 | 等价 | key 指针为空，长度不被使用 |
+| 141 | 十六进制编码两个赋值交换 | 等价 | 写不同元素，顺序不可观察 |
+| 195、198、201、204、215 | `EVP_MAC_fetch`、`EVP_MAC_CTX_new`、带密钥的 `EVP_MAC_init` 的失败分支 | 不可测，不是已证等价 | 要 OpenSSL 内部失败才能到达，没有注入接缝 |
+| 240、241 删除守卫 | 对空指针调用 free | 等价 | `EVP_MAC_CTX_free(nullptr)` 与 `EVP_MAC_free(nullptr)` 是文档规定的空操作 |
+| 240、241 取反条件 | 不释放 | 等价（只泄漏） | 唯一差别是泄漏，断言看不见（ASan 档的 LeakSanitizer 能看见）；destroy 之后 `initialized_` 为假，不会使用悬空指针 |
+| 246 | `secret_len_ = 0` 与相邻赋值交换、初值 0 改 1 | 等价 | 写独立成员；destroy 到下一次 init_impl 之间没人读 `secret_len_` |
+
+### binance_query_signing.hpp
+
+清扫结果：129 个变异（全量），114 杀、0 超时、1 无法编译、14 存活（全部在配置的 `equivalent` 里）、0 未决。首轮 29 个存活：15 个靠新测试杀死（非保留字符集的边界字符、恰为 32 个参数被接受、重复键无论排在哪都能找到、`detail::append_percent_encoded` 与 `append_literal` 在带哨兵的小缓冲区上的边界、短于 13 位的时间戳不补零、从非属主线程签名返回 `SigningFailed`）。
+
+| 行 | 变异 | 结论 | 理由 |
+|---|---|---|---|
+| 128 | `order` 填充起点 0 改 1 | 等价 | `order` 值初始化，`order[0]` 本来就是 0 |
+| 128 | 填充循环 `<` 改 `<=` | 不可测 | 多写的一个元素从不被读；只在 32 个参数时越界写（未定义行为，断言看不见） |
+| 131 | 比较器 `<` 改 `<=` | 等价 | 合法输入的键互不相同，两者对每一对给出同样的顺序；重复键排序后立即被拒绝 |
+| 134 | 相邻检查起点 1 改 0 | 不可测 | 读 `order[-1]`（未定义行为，没有确定的结果） |
+| 230（4 个） | 时间戳范围检查的删除或改动 | 等价 | 越界时间戳格式化超过 13 位，数字循环在 13 位停止，第 252 行的 `v != 0` 返回同样的 `QueryTooLarge` |
+| 248 | `n < 13` 改 `<= 13` | 等价 | 只在时间戳至少 10^13 时才有区别，那已被拒绝 |
+| 252 | 删除 `v != 0` 守卫 | 等价 | 第 230 行之后不可达 |
+| 258（3 个）、275 | 缓冲区容量检查 | 等价 | 算术上不可能超：最多 2048+11+13+11+64 = 2147，恰等于缓冲区大小（`MaxLengthCanonicalQueryDoesNotOverflowSignedQuery` 就站在这个边界上） |
+
+### binance_environment.hpp
+
+清扫结果：63 个变异（全量），56 杀、0 超时、1 无法编译、6 存活（全部在配置的 `equivalent` 里）、0 未决。首轮 10 个存活：4 个靠新测试杀死（testnet REST 允许列表恰有一项、`copy_api_key` 缓冲区恰等于密钥长度被接受而短一字节被拒、`MemoryLockBehavior` 缺一半时拒绝、签名器拒绝密钥后 api key 只解锁一次）。
+
+| 行 | 变异 | 结论 | 理由 |
+|---|---|---|---|
+| 199、210、214、355 | 相邻赋值交换 | 等价 | 写互不相关的成员，顺序不可观察 |
+| 272 | 删除 `api_key_len_ == 0` 守卫 | 等价 | 长度为 0 时通用路径给出同样的 true 和 written == 0 |
+| 272 | `== 0` 改 `== 1` | 不可达 | `is_valid_api_key()` 保证已绑定的密钥是固定的有效长度 |

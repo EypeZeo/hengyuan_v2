@@ -368,6 +368,95 @@
         {"operator": "int_plus", "line_text": "std::size_t key_len = 0;", "index": 0, "reason": "The initial value is overwritten by copy_api_key() on success, and on failure the function returns before it is read."},
         {"operator": "int_plus", "line_text": "if (!creds_->copy_api_key(key_buf, key_len) || key_len == 0) return PrivateRestError::SigningFailed;", "index": 0, "reason": "is_valid_api_key() at bind time guarantees a non-empty key, so key_len is never 0 (nor 1) here: the guard cannot be reached."}
       ]
+    },
+    "binance_query_signing": {
+      "path": "native/include/hengyuan/binance_query_signing.hpp",
+      "targets": ["test_binance_query_signing", "test_binance_environment"],
+      "ctest_regex": "AppendLiteral|AppendPercentEncoded|BuildCanonicalQuery|BuildSignedQueryFixture|QuerySigningClockToken|BoundHmacCredentialsTest|EnvironmentBinding|EnvironmentBindingWsApi|IsValidApiKey|OperatorBindings",
+      "skip": [],
+      "equivalent": [
+        {"operator": "int_plus", "line_text": "for (std::size_t i = 0; i < params.size(); ++i) order[i] = i;", "index": 0, "reason": "order is value-initialised, so order[0] is already 0: starting the fill at index 1 leaves the same array."},
+        {"operator": "relational", "line_text": "for (std::size_t i = 0; i < params.size(); ++i) order[i] = i;", "index": 0, "reason": "The extra element order[params.size()] written by `<=` is never read: the sort and the later loops cover [0, size). At size == kMaxQueryParams it is an out-of-bounds write of one element (undefined behaviour with no deterministic effect), which no assertion can observe. NOT PROVABLY EQUIVALENT at the maximum size, only untestable without a sanitizer."},
+        {"operator": "relational", "line_text": "return params[a].first < params[b].first;", "index": 0, "reason": "For distinct keys `<` and `<=` order every pair the same way, so every accepted input sorts identically; equal keys are rejected right after the sort, whichever order the equal elements ended up in. The comparator is only wrong (undefined behaviour in std::sort) for a duplicate-heavy input, whose outcome is DuplicateParam either way in practice."},
+        {"operator": "int_minus", "line_text": "for (std::size_t i = 1; i < params.size(); ++i) {", "index": 0, "reason": "Starting the adjacency check at 0 reads order[-1], an out-of-bounds read whose value is whatever lies before the array: undefined behaviour, not a deterministic result (the build passes every test, so it did not happen to compare equal). NOT PROVABLY EQUIVALENT, only untestable without a sanitizer."},
+        {"operator": "and_or", "line_text": "if (fresh_ts_ms < 0 || fresh_ts_ms >= 10'000'000'000'000LL) {", "index": 0, "reason": "With `&&` the range check never fires, and every out-of-range timestamp is refused by the `v != 0` check on line 252 with the same QueryTooLarge."},
+        {"operator": "delete_guard", "line_text": "if (fresh_ts_ms < 0 || fresh_ts_ms >= 10'000'000'000'000LL) {", "index": 0, "reason": "Redundant guard: a timestamp outside [0, 10^13) formats to more than 13 digits, the digit loop stops at 13 and the `v != 0` check on line 252 returns the same QueryTooLarge before anything is written. Observable result identical."},
+        {"operator": "int_plus", "line_text": "if (fresh_ts_ms < 0 || fresh_ts_ms >= 10'000'000'000'000LL) {", "index": 1, "reason": "A bound of 10^13 + 1 lets exactly 10^13 through this check; it is refused by line 252 with the same QueryTooLarge (the existing TimestampAtUpperBoundaryRejected test sees the same result either way)."},
+        {"operator": "relational", "line_text": "if (fresh_ts_ms < 0 || fresh_ts_ms >= 10'000'000'000'000LL) {", "index": 1, "reason": "`>=` -> `>` lets exactly 10^13 through this check; it has 14 digits, so the digit loop leaves v == 1 and line 252 returns the same QueryTooLarge."},
+        {"operator": "relational", "line_text": "while (v > 0 && n < static_cast<int>(kMaxTimestampDigits)) {", "index": 1, "reason": "`n < 13` -> `n <= 13` only matters when digits remain after 13 have been written, i.e. for a timestamp of 10^13 or more, which the range check (and line 252) refuses; every accepted timestamp has at most 13 digits and leaves v == 0 before n reaches 13."},
+        {"operator": "delete_guard", "line_text": "if (v != 0) {", "index": 0, "reason": "Unreachable given the range check on line 230: an accepted timestamp has at most 13 digits, so v is 0 when the loop ends. The branch is the second line of defence its own comment names."},
+        {"operator": "add_sub", "line_text": "if (q.len_ + static_cast<std::size_t>(n) > q.buf_.size()) {", "index": 0, "reason": "Dead by arithmetic (see the delete_guard entry for this line): the sum is at most 2072 against a 2147-byte buffer, and with `-` it is smaller still."},
+        {"operator": "delete_guard", "line_text": "if (q.len_ + static_cast<std::size_t>(n) > q.buf_.size()) {", "index": 0, "reason": "Capacity cannot be exceeded: the unsigned query is at most kMaxQueryLen (2048) bytes plus the 11-byte literal and at most 13 digits is 2072, below the 2147-byte buffer. Dead by arithmetic."},
+        {"operator": "relational", "line_text": "if (q.len_ + static_cast<std::size_t>(n) > q.buf_.size()) {", "index": 0, "reason": "Dead by arithmetic (see the delete_guard entry for this line): 2072 is below 2147, so `>=` is false as well."},
+        {"operator": "delete_guard", "line_text": "if (q.len_ + sig.size() > q.buf_.size()) {", "index": 0, "reason": "Dead by arithmetic: at most 2048 + 11 + 13 + 11 bytes precede the signature, plus 64 hex digits is exactly 2147 == buf_.size(), so `>` is never true (MaxLengthCanonicalQueryDoesNotOverflowSignedQuery sits on that exact boundary and kills the relational mutant)."}
+      ]
+    },
+    "binance_signer": {
+      "path": "native/include/hengyuan/binance_signer.hpp",
+      "targets": ["test_binance_signer"],
+      "ctest_regex": "BinanceSigner|BinanceSignerLockInjection|OwnerCancelApproval|OwnerCancelEnrollment|OwnerResetApproval|OwnerResetRequestFiles|ProductionResetKey",
+      "skip": [],
+      "equivalent": [
+        {"operator": "int_plus", "line_text": "\"digest\", const_cast<char*>(\"SHA256\"), 0),", "index": 0, "reason": "OSSL_PARAM_construct_utf8_string: a data_size of 0 means 'use strlen'. With 1 the OpenSSL HMAC provider still reads the digest name through the parameter's pointer as a C string, so the digest is SHA256 either way: init succeeds and the known-answer vector still matches (observed)."},
+        {"operator": "int_plus", "line_text": "if (!EVP_MAC_init(ctx_, nullptr, 0, params)) {", "index": 0, "reason": "EVP_MAC_init(ctx_, nullptr, 0, params) re-initialises the context with the key it already holds: the key pointer is null, so the key length is not consulted, and a length of 1 is the same call."},
+        {"operator": "delete_guard", "line_text": "if (!HMAC_Init_ex(ctx_legacy_, nullptr, 0, nullptr, nullptr)) {", "index": 0, "reason": "Legacy OpenSSL 1.1 branch (#else of OPENSSL_VERSION_NUMBER >= 0x30000000L). Not compiled in this build or in CI (OpenSSL 3), so the token-level mutator rewrites code that never reaches the object file. Not testable here, not provably equivalent."},
+        {"operator": "int_plus", "line_text": "if (!HMAC_Init_ex(ctx_legacy_, nullptr, 0, nullptr, nullptr)) {", "index": 0, "reason": "Legacy OpenSSL 1.1 branch (#else of OPENSSL_VERSION_NUMBER >= 0x30000000L). Not compiled in this build or in CI (OpenSSL 3), so the token-level mutator rewrites code that never reaches the object file. Not testable here, not provably equivalent."},
+        {"operator": "negate_condition", "line_text": "if (!HMAC_Init_ex(ctx_legacy_, nullptr, 0, nullptr, nullptr)) {", "index": 0, "reason": "Legacy OpenSSL 1.1 branch (#else of OPENSSL_VERSION_NUMBER >= 0x30000000L). Not compiled in this build or in CI (OpenSSL 3), so the token-level mutator rewrites code that never reaches the object file. Not testable here, not provably equivalent."},
+        {"operator": "delete_guard", "line_text": "if (!HMAC_Update(ctx_legacy_,", "index": 0, "reason": "Legacy OpenSSL 1.1 branch (#else): not compiled in this build or in CI. Not testable here."},
+        {"operator": "negate_condition", "line_text": "if (!HMAC_Update(ctx_legacy_,", "index": 0, "reason": "Legacy OpenSSL 1.1 branch (#else): not compiled in this build or in CI. Not testable here."},
+        {"operator": "int_plus", "line_text": "unsigned int len = 0;", "index": 0, "reason": "Legacy OpenSSL 1.1 branch (#else): not compiled in this build or in CI. Not testable here."},
+        {"operator": "delete_guard", "line_text": "if (!HMAC_Final(ctx_legacy_, hmac_raw, &len)) {", "index": 0, "reason": "Legacy OpenSSL 1.1 branch (#else): not compiled in this build or in CI. Not testable here."},
+        {"operator": "negate_condition", "line_text": "if (!HMAC_Final(ctx_legacy_, hmac_raw, &len)) {", "index": 0, "reason": "Legacy OpenSSL 1.1 branch (#else): not compiled in this build or in CI. Not testable here."},
+        {"operator": "swap_assignments", "line_text": "hex_buf_[i * 2] = hex[hmac_raw[i] >> 4];", "index": 0, "reason": "The two assignments write distinct elements of hex_buf_ (2*i and 2*i+1) from independent values; their order cannot be observed."},
+        {"operator": "delete_guard", "line_text": "if (!mac_) {", "index": 0, "reason": "EVP_MAC_fetch returning null needs the OpenSSL provider to fail (out of memory or a missing HMAC implementation); there is no seam to inject that. NOT PROVABLY EQUIVALENT, only untestable without fault injection into OpenSSL."},
+        {"operator": "true_false", "line_text": "return false;", "index": 0, "reason": "Failure path of EVP_MAC_fetch (see line 195): needs an OpenSSL failure to reach. NOT PROVABLY EQUIVALENT, only untestable without fault injection into OpenSSL."},
+        {"operator": "delete_guard", "line_text": "if (!ctx_) {", "index": 0, "reason": "EVP_MAC_CTX_new returning null needs an allocation failure inside OpenSSL; no seam to inject it. NOT PROVABLY EQUIVALENT, only untestable without fault injection into OpenSSL."},
+        {"operator": "true_false", "line_text": "return false;", "index": 0, "reason": "Failure path of EVP_MAC_CTX_new (see line 201). NOT PROVABLY EQUIVALENT, only untestable without fault injection into OpenSSL."},
+        {"operator": "int_plus", "line_text": "\"digest\", const_cast<char*>(\"SHA256\"), 0),", "index": 0, "reason": "Same as the SHA256 parameter in sign(): the digest name is read through the pointer as a C string, so a data_size of 1 instead of 0 selects the same SHA256 (observed: every signature unchanged)."},
+        {"operator": "true_false", "line_text": "return false;", "index": 0, "reason": "Failure path of the keyed EVP_MAC_init: with a 1..256 byte key and a fixed SHA256 digest it cannot fail, and there is no seam to make it. NOT PROVABLY EQUIVALENT, only untestable without fault injection into OpenSSL."},
+        {"operator": "delete_guard", "line_text": "if (!ctx_legacy_) {", "index": 0, "reason": "Legacy OpenSSL 1.1 branch (#else): not compiled in this build or in CI. Not testable here."},
+        {"operator": "negate_condition", "line_text": "if (!ctx_legacy_) {", "index": 0, "reason": "Legacy OpenSSL 1.1 branch (#else): not compiled in this build or in CI. Not testable here."},
+        {"operator": "true_false", "line_text": "return false;", "index": 0, "reason": "Legacy OpenSSL 1.1 branch (#else): not compiled in this build or in CI. Not testable here."},
+        {"operator": "delete_guard", "line_text": "if (!HMAC_Init_ex(ctx_legacy_,", "index": 0, "reason": "Legacy OpenSSL 1.1 branch (#else): not compiled in this build or in CI. Not testable here."},
+        {"operator": "negate_condition", "line_text": "if (!HMAC_Init_ex(ctx_legacy_,", "index": 0, "reason": "Legacy OpenSSL 1.1 branch (#else): not compiled in this build or in CI. Not testable here."},
+        {"operator": "true_false", "line_text": "return false;", "index": 0, "reason": "Legacy OpenSSL 1.1 branch (#else): not compiled in this build or in CI. Not testable here."},
+        {"operator": "delete_guard", "line_text": "if (ctx_) { EVP_MAC_CTX_free(ctx_); ctx_ = nullptr; }", "index": 0, "reason": "EVP_MAC_CTX_free(nullptr) is a documented no-op and the pointer is set to null on the next statement, so the guard only skips a call that does nothing."},
+        {"operator": "negate_condition", "line_text": "if (ctx_) { EVP_MAC_CTX_free(ctx_); ctx_ = nullptr; }", "index": 0, "reason": "With the condition negated the context is simply not freed: the only difference is a leak, which an assertion cannot see on this toolchain (LeakSanitizer in the ASan tier would). After destroy() initialized_ is false, so no signing can use the stale pointer."},
+        {"operator": "delete_guard", "line_text": "if (mac_) { EVP_MAC_free(mac_); mac_ = nullptr; }", "index": 0, "reason": "EVP_MAC_free(nullptr) is a documented no-op and the pointer is set to null on the next statement, so the guard only skips a call that does nothing."},
+        {"operator": "negate_condition", "line_text": "if (mac_) { EVP_MAC_free(mac_); mac_ = nullptr; }", "index": 0, "reason": "With the condition negated the EVP_MAC is simply not freed: the only difference is a leak, which an assertion cannot see on this toolchain (LeakSanitizer in the ASan tier would)."},
+        {"operator": "delete_guard", "line_text": "if (ctx_legacy_) { HMAC_CTX_free(ctx_legacy_); ctx_legacy_ = nullptr; }", "index": 0, "reason": "Legacy OpenSSL 1.1 branch (#else): not compiled in this build or in CI. Not testable here."},
+        {"operator": "negate_condition", "line_text": "if (ctx_legacy_) { HMAC_CTX_free(ctx_legacy_); ctx_legacy_ = nullptr; }", "index": 0, "reason": "Legacy OpenSSL 1.1 branch (#else): not compiled in this build or in CI. Not testable here."},
+        {"operator": "int_plus", "line_text": "secret_len_ = 0;", "index": 0, "reason": "secret_len_ is never read between destroy() and the next init_impl(), which assigns it before use; the value left behind by destroy() is not observable."},
+        {"operator": "swap_assignments", "line_text": "secret_len_ = 0;", "index": 0, "reason": "secret_len_ = 0 and initialized_ = false set independent members; their order cannot be observed."}
+      ]
+    },
+    "binance_environment": {
+      "path": "native/include/hengyuan/binance_environment.hpp",
+      "targets": ["test_binance_environment", "test_binance_query_signing", "test_binance_ws_api_signing"],
+      "ctest_regex": "BoundHmacCredentialsTest|EnvironmentBinding|EnvironmentBindingWsApi|IsValidApiKey|OperatorBindings|AppendLiteral|AppendPercentEncoded|BuildCanonicalQuery|BuildSignedQueryFixture|QuerySigningClockToken|WsApiRequestCosts|WsApiRequestTypes|WsApiSigningTest|WsApiUnsignedRequests",
+      "skip": [],
+      "equivalent": [
+        {"operator": "swap_assignments", "line_text": "copy.api_key_env_key_ = api_key_env;", "index": 0, "reason": "The two assignments set independent members of the copy (the api-key name and the secret name); their order cannot be observed."},
+        {"operator": "swap_assignments", "line_text": "p.endpoint_allowlist.hosts[0] = \"testnet.binance.vision\";", "index": 0, "reason": "The two assignments set independent members of a local policy (the first host slot and the count); their order cannot be observed."},
+        {"operator": "swap_assignments", "line_text": "p.ws_api_allowlist.hosts[0] = \"ws-api.testnet.binance.vision\";", "index": 0, "reason": "The two assignments set independent members of a local policy (the first host slot and the count); their order cannot be observed."},
+        {"operator": "delete_guard", "line_text": "if (api_key_len_ == 0) { written = 0; return true; }", "index": 0, "reason": "With api_key_len_ == 0 the general path below gives the same answer: `out.size() < 0` is false, memcpy copies zero bytes and written is set to 0 with true returned. The guard only repeats that result."},
+        {"operator": "int_plus", "line_text": "if (api_key_len_ == 0) { written = 0; return true; }", "index": 0, "reason": "The mutated guard tests for a length of 1. is_valid_api_key() at bind time admits only keys of the fixed valid length, so a bound key is never 1 byte long and the branch is unreachable; length 0 is handled identically by the general path (see the delete_guard entry)."},
+        {"operator": "swap_assignments", "line_text": "creds->api_key_unlock_fn_ = b.unlock;", "index": 0, "reason": "The two assignments set independent members (the unlock function pointer and the locked flag), neither read in between; their order cannot be observed."}
+      ]
+    },
+    "rest_account_fetcher": {
+      "path": "native/include/hengyuan/rest_account_fetcher.hpp",
+      "targets": ["test_rest_account_fetcher"],
+      "ctest_regex": "AccountFetchOutcomeOf|FetchExchangeAccountUid|RealClientTest|RealClientThread|RestAccountFetcherFake",
+      "skip": [],
+      "equivalent": []
+    },
+    "binance_submit_adapter": {
+      "path": "native/include/hengyuan/binance_submit_adapter.hpp",
+      "targets": ["test_binance_submit_adapter"],
+      "ctest_regex": "BinanceSubmitAdapter|BoundCredentialsFixture|SubmitAdapterOrchestratorTest",
+      "skip": [],
+      "equivalent": []
     }
   }
 }

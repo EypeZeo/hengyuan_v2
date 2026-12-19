@@ -1089,3 +1089,56 @@ TEST(BinanceSignerLockInjection, InvalidSecretSetsFailureAndResetsOnRetry) {
     EXPECT_EQ(BinanceSignerTestHooks::last_failure(signer),
               BinanceSigner::SignFailure::None);
 }
+
+// --- Mutation sweep of binance_signer.hpp: the guards in front of init, and the pairing of lock and unlock ---------------------------------
+
+TEST(BinanceSignerLockInjection, AnIncompleteLockBehaviorIsRefusedWhicheverHalfIsMissing) {
+    LockStub stub;
+    g_active_stub = &stub;
+
+    BinanceSigner no_lock;
+    EXPECT_FALSE(BinanceSignerTestHooks::init_with_lock_behavior(no_lock, "secretvalue", {nullptr, &stub_unlock}));
+    EXPECT_EQ(BinanceSignerTestHooks::last_failure(no_lock), BinanceSigner::SignFailure::LockFailed);
+    EXPECT_FALSE(no_lock.is_initialized());
+
+    BinanceSigner no_unlock;
+    EXPECT_FALSE(BinanceSignerTestHooks::init_with_lock_behavior(no_unlock, "secretvalue", {&stub_lock, nullptr}));
+    EXPECT_EQ(BinanceSignerTestHooks::last_failure(no_unlock), BinanceSigner::SignFailure::LockFailed);
+    EXPECT_FALSE(no_unlock.is_initialized());
+
+    EXPECT_EQ(stub.lock_calls, 0) << "a behavior with a missing half is refused before anything is locked";
+    EXPECT_EQ(stub.unlock_calls, 0);
+}
+
+TEST(BinanceSignerLockInjection, ASecretOfExactlyTheBufferSizeIsAccepted) {
+    LockStub stub;
+    g_active_stub = &stub;
+
+    BinanceSigner largest;
+    const std::string secret(256, 'k');
+    EXPECT_TRUE(BinanceSignerTestHooks::init_with_lock_behavior(largest, secret, {&stub_lock, &stub_unlock}));
+    EXPECT_TRUE(largest.is_initialized());
+    EXPECT_EQ(largest.sign("payload").size(), 64u);
+
+    BinanceSigner smallest;
+    EXPECT_TRUE(BinanceSignerTestHooks::init_with_lock_behavior(smallest, "k", {&stub_lock, &stub_unlock}));
+    EXPECT_TRUE(smallest.is_initialized());
+}
+
+TEST(BinanceSignerLockInjection, ARefusedReinitAfterASuccessfulOneUnlocksExactlyOnce) {
+    LockStub stub;
+    g_active_stub = &stub;
+    {
+        BinanceSigner signer;
+        ASSERT_TRUE(BinanceSignerTestHooks::init_with_lock_behavior(signer, "secretvalue", {&stub_lock, &stub_unlock}));
+        ASSERT_TRUE(BinanceSignerTestHooks::is_locked(signer));
+        EXPECT_EQ(stub.unlock_calls, 0);
+
+        // The retry tears the first state down at its entry and is then refused before it locks anything again.
+        EXPECT_FALSE(BinanceSignerTestHooks::init_with_lock_behavior(signer, "", {&stub_lock, &stub_unlock}));
+        EXPECT_FALSE(BinanceSignerTestHooks::is_locked(signer)) << "the buffer was unlocked and nothing locked it again";
+        EXPECT_FALSE(signer.is_initialized());
+        EXPECT_EQ(stub.unlock_calls, 1);
+    }
+    EXPECT_EQ(stub.unlock_calls, 1) << "the destructor must not unlock a buffer that is no longer locked";
+}
