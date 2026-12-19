@@ -12,7 +12,7 @@
 | F3 | 在远程验证机上长跑（address 档），语料与结果入库 | 已完成，等 CI 与合并 | [#389](https://github.com/EypeZeo/hengyuan_v2/pull/389) |
 | C1 | tools/mutation_sweep.py + mutation_targets.json + 自测 | 已提交，等 CI 与合并 | [#387](https://github.com/EypeZeo/hengyuan_v2/pull/387) |
 | C2 | 清扫 spot_ledger_projection、durable_spot_ledger、spot_ledger_feeder、spot_ledger_reconcile_gate | 四个头文件全部清扫完成、0 未决（projection [#390](https://github.com/EypeZeo/hengyuan_v2/pull/390)、durable [#398](https://github.com/EypeZeo/hengyuan_v2/pull/398)；feeder 与 reconcile_gate 在本 PR） | 本 PR |
-| C3 | 清扫 binance_private_rest 相关头、order_tracker | order_tracker 与 binance_private_rest.hpp 完成、0 未决（order_tracker [#395](https://github.com/EypeZeo/hengyuan_v2/pull/395)，binance_private_rest 在本 PR）。相关的 binance_query_signing、binance_signer、binance_environment、rest_account_fetcher、binance_submit_adapter 待续 | 本 PR |
+| C3 | 清扫 binance_private_rest 相关头、order_tracker | 全部完成、0 未决：order_tracker [#395](https://github.com/EypeZeo/hengyuan_v2/pull/395)、binance_private_rest.hpp [#403](https://github.com/EypeZeo/hengyuan_v2/pull/403)；binance_query_signing、binance_signer、binance_environment、rest_account_fetcher、binance_submit_adapter 在本 PR | 本 PR |
 
 ## fuzz 基础设施（F1）
 
@@ -118,6 +118,21 @@ C2 进行中。
 200 个变异（全量 1399 个，种子 1 抽样）：160 被杀、9 无法编译、31 存活且全部有书面理由、0 未决。首轮存活 68 个：把本来就在测这个头的 `test_binance_submit_adapter`、`test_operator_resolution_transport`、`test_rest_account_fetcher`、`test_account_snapshot_boundary` 加进目标集后杀死 49 个（因此首轮目标集不全，这一轮是配置问题而不是测试缺口）；其余补了测试（见 `docs/MUTATION_SWEEP.md`）。
 
 存活的 31 个：等价或不可达 30 个，1 个（第 1714 行 `rtt / 2` 改 `/ 3`）不是已证等价而是不可测：只在时钟偏差落在 recv window 边界 rtt/6 毫秒之内时结论才变，而客户端读真实时钟、没有时钟接缝。这一条留作已知缺口。
+
+### C3 的五个相关头文件（C3 第三部分，已完成）
+
+| 头文件 | 变异 | 杀 | 存活（全有理由） | 无法编译 | 未决 | 首轮存活 |
+|---|---|---|---|---|---|---|
+| `rest_account_fetcher.hpp` | 4 | 3 | 0 | 1 | 0 | 1 |
+| `binance_submit_adapter.hpp` | 17 | 17 | 0 | 0 | 0 | 3 |
+| `binance_signer.hpp` | 73 | 41 | 31 | 1 | 0 | 34 |
+| `binance_query_signing.hpp` | 129 | 114 | 14 | 1 | 0 | 29 |
+| `binance_environment.hpp` | 63 | 56 | 6 | 1 | 0 | 10 |
+
+全部是全量扫描（没有抽样）。生产代码零改动。理由明细见 `docs/MUTATION_SWEEP.md`；有两类要单独记一笔，因为它们不是已证等价：
+
+- `binance_signer.hpp` 的 OpenSSL 1.1 旧分支（9 条）与 OpenSSL 内部失败分支（5 条）：本构建与 CI 都是 OpenSSL 3，旧分支不被编译；失败分支没有注入接缝。两类都登记为不可测。
+- `binance_query_signing.hpp` 第 128、134 行：只在越界读写（未定义行为）时才有区别，断言看不见。
 
 ## 待 Owner 决定
 

@@ -75,6 +75,8 @@ TEST(BinanceSubmitAdapter, CompositeSubmitOrderAdapterNullClientOrderIdReturnsNe
     const auto resp = composite_submit_order_adapter(nullptr, 1, OrderSide::Buy, OrderType::Limit,
                                                        100, 10, make_btcusdt_rules(1), &ctx);
     EXPECT_EQ(resp.outcome, SubmitOutcome::NetworkError);
+    EXPECT_EQ(resp.exchange_order_id, 0);
+    EXPECT_EQ(resp.error_code, -1);
 }
 
 TEST(BinanceSubmitAdapter, CompositeSubmitOrderAdapterNullClientInContextReturnsNetworkError) {
@@ -83,6 +85,8 @@ TEST(BinanceSubmitAdapter, CompositeSubmitOrderAdapterNullClientInContextReturns
     const auto resp = composite_submit_order_adapter("coid-2", 1, OrderSide::Buy, OrderType::Limit,
                                                        100, 10, make_btcusdt_rules(1), &ctx);
     EXPECT_EQ(resp.outcome, SubmitOutcome::NetworkError);
+    EXPECT_EQ(resp.exchange_order_id, 0);
+    EXPECT_EQ(resp.error_code, -1);
 }
 
 TEST(BinanceSubmitAdapter, CompositeCurrentRulesVersionAdapterNullUserDataReturnsZero) {
