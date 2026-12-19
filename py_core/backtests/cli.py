@@ -92,6 +92,7 @@ from py_core.research.paper_replay import (
     verify_paper_restart_equivalence,
 )
 from py_core.research.parity_harness import PlannerConfig
+from py_core.research.portfolio_report import summarize_experiment_registry
 from py_core.risk.risk_config import RiskConfig
 from py_core.strategies.base import (
     DEFAULT_CAUSAL_POINTS,
@@ -1202,6 +1203,38 @@ def cmd_paper_replay(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_experiment_report(args: argparse.Namespace) -> int:
+    """汇总实验台账准入状态与分布，支持导出 JSON 与 Markdown 报告。"""
+    registry_path = Path(args.experiment_registry)
+    if not registry_path.exists():
+        print(f"[ERROR] 实验台账文件不存在: {registry_path}", file=sys.stderr)
+        return 1
+
+    try:
+        registry = ExperimentRegistry(registry_path)
+        access_log = BlindSetAccessLog(Path(args.blind_set_access_log))
+    except (RegistryCorruptError, OSError) as exc:
+        print(f"[ERROR] 读取台账或盲测库访问日志失败: {exc}", file=sys.stderr)
+        return 1
+
+    report = summarize_experiment_registry(
+        registry,
+        access_log=access_log,
+        require_blind_set=not args.allow_without_blind_set,
+    )
+    if args.output_json is not None:
+        report.export_json(Path(args.output_json))
+    if args.output_markdown is not None:
+        report.export_markdown(Path(args.output_markdown))
+
+    if args.json:
+        print(_dumps(report.to_dict()))
+    else:
+        print(report.to_markdown())
+        print(NON_AUTH_NOTICE)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m research.backtests.cli",
@@ -1493,6 +1526,30 @@ def build_parser() -> argparse.ArgumentParser:
     )
     pr_parser.add_argument("--json", action="store_true", help="输出确定性 JSON 汇总")
 
+    # ── experiment-report subcommand ─────────────────────────────────────────
+    rep_parser = subparsers.add_parser(
+        "experiment-report",
+        help="汇总实验台账准入状态与分布，导出 JSON / Markdown 报告（非交易授权）",
+    )
+    rep_parser.add_argument(
+        "--experiment-registry",
+        default=DEFAULT_EXPERIMENT_REGISTRY,
+        help=f"实验登记台账（JSONL）路径（默认 {DEFAULT_EXPERIMENT_REGISTRY}）",
+    )
+    rep_parser.add_argument(
+        "--blind-set-access-log",
+        default=".var/research/blind_access.jsonl",
+        help="盲测库访问日志（JSONL）路径（默认 .var/research/blind_access.jsonl）",
+    )
+    rep_parser.add_argument(
+        "--allow-without-blind-set",
+        action="store_true",
+        help="中间筛选模式：不强制要求 blind_set_id",
+    )
+    rep_parser.add_argument("--output-json", default=None, help="导出 JSON 报告路径")
+    rep_parser.add_argument("--output-markdown", default=None, help="导出 Markdown 报告路径")
+    rep_parser.add_argument("--json", action="store_true", help="以 JSON 输出汇总")
+
     return parser
 
 
@@ -1508,6 +1565,8 @@ def main() -> None:
         sys.exit(cmd_check_admission(args))
     elif args.command == "paper-replay":
         sys.exit(cmd_paper_replay(args))
+    elif args.command == "experiment-report":
+        sys.exit(cmd_experiment_report(args))
     else:
         parser.print_help()
         sys.exit(1)
