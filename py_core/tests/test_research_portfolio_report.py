@@ -158,7 +158,7 @@ def test_config_and_input_validation_errors() -> None:
         CandidateInput(name="c1", returns=())
     with pytest.raises(ValueError, match="finite"):
         CandidateInput(name="c1", returns=(0.01, math.nan))
-    with pytest.raises(ValueError, match="finite real"):
+    with pytest.raises(TypeError, match="finite real"):
         CandidateInput(name="c1", returns=(True, 0.02))  # type: ignore[arg-type]
 
     with pytest.raises(ValueError, match="at least two"):

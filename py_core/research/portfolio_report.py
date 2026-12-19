@@ -64,7 +64,7 @@ def _require_nonempty_str(value: str, name: str) -> str:
 
 def _require_finite_float(value: float, name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, Real):
-        raise ValueError(f"{name} must be a finite real number, got {value!r}")
+        raise TypeError(f"{name} must be a finite real number, got {value!r}")
     result = float(value)
     if not math.isfinite(result):
         raise ValueError(f"{name} must be finite, got {value!r}")
@@ -295,15 +295,21 @@ class FamilyEvaluationReport:
         lines = [
             "# 多候选实验族评估报告（非交易授权）",
             "",
-            f"- Benchmark: `{self.benchmark_name}` (n={self.n_observations}, "
-            f"HAC={self.benchmark_hac_status.value}, "
-            f"Sharpe={_fmt_float(self.benchmark_hac_sharpe, 4)}, "
-            f"SE={_fmt_float(self.benchmark_hac_se, 4)})",
-            f"- Fixed-family winner: `{self.fixed_family_winner}` "
-            f"(mean_diff={self.fixed_family_mean_diff:.6f}, "
-            f"p_value={self.fixed_family_p_value:.4f})",
-            f"- Round decision (§12.3): **{self.round_decision.value}** "
-            f"({self.round_reason})",
+            (
+                f"- Benchmark: `{self.benchmark_name}` (n={self.n_observations}, "
+                f"HAC={self.benchmark_hac_status.value}, "
+                f"Sharpe={_fmt_float(self.benchmark_hac_sharpe, 4)}, "
+                f"SE={_fmt_float(self.benchmark_hac_se, 4)})"
+            ),
+            (
+                f"- Fixed-family winner: `{self.fixed_family_winner}` "
+                f"(mean_diff={self.fixed_family_mean_diff:.6f}, "
+                f"p_value={self.fixed_family_p_value:.4f})"
+            ),
+            (
+                f"- Round decision (§12.3): **{self.round_decision.value}** "
+                f"({self.round_reason})"
+            ),
             f"- non_authorizing: `{self.non_authorizing}`",
             "",
             "| Candidate | HAC | Sharpe | Paired Diff | 1-Sided Lower | Admitted | All-In CNY | Decision |",
