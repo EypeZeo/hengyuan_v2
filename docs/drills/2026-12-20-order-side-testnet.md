@@ -78,3 +78,27 @@ Spot ledger order side last round: open=1 answered=0 asked=0 first_unanswered_ou
 - 发现 1 的修复在分支 `claude/order-side-feeder-expectation`：`SpotLedgerFeeder::expectation_for` 用 feeder 在下单登记时保留的内容（coid、symbol identity 里的名字、side、三个 scale、下单价与下单量）构造查询期望，`SpotLedgerOrderSideProbe::collect` 对 feeder 仍开着而 tracker 不持有的订单用它去问交易所。这需要 `OrderFillContextEntry::intended_price_ticks`（交易所回答要与下单价逐字段匹配，解析器没有放宽）。价格、数量或 identity 缺失时不发查询，计入 unanswered，证据保持不完整（`first_unanswered_outcome=101`）。
 - 这只有单元测试证据（`OrderSideProbeUntrackedTest`）。真实交易所上是否产生 `ledger_behind_fits` 仍待 Testnet 重跑（`HY_TESTNET_USER_DATA_HOLD=2:8000`）。
 
+## 第三次运行：#409 与 #410 合并后（master b44ee57）
+
+修复合并后，用新建的 Testnet store（`hy_r6_prepare_drill --empty`，新的软件测试私钥）在 master 上重跑，同样的 hold 设置（`HY_TESTNET_USER_DATA_HOLD=2:8000`）。
+
+| 项 | 值 |
+| --- | --- |
+| 下单 | 约 12 笔限价单，其中 9 笔进入账本所在的运行窗口；`readiness: authorized=9`、`sweeps_completed` 正常，没有恢复订单 |
+| hold | 进入 HOLDING 4 次（`holds=4 fills_seen=8`），每次按时释放 |
+| gate | 两次 hold 期间 `blocked (reason=ledger_behind_orders)`，释放后回到 `verified`；收尾 `comparisons=80 differences=0 deferred=3` |
+| 订单侧 | 两次都是 `order_side=ledger_behind_fits`：BTC 实际比账本多 15000（在途 BUY，`expected=100090000 actual=100105000`）和少 15000（在途 SELL，`expected=100090000 actual=100075000`） |
+| 诊断 | `open=2 answered=2 asked=2`（第一次）、`open=1 answered=1 asked=1`（第二次），`first_unanswered_outcome=-1`，`first_symbol_empty=no` |
+| 账本 | `trades_seen=8 posted=8`，`rejected=0 unconfirmed=0`，`clean=yes healthy=yes`；BTC delta 0，USDT delta +207750 |
+
+- 这是订单侧探针第一次在真实交易所上给出非 `no_evidence` 的结果，方向和数量都与交易所一致。
+- 其中一笔 SELL（6604398）下单时是 NEW（挂着），之后才成交，账本最终也入账，说明"挂单后成交"的订单与"下单即 FILLED"的订单在这条路径上都能被覆盖。
+- 在此之前第一个 store 出现过一次 POST 没有送到交易所（`state=4` Ambiguous，交易所上没有对应订单），这是网络抖动；这笔 Ambiguous 订单挡住了后续所有下单，所以该 store 作废、重建。它说明一笔没有结局的 Ambiguous 订单会让提交路径一直关着，这是预期行为，不是缺陷。
+- 运行结束时有一笔自己下的 BUY 还挂着（6605091），已在交易所上撤销（Testnet）。
+
+### 这次仍然不能证明什么
+
+- 仍是单个账户、单个交易对、手续费为 0，带手续费或 BNB 抵扣的路径没有验证。
+- hold 期间 gate 是否正好做一次比较有运气成分：同一次运行里 4 次 hold 只有 2 次碰上 gate 比较；没碰上的两次什么都没有发生，不算失败。
+- `LedgerBehindNoFit`、`LedgerAheadOfOrders` 等其它判定仍然只有单元测试证据。
+- 恢复订单路径（#410）在这次运行里没有被触发（没有恢复订单）。它在重启场景下的真实效果，要靠再做一次"留一笔挂单、重启"的运行来看。
