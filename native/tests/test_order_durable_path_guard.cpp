@@ -347,12 +347,13 @@ TEST(OrderDurablePathGuard, EveryShadowMoveIsOneOfTheKnownCalls) {
 }
 
 TEST(OrderDurablePathGuard, EveryTrackOfAnOrderCarriesItsIntendedQuantity) {
-    // The seventh argument carries the submitted quantity, followed by the symbol for Live cancellation targets.
+    // The seventh argument carries the submitted quantity, followed by the symbol for Live cancellation targets and the submitted price (the
+    // order side asks the exchange about an order the reconcile table does not hold from what it was sent with).
     for (const SourceFile& f : production_sources()) {
         for (const std::vector<std::string>& args : call_args(f.code, "track")) {
             if (f.rel == "include/hengyuan/order_fill_context.hpp") continue;  // not a call of ours
             if (args.empty() || (args[0].find("coid") == std::string::npos)) continue;  // another class's track(): not the fill table's
-            EXPECT_EQ(args.size(), 8u) << f.rel << ": track() must carry the intended quantity and cancellation symbol";
+            EXPECT_EQ(args.size(), 9u) << f.rel << ": track() must carry the intended quantity, cancellation symbol and price";
         }
     }
     const SourceFile* orchestrator = find_source("include/hengyuan/live_submit_orchestrator.hpp");
@@ -361,8 +362,10 @@ TEST(OrderDurablePathGuard, EveryTrackOfAnOrderCarriesItsIntendedQuantity) {
     ASSERT_NE(recovery, nullptr);
     ASSERT_EQ(call_args(orchestrator->code, "track").size(), 1u);
     EXPECT_EQ(call_args(orchestrator->code, "track")[0].at(6), "ctx.qty_ticks");
+    EXPECT_EQ(call_args(orchestrator->code, "track")[0].at(8), "ctx.price_ticks");
     ASSERT_EQ(call_args(recovery->code, "track").size(), 1u);
     EXPECT_EQ(call_args(recovery->code, "track")[0].at(6), "cp.intended_qty_ticks");
+    EXPECT_EQ(call_args(recovery->code, "track")[0].at(8), "cp.intended_price_ticks");
 }
 
 TEST(OrderDurablePathGuard, NothingButTheFillContextAssignsAShadow) {

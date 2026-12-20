@@ -19,6 +19,7 @@
 
 #include <hengyuan/binance_user_data_event.hpp>
 #include <hengyuan/order_fill_context.hpp>
+#include <hengyuan/order_lifecycle.hpp>
 #include <hengyuan/spot_ledger_feed.hpp>
 #include <hengyuan/spot_ledger_inflight_bounds.hpp>
 #include <hengyuan/spot_ledger_order_side.hpp>
@@ -152,6 +153,42 @@ public:
         return m != nullptr && !m->closed;
     }
 
+    // The retained orders no report has closed, by client order id, in table order. `fn` must not call back into the feeder's mutating members.
+    template <typename Fn>
+    void for_each_open_order(Fn&& fn) const {
+        for (std::size_t i = 0; i < meta_count_; ++i) {
+            if (!meta_[i].closed) fn(std::string_view(meta_[i].coid));
+        }
+    }
+
+    // What the exchange can be asked about an order the reconcile table does not hold (its submit response was already FILLED, so it never entered
+    // the table; the retained context is all that is left of it). Built only from what the order was sent with: client order id, the symbol's name
+    // (from the identity), side, the three scales, and the price and quantity sent -- the same fields the REST answer is matched against
+    // (binance_private_rest.hpp parse_spot_order_observation), which is not relaxed for this caller. False (`out` untouched) when any of them is
+    // unknown: no identity for the symbol, a price or quantity of 0. A query that could not be matched would only be
+    // Inconclusive; this refuses it before it is sent. `exchange_order_id` is the id a report gave the order, 0 when none did.
+    [[nodiscard]] bool expectation_for(std::string_view coid, OrderExpectation& out, std::int64_t& exchange_order_id) const noexcept {
+        const Meta* m = find_meta(coid);
+        const OrderFillContextEntry* entry = m != nullptr ? cache_.find(coid) : nullptr;
+        const SpotSymbolIdentity* identity = entry != nullptr ? find_identity(entry->symbol_id) : nullptr;
+        if (entry == nullptr || identity == nullptr || coid.empty() || coid.size() > kClientOrderIdLen) return false;
+        if (entry->intended_price_ticks <= 0 || entry->intended_qty_ticks <= 0) return false;
+        if (identity->symbol[0] == '\0' || identity->symbol[kSymbolNameLen - 1] != '\0') return false;
+        OrderExpectation expectation{};
+        std::memcpy(expectation.client_order_id.id, coid.data(), coid.size());
+        expectation.symbol_id = entry->symbol_id;
+        expectation.side = entry->side;
+        expectation.intended_price_ticks = entry->intended_price_ticks;
+        expectation.intended_qty_ticks = entry->intended_qty_ticks;
+        std::memcpy(expectation.rules_snapshot_at_submit.symbol, identity->symbol, sizeof(identity->symbol));
+        expectation.rules_snapshot_at_submit.price_scale = entry->price_scale;
+        expectation.rules_snapshot_at_submit.qty_scale = entry->qty_scale;
+        expectation.rules_snapshot_at_submit.quote_scale = entry->quote_scale;
+        out = expectation;
+        exchange_order_id = m->exchange_order_id;
+        return true;
+    }
+
     // One order's line of the evidence: what the exchange's own record says it filled (`exchange_filled_qty_ticks`, in `qty_scale`; the exchange order id
     // is the one that record carries) next to what the ledger's current epoch holds for it, both in balance ticks. False when the feeder does not retain
     // the order, has no identity for its symbol, the scales disagree with the ones it retained, or a quantity does not convert.
@@ -247,7 +284,8 @@ private:
         // registers more orders than that, with none closed and released, loses the context of the rest. That is counted, never silent, and makes
         // clean() false; an order already retained is not a drop.
         const bool kept = cache_.track(coid, order.symbol_id, order.side, order.price_scale, order.qty_scale,
-                                       order.quote_scale, order.intended_qty_ticks, std::string_view(order.cancel_symbol));
+                                       order.quote_scale, order.intended_qty_ticks, std::string_view(order.cancel_symbol),
+                                       order.intended_price_ticks);
         if (!kept && cache_.find(coid) == nullptr) {
             ++stats_.context_dropped;
         } else if (kept && meta_count_ < meta_.size()) {
