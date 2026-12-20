@@ -84,7 +84,7 @@ Spot ledger order side last round: open=1 answered=0 asked=0 first_unanswered_ou
 
 | 项 | 值 |
 | --- | --- |
-| 下单 | 约 12 笔限价单，其中 9 笔进入账本所在的运行窗口；`readiness: authorized=9`、`sweeps_completed` 正常，没有恢复订单 |
+| 下单 | 9 笔限价单：8 笔成交并入账，1 笔挂着没成交、运行结束后撤销；`readiness: authorized=9`，没有恢复订单 |
 | hold | 进入 HOLDING 4 次（`holds=4 fills_seen=8`），每次按时释放 |
 | gate | 两次 hold 期间 `blocked (reason=ledger_behind_orders)`，释放后回到 `verified`；收尾 `comparisons=80 differences=0 deferred=3` |
 | 订单侧 | 两次都是 `order_side=ledger_behind_fits`：BTC 实际比账本多 15000（在途 BUY，`expected=100090000 actual=100105000`）和少 15000（在途 SELL，`expected=100090000 actual=100075000`） |
