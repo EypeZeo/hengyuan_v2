@@ -16,7 +16,9 @@
 #include <fstream>
 #include <iterator>
 #include <memory>
+#include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #ifdef __linux__
@@ -116,6 +118,9 @@ struct FakeExchange {
     OrderState state{OrderState::Filled};
     std::int64_t filled_qty{0};
     std::int64_t exchange_order_id{555};
+    // Like the real adapter (binance_private_rest.hpp:query_order_impl): a request with no symbol
+    // is never sent, so a recovered order that lost its symbol stays unanswered.
+    bool not_sent_without_symbol{false};
     int calls{0};
     std::vector<std::string> asked;  // the client order id of every query, in order
     std::vector<OrderExpectation> expectations;  // the complete captured request for each query
@@ -126,6 +131,7 @@ QueryResult fake_query(const OrderExpectation& exp, void* user_data) {
     ++fx->calls;
     fx->asked.emplace_back(exp.client_order_id.id);
     fx->expectations.push_back(exp);
+    if (fx->not_sent_without_symbol && exp.rules_snapshot_at_submit.symbol[0] == '\0') return QueryResult::not_sent();
     QueryResult r{};
     r.outcome = fx->outcome;
     r.confirmed_state = fx->state;
@@ -665,6 +671,96 @@ TEST_F(StartupRecoveryLogTest, KnownLiveRecoveredOrderReachesReadyButStaysInFlig
     EXPECT_EQ(tally.unconfirmed, 0u);
     EXPECT_EQ(sm.update(observe(restarted, applied), 0), RunState::Ready);
     EXPECT_EQ(in_flight_.count(), 1u);  // still in flight -> the planner's one-order rule holds
+}
+
+// A recovered Live order must carry the exchange symbol and the parse scales into its reconcile request:
+// the audit log records only symbol_id, and a request without a symbol is never sent (query_order_impl()
+// answers NotSent), so the order would stay unanswered forever and Ready would never be reached.
+TEST_F(StartupRecoveryLogTest, RecoveredLiveOrdersAreQueriedWithTheirSymbolAndScalesAndResolve) {
+    {
+        DurableAuditSink sink(path_, *key_ring_, 1);
+        ASSERT_TRUE(sink.append_durable(make_intent("HY-ACC", 100, 10, 1), 1000).acked());
+        ASSERT_TRUE(sink.append_durable(make_submitted("HY-ACC", 100, 10, 1), 1001).acked());
+        ASSERT_TRUE(sink.append_durable(make_accepted("HY-ACC", 1, 555), 1002).acked());
+        ASSERT_TRUE(sink.append_durable(make_intent("HY-PART", 100, 10, 1), 1003).acked());
+        ASSERT_TRUE(sink.append_durable(make_submitted("HY-PART", 100, 10, 1), 1004).acked());
+        ASSERT_TRUE(sink.append_durable(make_accepted("HY-PART", 1, 556), 1005).acked());
+        ASSERT_TRUE(sink.append_durable(make_partial_fill("HY-PART", 1, 556, 4, 100), 1006).acked());
+    }
+    DurableAuditSink restarted(path_, *key_ring_, 1);
+    ASSERT_EQ(restarted.recovery_status(), RecoveryScanStatus::Recovered);
+    ASSERT_EQ(restarted.recovered_checkpoints().size(), 2u);
+
+    // The registry's current rules: symbol known, scales 2/6/8 (the lookup returns a copy each time).
+    const auto live_rules = [](std::uint32_t symbol_id) { return cancel_rules_for_test(symbol_id, 7, 2, 6, 8); };
+    const RecoveryApplyResult applied = apply_recovery(restarted.recovered_checkpoints(), in_flight_, to_reconcile_,
+                                                       truth_, fill_context_, live_rules);
+    ASSERT_TRUE(applied.ok());
+
+    StartupRecovery sm(60'000);
+    exchange_.not_sent_without_symbol = true;
+    exchange_.outcome = QueryOutcome::Found;
+    exchange_.state = OrderState::Filled;
+    exchange_.filled_qty = 10;
+    tick(0);
+
+    // Both orders were really asked about, each with the symbol and the scales the answer is parsed with.
+    ASSERT_EQ(exchange_.expectations.size(), 2u);
+    for (const OrderExpectation& asked : exchange_.expectations) {
+        EXPECT_EQ(asked.rules_snapshot_at_submit.symbol_name(), "BTCUSDT");
+        EXPECT_EQ(asked.rules_snapshot_at_submit.price_scale, 2);
+        EXPECT_EQ(asked.rules_snapshot_at_submit.qty_scale, 6);
+        EXPECT_EQ(asked.rules_snapshot_at_submit.quote_scale, 8);
+        EXPECT_EQ(asked.rules_snapshot_at_submit.rules_version, 7u);
+        EXPECT_FALSE(asked.pending_cancel.present());
+    }
+    // ... so the answer resolved them: slots released, nothing left unconfirmed, startup can finish.
+    EXPECT_FALSE(in_flight_.is_in_flight("HY-ACC"));
+    EXPECT_FALSE(in_flight_.is_in_flight("HY-PART"));
+    EXPECT_EQ(tally_recovered_orders(in_flight_, tracker_, restarted.recovered_checkpoints()).unconfirmed, 0u);
+    EXPECT_EQ(sm.update(observe(restarted, applied), 0), RunState::Ready);
+}
+
+// Only a Live order whose exchange id is trustworthy may be asked about by symbol. A DryRun order never
+// reached an exchange, a conflicting exchange id cannot be trusted, and rules whose symbol is not a
+// terminated name cannot be put into a request: each keeps the empty symbol, so none is ever queried.
+TEST_F(StartupRecoveryLogTest, RecoveredOrdersThatMustNotBeQueriedKeepNoSymbol) {
+    const auto checkpoint = [](const char* coid, std::uint32_t symbol_id) {
+        OrderRecoveryCheckpoint cp{};
+        std::memcpy(cp.client_order_id.id, coid, std::strlen(coid));
+        cp.resulting_state = OrderState::Accepted;
+        cp.intended_price_ticks = 100;
+        cp.intended_qty_ticks = 10;
+        cp.symbol_id = symbol_id;
+        cp.exchange_order_id = 555;
+        cp.mode = ExecutionMode::Live;
+        return cp;
+    };
+    OrderRecoveryCheckpoint dry_run = checkpoint("HY-DRY", 1);
+    dry_run.mode = ExecutionMode::DryRun;
+    OrderRecoveryCheckpoint conflict = checkpoint("HY-CONFLICT", 1);
+    conflict.exchange_order_id_conflict = true;
+    OrderRecoveryCheckpoint unterminated = checkpoint("HY-UNTERM", 2);
+    const OrderRecoveryCheckpoint live = checkpoint("HY-LIVE", 1);
+    const std::array<OrderRecoveryCheckpoint, 4> all{dry_run, conflict, unterminated, live};
+
+    const auto rules = [](std::uint32_t symbol_id) {
+        SymbolRules r = cancel_rules_for_test(1, 7, 2, 6, 8);
+        if (symbol_id == 2) std::memset(r.symbol, 'X', sizeof(r.symbol));  // no terminator
+        return r;
+    };
+    const RecoveryApplyResult applied = apply_recovery(std::span<const OrderRecoveryCheckpoint>(all), in_flight_,
+                                                       to_reconcile_, truth_, fill_context_, rules);
+    ASSERT_TRUE(applied.ok());
+
+    exchange_.outcome = QueryOutcome::Inconclusive;
+    tick(0);
+    ASSERT_EQ(exchange_.expectations.size(), 4u);
+    for (const OrderExpectation& asked : exchange_.expectations) {
+        const std::string_view expected_symbol = asked.client_order_id.view() == "HY-LIVE" ? "BTCUSDT" : "";
+        EXPECT_EQ(asked.rules_snapshot_at_submit.symbol_name(), expected_symbol)
+            << asked.client_order_id.view();
+    }
 }
 
 // B7 durable-cancel recovery: the cancel intent is written before the request leaves the process,
