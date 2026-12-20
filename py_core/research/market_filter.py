@@ -17,11 +17,13 @@
 
 from __future__ import annotations
 
+import json
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from numbers import Integral, Real
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -490,6 +492,46 @@ class StageComparison:
     reason: str
 
 
+def _finite_or_none(value: float | None) -> float | None:
+    if value is None:
+        return None
+    return value if math.isfinite(value) else None
+
+
+def _stage_metrics_to_dict(metrics: StageMetrics) -> dict[str, Any]:
+    return {
+        "stage": metrics.stage.value,
+        "observations": metrics.observations,
+        "mean_bar_return": _finite_or_none(metrics.mean_bar_return),
+        "total_return": _finite_or_none(metrics.total_return),
+        "max_drawdown": _finite_or_none(metrics.max_drawdown),
+        "mean_exposure": _finite_or_none(metrics.mean_exposure),
+        "turnover": _finite_or_none(metrics.turnover),
+    }
+
+
+def _stage_comparison_to_dict(comp: StageComparison) -> dict[str, Any]:
+    interval = comp.mean_return_interval
+    interval_dict: dict[str, float | None] | None = None
+    if interval is not None:
+        interval_dict = {
+            "mean_difference": _finite_or_none(interval.mean_difference),
+            "lower": _finite_or_none(interval.lower),
+            "upper": _finite_or_none(interval.upper),
+            "one_sided_lower": _finite_or_none(interval.one_sided_lower),
+        }
+    return {
+        "candidate": comp.candidate.value,
+        "benchmark": comp.benchmark.value,
+        "objective": comp.objective.value,
+        "mean_return_interval": interval_dict,
+        "drawdown_improvement": _finite_or_none(comp.drawdown_improvement),
+        "exposure_delta": _finite_or_none(comp.exposure_delta),
+        "verdict": comp.verdict.value,
+        "reason": comp.reason,
+    }
+
+
 @dataclass(frozen=True, slots=True)
 class AblationResult:
     """PLAN-06 A0–A4 完整配对消融报告（研究用途，非授权）。"""
@@ -500,6 +542,94 @@ class AblationResult:
     incremental_comparisons: tuple[StageComparison, ...]
     vs_baseline_comparisons: tuple[StageComparison, ...]
     non_authorizing: bool = True
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "non_authorizing": self.non_authorizing,
+            "objective": self.objective.value,
+            "observations": self.observations,
+            "stages": [_stage_metrics_to_dict(stage) for stage in self.stages],
+            "incremental_comparisons": [
+                _stage_comparison_to_dict(comp)
+                for comp in self.incremental_comparisons
+            ],
+            "vs_baseline_comparisons": [
+                _stage_comparison_to_dict(comp)
+                for comp in self.vs_baseline_comparisons
+            ],
+        }
+
+    def to_markdown(self) -> str:
+        lines = [
+            "# A0–A4 市场过滤器增量消融报告（非交易授权）",
+            "",
+            f"- Objective: `{self.objective.value}`",
+            f"- Common post-warmup observations: `{self.observations}`",
+            f"- non_authorizing: `{self.non_authorizing}`",
+            "",
+            "## 阶段指标",
+            "",
+            "| Stage | Obs | Mean Bar Return | Total Return | Max Drawdown | Mean Exposure | Turnover |",
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ]
+        for s in self.stages:
+            lines.append(
+                f"| `{s.stage.value}` | {s.observations} | {s.mean_bar_return:.6f} | "
+                f"{s.total_return:.6f} | {s.max_drawdown:.6f} | "
+                f"{s.mean_exposure:.4f} | {s.turnover:.4f} |"
+            )
+        lines.extend(
+            [
+                "",
+                "## 增量比较（相邻阶段）",
+                "",
+                "| Candidate | Benchmark | Mean Diff | 1-Sided Lower | DD Improvement | Exposure Delta | Verdict | Reason |",
+                "| --- | --- | ---: | ---: | ---: | ---: | --- | --- |",
+            ]
+        )
+        for comp in self.incremental_comparisons:
+            iv = comp.mean_return_interval
+            diff_txt = "n/a" if iv is None else f"{iv.mean_difference:.6f}"
+            low_txt = "n/a" if iv is None else f"{iv.one_sided_lower:.6f}"
+            lines.append(
+                f"| `{comp.candidate.value}` | `{comp.benchmark.value}` | "
+                f"{diff_txt} | {low_txt} | {comp.drawdown_improvement:.6f} | "
+                f"{comp.exposure_delta:.4f} | {comp.verdict.value} | {comp.reason} |"
+            )
+        lines.extend(
+            [
+                "",
+                "## 相对 A0 基线比较",
+                "",
+                "| Candidate | Benchmark | Mean Diff | 1-Sided Lower | DD Improvement | Exposure Delta | Verdict | Reason |",
+                "| --- | --- | ---: | ---: | ---: | ---: | --- | --- |",
+            ]
+        )
+        for comp in self.vs_baseline_comparisons:
+            iv = comp.mean_return_interval
+            diff_txt = "n/a" if iv is None else f"{iv.mean_difference:.6f}"
+            low_txt = "n/a" if iv is None else f"{iv.one_sided_lower:.6f}"
+            lines.append(
+                f"| `{comp.candidate.value}` | `{comp.benchmark.value}` | "
+                f"{diff_txt} | {low_txt} | {comp.drawdown_improvement:.6f} | "
+                f"{comp.exposure_delta:.4f} | {comp.verdict.value} | {comp.reason} |"
+            )
+        lines.append("")
+        return "\n".join(lines)
+
+    def export_json(self, path: Path) -> Path:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps(self.to_dict(), ensure_ascii=False, indent=2, allow_nan=False)
+            + "\n",
+            encoding="utf-8",
+        )
+        return path
+
+    def export_markdown(self, path: Path) -> Path:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(self.to_markdown(), encoding="utf-8")
+        return path
 
 
 def _simulate_weighted_net_returns(
