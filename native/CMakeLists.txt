@@ -502,12 +502,11 @@ if(HY_BUILD_TESTS)
     hengyuan_set_warnings(test_spot_ledger_reconcile_gate)
     gtest_discover_tests(test_spot_ledger_reconcile_gate)
 
-<<<<<<< HEAD
     add_executable(test_user_data_hold_relay tests/test_user_data_hold_relay.cpp)
     target_link_libraries(test_user_data_hold_relay PRIVATE hengyuan_core GTest::gtest_main)
     hengyuan_set_warnings(test_user_data_hold_relay)
     gtest_discover_tests(test_user_data_hold_relay)
-=======
+
     add_executable(test_spot_ledger_reconcile_gate_boundaries tests/test_spot_ledger_reconcile_gate_boundaries.cpp)
     target_link_libraries(test_spot_ledger_reconcile_gate_boundaries PRIVATE hengyuan_core GTest::gtest_main)
     hengyuan_set_warnings(test_spot_ledger_reconcile_gate_boundaries)
@@ -565,7 +564,6 @@ if(HY_BUILD_TESTS)
     hy_add_fuzz_target(ws_api_codec)
     target_link_libraries(hyfuzz_ws_api_codec PRIVATE hengyuan_dataplane)  # simdjson
     hy_add_fuzz_target(user_data_feed)
->>>>>>> origin/master
 
     add_executable(test_risk_gate tests/test_risk_gate.cpp)
     target_link_libraries(test_risk_gate PRIVATE hengyuan_core GTest::gtest_main)
