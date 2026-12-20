@@ -385,6 +385,8 @@ TEST_F(OrderSideProbeTest, AnOrderTheExchangeDidNotAnswerMakesTheEvidenceIncompl
         EXPECT_EQ(probe.last_round().open, 1u) << static_cast<int>(outcome);
         EXPECT_EQ(probe.last_round().answered, 0u) << static_cast<int>(outcome);
         EXPECT_EQ(probe.last_round().first_unanswered_outcome, static_cast<int>(outcome));
+        EXPECT_FALSE(probe.last_round().first_coid_empty);
+        EXPECT_TRUE(probe.last_round().first_symbol_empty);  // the fixture's record carries no symbol
     }
     EXPECT_EQ(probe.unanswered(), 2u);
 }

@@ -53,6 +53,8 @@ public:
         bool feeder_complete{true};
         bool port_valid{true};
         bool over_capacity{false};
+        bool first_coid_empty{false};     // the first order asked had no client order id (the client refuses it unsent)
+        bool first_symbol_empty{false};   // ... or no symbol in its rules snapshot (likewise)
     };
     [[nodiscard]] const LastRound& last_round() const noexcept { return last_; }
 
@@ -78,6 +80,10 @@ public:
             const std::string_view coid = record.client_order_id.view();
             if (!feeder_.may_still_fill(coid) || out.count >= out.orders.size()) return;
             ++queries_;
+            if (last_.asked == 0) {
+                last_.first_coid_empty = coid.empty();
+                last_.first_symbol_empty = record.rules_snapshot_at_submit.symbol[0] == '\0';
+            }
             ++last_.asked;
             const QueryResult result = query_port_.call(OrderExpectation::from(record));
             if (result.outcome != QueryOutcome::Found || result.filled_qty_ticks < 0) {

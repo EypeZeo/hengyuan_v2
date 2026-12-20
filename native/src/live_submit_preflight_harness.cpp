@@ -416,9 +416,9 @@ void print_spot_ledger_reconcile_gate(const SpotLedgerReconcileGate& gate, const
         if (probe != nullptr) {
             const auto& r = probe->last_round();
             std::printf("Spot ledger order side last round: open=%zu answered=%zu asked=%zu first_unanswered_outcome=%d feeder_complete=%s port_valid=%s"
-                        " over_capacity=%s | probe rounds=%" PRIu64 " queries=%" PRIu64 " unanswered=%" PRIu64 "\n",
+                        " over_capacity=%s first_coid_empty=%s first_symbol_empty=%s | probe rounds=%" PRIu64 " queries=%" PRIu64 " unanswered=%" PRIu64 "\n",
                         r.open, r.answered, r.asked, r.first_unanswered_outcome, r.feeder_complete ? "yes" : "no", r.port_valid ? "yes" : "no",
-                        r.over_capacity ? "yes" : "no", probe->rounds(), probe->queries(), probe->unanswered());
+                        r.over_capacity ? "yes" : "no", r.first_coid_empty ? "yes" : "no", r.first_symbol_empty ? "yes" : "no", probe->rounds(), probe->queries(), probe->unanswered());
         }
     }
 }
