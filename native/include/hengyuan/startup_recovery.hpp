@@ -216,6 +216,17 @@ inline RecoveryApplyResult apply_recovery(std::span<const OrderRecoveryCheckpoin
             cp.pending_cancel.apply_rules(rules);
         }
 
+        // A Live order with no pending cancel and a trustworthy exchange id may be asked about by symbol.
+        // The audit log records only symbol_id, so the exchange symbol and the scales used to parse the
+        // answer come from `rules` (the registry's current rules -- the same assumption fill_context.track()
+        // below makes). Without them the recovered OrderRecord has an empty rules_snapshot_at_submit.symbol,
+        // query_order_impl() answers NotSent forever and the order can never be resolved. A DryRun order
+        // never reached an exchange and a conflicting exchange id cannot be trusted: both stay without a
+        // symbol, hence never queried. A pending-cancel order already carries its own submit-time symbol and
+        // scales (checkpoint_to_order_record() applies them), which must not be overwritten.
+        const bool queryable_live = cp.mode == ExecutionMode::Live && !cp.pending_cancel.present() &&
+                                    !cp.exchange_order_id_conflict && rules.symbol[kSymbolNameLen - 1] == '\0';
+
         // register_submit_handle(), not repopulate_in_flight_registry(): the reconcile ring needs
         // the handle so drain_reconcile_events() can release the slot when the order finishes.
         const InFlightHandle handle = in_flight.register_submit_handle(coid);
@@ -223,9 +234,7 @@ inline RecoveryApplyResult apply_recovery(std::span<const OrderRecoveryCheckpoin
 
         if (!fill_context.track(coid, cp.symbol_id, cp.side, rules.price_scale, rules.qty_scale,
                                  rules.quote_scale, cp.intended_qty_ticks,
-                                 cp.mode == ExecutionMode::Live && !cp.pending_cancel.present() && !cp.exchange_order_id_conflict &&
-                                         rules.symbol[kSymbolNameLen - 1] == '\0'
-                                     ? rules.symbol_name() : std::string_view{})) {
+                                 queryable_live ? rules.symbol_name() : std::string_view{})) {
             break;
         }
         // M4 (order_durable_path.hpp): what the durable log holds for this order is exactly what the scan just reported -- except that an Ambiguous
@@ -239,7 +248,9 @@ inline RecoveryApplyResult apply_recovery(std::span<const OrderRecoveryCheckpoin
         seed_position_truth(position_truth, std::span<const OrderRecoveryCheckpoint>(&cp, 1));
         if (cp.filled_qty_ticks > 0) (void)fill_context.consume_delta(coid, cp.filled_qty_ticks);
 
-        if (!to_reconcile.try_push(ReconcileIngress{handle, checkpoint_to_order_record(cp, now_wall_ms)})) break;
+        OrderRecord recovered_record = checkpoint_to_order_record(cp, now_wall_ms);
+        if (queryable_live) recovered_record.rules_snapshot_at_submit = rules;
+        if (!to_reconcile.try_push(ReconcileIngress{handle, recovered_record})) break;
         ++r.applied;
     }
     return r;
