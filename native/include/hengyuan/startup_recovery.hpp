@@ -225,7 +225,8 @@ inline RecoveryApplyResult apply_recovery(std::span<const OrderRecoveryCheckpoin
                                  rules.quote_scale, cp.intended_qty_ticks,
                                  cp.mode == ExecutionMode::Live && !cp.pending_cancel.present() && !cp.exchange_order_id_conflict &&
                                          rules.symbol[kSymbolNameLen - 1] == '\0'
-                                     ? rules.symbol_name() : std::string_view{})) {
+                                     ? rules.symbol_name() : std::string_view{},
+                                 cp.intended_price_ticks)) {
             break;
         }
         // M4 (order_durable_path.hpp): what the durable log holds for this order is exactly what the scan just reported -- except that an Ambiguous

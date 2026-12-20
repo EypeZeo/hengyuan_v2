@@ -147,6 +147,17 @@ TEST(OrderFillContextShadow, AnExistingCallerThatPassesNoQuantityLeavesItUnknown
     EXPECT_EQ(ctx.find("HY-A")->intended_qty_ticks, 0) << "0 = unknown: no fill is ever planned for the order";
 }
 
+TEST(OrderFillContextShadow, ThePriceAnOrderWasSentWithIsKeptAndUnknownWhenACallerPassesNone) {
+    OrderFillContext ctx;
+    ASSERT_TRUE(ctx.track("HY-A", 1, OrderSide::Buy, 2, 3, 4, 25, "BTCUSDT", /*intended_price_ticks=*/10'000));
+    ASSERT_TRUE(ctx.track("HY-B", 1, OrderSide::Buy, 2, 3, 4, 25));
+    EXPECT_EQ(ctx.find("HY-A")->intended_price_ticks, 10'000);
+    EXPECT_EQ(ctx.find("HY-B")->intended_price_ticks, 0) << "0 = unknown";
+    ctx.remove("HY-A");
+    ASSERT_TRUE(ctx.track("HY-C", 1, OrderSide::Buy, 2, 3, 4, 25));
+    EXPECT_EQ(ctx.find("HY-C")->intended_price_ticks, 0) << "a reused slot carries nothing of the order that left it";
+}
+
 TEST(OrderFillContextShadow, AnAcknowledgedFrameMovesTheShadowAndTheFillOnlyGoesUp) {
     OrderFillContext ctx;
     ASSERT_TRUE(ctx.track("HY-A", 1, OrderSide::Buy, 0, 0, 0, 10));

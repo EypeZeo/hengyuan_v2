@@ -988,7 +988,8 @@ inline OrchestratorResult orchestrate_submit(OrchestratorContext& ctx) noexcept 
                                        ctx.qty_ticks,
                                        ctx.mode == ExecutionMode::Live &&
                                                ctx.pre_trade_rules_snapshot.symbol[kSymbolNameLen - 1] == '\0'
-                                           ? ctx.pre_trade_rules_snapshot.symbol_name() : std::string_view{});
+                                           ? ctx.pre_trade_rules_snapshot.symbol_name() : std::string_view{},
+                                       ctx.price_ticks);
     }
 
     // Gate 12d (spec §3/§6.2): real durable Ack for OrderSubmitPrepared, before
