@@ -3,6 +3,7 @@
 #include <hengyuan/order_tracker.hpp>
 #include <hengyuan/spot_ledger_feeder.hpp>
 #include <hengyuan/spot_ledger_order_side_probe.hpp>
+#include <hengyuan/user_data_hold_relay.hpp>
 
 #include <atomic>
 #include <chrono>
@@ -360,6 +361,14 @@ TEST_F(OrderSideProbeTest, ItSetsWhatTheExchangeSaysTheOrderFilledNextToWhatTheL
     EXPECT_EQ(probe.rounds(), 1u);
     EXPECT_EQ(probe.queries(), 1u);
     EXPECT_EQ(probe.unanswered(), 0u);
+    const auto& round = probe.last_round();
+    EXPECT_EQ(round.open, 1u);
+    EXPECT_EQ(round.answered, 1u);
+    EXPECT_EQ(round.asked, 1u);
+    EXPECT_EQ(round.first_unanswered_outcome, -1);
+    EXPECT_TRUE(round.feeder_complete);
+    EXPECT_TRUE(round.port_valid);
+    EXPECT_FALSE(round.over_capacity);
 }
 
 TEST_F(OrderSideProbeTest, AnOrderTheExchangeDidNotAnswerMakesTheEvidenceIncomplete) {
@@ -373,6 +382,11 @@ TEST_F(OrderSideProbeTest, AnOrderTheExchangeDidNotAnswerMakesTheEvidenceIncompl
         ASSERT_TRUE(probe.source().fill(evidence));
         EXPECT_FALSE(evidence.complete) << static_cast<int>(outcome);
         EXPECT_EQ(evidence.count, 0u);
+        EXPECT_EQ(probe.last_round().open, 1u) << static_cast<int>(outcome);
+        EXPECT_EQ(probe.last_round().answered, 0u) << static_cast<int>(outcome);
+        EXPECT_EQ(probe.last_round().first_unanswered_outcome, static_cast<int>(outcome));
+        EXPECT_FALSE(probe.last_round().first_coid_empty);
+        EXPECT_TRUE(probe.last_round().first_symbol_empty);  // the fixture's record carries no symbol
     }
     EXPECT_EQ(probe.unanswered(), 2u);
 }
@@ -444,6 +458,58 @@ TEST_F(OrderSideProbeTest, WithoutAQueryPortTheEvidenceIsIncompleteAndTheExchang
     ASSERT_TRUE(evidence.complete);
     EXPECT_EQ(evidence.orders[0].exchange_filled_ticks, kOne);
     EXPECT_EQ(evidence.orders[0].ledger_filled_ticks, kOne);
+}
+
+// The hold relay (user_data_hold_relay.hpp) is what makes the order side's situation happen on a real exchange: the fill is upstream of the order table
+// and the feeder alike, so the order stays an active order for both while the exchange has already filled it.
+TEST_F(OrderSideProbeTest, AFillTheRelayHoldsLeavesTheExchangeAheadOfTheLedgerUntilTheRelayLetsItGo) {
+    live_.remove(coid().view());  // the order SetUp tracked is not this test's, and one the feeder does not retain would make the evidence incomplete
+    live_.set_track_tap(feeder_->track_tap());
+    ASSERT_TRUE(live_.track(coid(2).view(), 0, hy::OrderSide::Buy, 2, 3, 4, 1000, "BTCUSDT"));  // the feeder retains it at registration
+    hy::OrderRecord rec{};
+    rec.client_order_id = coid(2);
+    rec.symbol_id = 0;
+    rec.side = hy::OrderSide::Buy;
+    rec.intended_price_ticks = 10'000;
+    rec.intended_qty_ticks = 5'000;
+    rec.exchange_order_id = 9001;
+    rec.rules_snapshot_at_submit.qty_scale = 3;
+    rec.state = hy::OrderState::Submitting;
+    rec.transition_to(hy::OrderState::Accepted);
+    ASSERT_TRUE(tracker_.track(hy::InFlightHandle{0, 2}, rec, hy::ReconcileTime{std::chrono::milliseconds{0}}));
+
+    hy::UserDataWsEventRing from_session;
+    hy::UserDataWsEventRing to_pipeline;
+    hy::UserDataHoldRelay relay(from_session, to_pipeline, hy::UserDataHoldConfig{1, 5'000});
+    const auto tap = feeder_->tap();
+    const auto pipeline_pass = [&] {
+        hy::drain_user_data_events(in_flight_, nullptr, to_pipeline, 1'000, nullptr, &live_, nullptr, nullptr, nullptr, &tap);
+    };
+
+    ASSERT_TRUE(from_session.try_push(trade(1, 2)));  // the exchange has filled 1.000 BTC of the order
+    relay.pump(0);
+    pipeline_pass();
+    ASSERT_TRUE(relay.holding());
+    EXPECT_EQ(feeder_->stats().trades_seen, 0u);  // the stream is late: the ledger has not heard
+    EXPECT_EQ(store_->projection().balance_of("BTC"), 0);
+
+    query_.result = found(9001, 1'000);  // ... and the order query, which does not depend on the stream, says so
+    hy::SpotLedgerOrderSideProbe probe(*feeder_, tracker_, query_.port());
+    hy::OrderSideEvidence evidence{};
+    ASSERT_TRUE(probe.source().fill(evidence));
+    ASSERT_TRUE(evidence.complete);
+    ASSERT_EQ(evidence.count, 1u);
+    EXPECT_EQ(evidence.orders[0].exchange_filled_ticks, kOne);
+    EXPECT_EQ(evidence.orders[0].ledger_filled_ticks, 0);
+
+    relay.pump(5'000);  // the hold is over: the report arrives, late and unchanged
+    pipeline_pass();
+    EXPECT_FALSE(relay.holding());
+    EXPECT_EQ(feeder_->stats().posted, 1u);
+    EXPECT_EQ(store_->projection().balance_of("BTC"), kOne);
+    ASSERT_TRUE(probe.source().fill(evidence));
+    ASSERT_TRUE(evidence.complete);
+    EXPECT_EQ(evidence.orders[0].exchange_filled_ticks, evidence.orders[0].ledger_filled_ticks);
 }
 
 }  // namespace
