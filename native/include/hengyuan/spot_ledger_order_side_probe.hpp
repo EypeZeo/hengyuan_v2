@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: proprietary
 // spot_ledger_order_side_probe.hpp -- LEDGER-01: the source of order-side evidence the reconcile gate asks (spot_ledger_order_side.hpp).
 //
-// For every order that may still fill (the feeder's retained orders no report has closed), it takes the order's record from the reconcile tracker,
-// asks the exchange for its state through the QueryPort (the read-only REST order query of the private client -- independent of the user-data stream)
-// and sets the filled quantity the exchange reports next to what the ledger posted for the order. It reads; it writes nothing, the tracker and the
-// ledger included.
+// For every order that may still fill (the feeder's retained orders no report has closed), it asks the exchange for its state through the QueryPort
+// (the read-only REST order query of the private client -- independent of the user-data stream) and sets the filled quantity the exchange reports next
+// to what the ledger posted for the order. The question is the reconcile tracker's record of the order when it holds one; an order it does not hold
+// (its submit response was already FILLED, so it never entered the tracker, yet the feeder keeps it until a report closes it -- with the stream held or
+// late, exactly the order the exchange has filled and the ledger has not) is asked about from what the feeder retained of what it was sent with
+// (SpotLedgerFeeder::expectation_for). It reads; it writes nothing, the tracker and the ledger included.
 //
-// Fail closed in the evidence's own direction: any order that cannot be asked or is not answered Found, an order the tracker does not hold, more orders
-// than the query budget, an order the feeder cannot convert -- each makes the evidence incomplete, and incomplete evidence classifies as NoEvidence
-// (the gate's BalanceMismatch, exactly what it said before this existed).
+// Fail closed in the evidence's own direction: any order that cannot be asked or is not answered Found, an order whose question cannot be built (no
+// price, quantity or symbol identity retained), more orders than the query budget, an order the feeder cannot convert -- each makes the evidence
+// incomplete, and incomplete evidence classifies as NoEvidence (the gate's BalanceMismatch, exactly what it said before this existed).
 //
 // COST AND THREAD: the queries are blocking REST calls and are made only when the gate has found a difference, at most once per compared snapshot, at
 // most `max_queries` of them. The caller is the thread that owns the tracker; in the preflight harness that is the one loop that runs both halves of
@@ -49,7 +51,7 @@ public:
         std::size_t open{0};            // orders the feeder says may still fill
         std::size_t answered{0};        // of those, the ones that produced an evidence line
         std::size_t asked{0};           // queries sent in the round
-        int first_unanswered_outcome{-1};  // QueryOutcome of the first query that did not produce a line (-1: none)
+        int first_unanswered_outcome{-1};  // QueryOutcome of the first query that did not produce a line (-1: none; 100: the answer could not be turned into a line; 101: no question could be built, nothing sent)
         bool feeder_complete{true};
         bool port_valid{true};
         bool over_capacity{false};
@@ -76,38 +78,67 @@ public:
             return true;
         }
         std::size_t answered = 0;
+        // First the orders the reconcile table holds: its record is the expectation (it also carries a pending cancel, which changes how the order is
+        // asked about).
         tracker_.for_each_active_record([&](const OrderRecord& record) {
             const std::string_view coid = record.client_order_id.view();
             if (!feeder_.may_still_fill(coid) || out.count >= out.orders.size()) return;
-            ++queries_;
-            if (last_.asked == 0) {
-                last_.first_coid_empty = coid.empty();
-                last_.first_symbol_empty = record.rules_snapshot_at_submit.symbol[0] == '\0';
-            }
-            ++last_.asked;
-            const QueryResult result = query_port_.call(OrderExpectation::from(record));
-            if (result.outcome != QueryOutcome::Found || result.filled_qty_ticks < 0) {
-                ++unanswered_;
-                if (last_.first_unanswered_outcome < 0) last_.first_unanswered_outcome = static_cast<int>(result.outcome);
-                return;
-            }
-            const std::int64_t exchange_order_id = result.exchange_order_id > 0 ? result.exchange_order_id : record.exchange_order_id;
-            if (!feeder_.order_side_entry(coid, exchange_order_id, result.filled_qty_ticks, record.rules_snapshot_at_submit.qty_scale,
-                                          out.orders[out.count])) {
-                ++unanswered_;
-                if (last_.first_unanswered_outcome < 0) last_.first_unanswered_outcome = 100;  // no evidence line could be built from the answer
-                return;
-            }
-            ++out.count;
-            ++answered;
+            if (ask(coid, OrderExpectation::from(record), record.exchange_order_id, record.rules_snapshot_at_submit.qty_scale, out)) ++answered;
         });
-        // An order the feeder says may still fill and the tracker does not hold, or one that was not answered, leaves the evidence incomplete.
+        // Then the ones it does not hold: an order whose submit response was already FILLED never entered the table, yet the feeder keeps it until a
+        // report closes it -- with the stream held or late, exactly the order the exchange has filled and the ledger has not. Its expectation is built
+        // from what the feeder retained; one that cannot be built is not asked (counted unanswered), so the evidence stays incomplete.
+        feeder_.for_each_open_order([&](std::string_view coid) {
+            if (out.count >= out.orders.size() || tracker_holds(coid)) return;
+            OrderExpectation expectation{};
+            std::int64_t known_exchange_order_id = 0;
+            if (!feeder_.expectation_for(coid, expectation, known_exchange_order_id)) {
+                ++unanswered_;
+                if (last_.first_unanswered_outcome < 0) last_.first_unanswered_outcome = 101;  // no expectation could be built from what was retained
+                return;
+            }
+            if (ask(coid, expectation, known_exchange_order_id, expectation.rules_snapshot_at_submit.qty_scale, out)) ++answered;
+        });
+        // An order that was not asked or not answered leaves the evidence incomplete.
         last_.answered = answered;
         if (answered != open) out.complete = false;
         return true;
     }
 
 private:
+    // One query and, when the exchange answers Found and the feeder can set the answer next to its ledger, one evidence line. True when a line was made.
+    bool ask(std::string_view coid, const OrderExpectation& expectation, std::int64_t known_exchange_order_id, std::uint8_t qty_scale,
+             OrderSideEvidence& out) const noexcept {
+        ++queries_;
+        if (last_.asked == 0) {
+            last_.first_coid_empty = coid.empty();
+            last_.first_symbol_empty = expectation.rules_snapshot_at_submit.symbol[0] == '\0';
+        }
+        ++last_.asked;
+        const QueryResult result = query_port_.call(expectation);
+        if (result.outcome != QueryOutcome::Found || result.filled_qty_ticks < 0) {
+            ++unanswered_;
+            if (last_.first_unanswered_outcome < 0) last_.first_unanswered_outcome = static_cast<int>(result.outcome);
+            return false;
+        }
+        const std::int64_t exchange_order_id = result.exchange_order_id > 0 ? result.exchange_order_id : known_exchange_order_id;
+        if (!feeder_.order_side_entry(coid, exchange_order_id, result.filled_qty_ticks, qty_scale, out.orders[out.count])) {
+            ++unanswered_;
+            if (last_.first_unanswered_outcome < 0) last_.first_unanswered_outcome = 100;  // no evidence line could be built from the answer
+            return false;
+        }
+        ++out.count;
+        return true;
+    }
+
+    [[nodiscard]] bool tracker_holds(std::string_view coid) const noexcept {
+        bool held = false;
+        tracker_.for_each_active_record([&](const OrderRecord& record) {
+            if (record.client_order_id.view() == coid) held = true;
+        });
+        return held;
+    }
+
     static bool trampoline(const void* self, OrderSideEvidence& out) noexcept {
         return static_cast<const SpotLedgerOrderSideProbe*>(self)->collect(out);
     }

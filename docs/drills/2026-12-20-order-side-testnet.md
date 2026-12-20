@@ -72,3 +72,9 @@ Spot ledger order side last round: open=1 answered=0 asked=0 first_unanswered_ou
 - 两个新发现需要各自的设计与修复，不在这个分支里做：
   1. 订单侧探针要覆盖"下单响应已 FILLED、成交回报未到"的订单（tracker 里没有它）。
   2. 恢复出来的在途订单要带上 symbol，否则 reconcile 无法解决它，barrier sweep 超时，提交路径起不来。
+
+## 后续（探针覆盖 FILLED-at-submit 订单）
+
+- 发现 1 的修复在分支 `claude/order-side-feeder-expectation`：`SpotLedgerFeeder::expectation_for` 用 feeder 在下单登记时保留的内容（coid、symbol identity 里的名字、side、三个 scale、下单价与下单量）构造查询期望，`SpotLedgerOrderSideProbe::collect` 对 feeder 仍开着而 tracker 不持有的订单用它去问交易所。这需要 `OrderFillContextEntry::intended_price_ticks`（交易所回答要与下单价逐字段匹配，解析器没有放宽）。价格、数量或 identity 缺失时不发查询，计入 unanswered，证据保持不完整（`first_unanswered_outcome=101`）。
+- 这只有单元测试证据（`OrderSideProbeUntrackedTest`）。真实交易所上是否产生 `ledger_behind_fits` 仍待 Testnet 重跑（`HY_TESTNET_USER_DATA_HOLD=2:8000`）。
+
