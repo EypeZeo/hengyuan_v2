@@ -15,3 +15,6 @@ docs/archive/HengYuan_v2_TODOLIST_v2.6.1.md text eol=lf
 docs/archive/HengYuan_v2_TODOLIST_v2.7.0.md text eol=lf
 docs/archive/HengYuan_v2_TODOLIST_v2.9.0.md text eol=lf
 docs/AUDIT_CLOSURE_LEDGER.md text eol=lf
+# Fuzz inputs are byte-exact: no end-of-line conversion on any machine.
+native/fuzz/corpus/** -text
+native/fuzz/regressions/** -text

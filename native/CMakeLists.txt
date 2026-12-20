@@ -441,6 +441,16 @@ if(HY_BUILD_TESTS)
     hengyuan_set_warnings(test_spot_ledger_projection)
     gtest_discover_tests(test_spot_ledger_projection)
 
+    add_executable(test_spot_ledger_validation tests/test_spot_ledger_validation.cpp)
+    target_link_libraries(test_spot_ledger_validation PRIVATE hengyuan_core GTest::gtest_main)
+    hengyuan_set_warnings(test_spot_ledger_validation)
+    gtest_discover_tests(test_spot_ledger_validation)
+
+    add_executable(test_durable_ledger_forged_files tests/test_durable_ledger_forged_files.cpp)
+    target_link_libraries(test_durable_ledger_forged_files PRIVATE hengyuan_core GTest::gtest_main)
+    hengyuan_set_warnings(test_durable_ledger_forged_files)
+    gtest_discover_tests(test_durable_ledger_forged_files)
+
     add_executable(test_spot_ledger_reconciler tests/test_spot_ledger_reconciler.cpp)
     target_link_libraries(test_spot_ledger_reconciler PRIVATE hengyuan_core GTest::gtest_main)
     hengyuan_set_warnings(test_spot_ledger_reconciler)
@@ -460,6 +470,11 @@ if(HY_BUILD_TESTS)
     target_link_libraries(test_spot_ledger_feeder PRIVATE hengyuan_core GTest::gtest_main)
     hengyuan_set_warnings(test_spot_ledger_feeder)
     gtest_discover_tests(test_spot_ledger_feeder)
+
+    add_executable(test_spot_ledger_feeder_boundaries tests/test_spot_ledger_feeder_boundaries.cpp)
+    target_link_libraries(test_spot_ledger_feeder_boundaries PRIVATE hengyuan_core GTest::gtest_main)
+    hengyuan_set_warnings(test_spot_ledger_feeder_boundaries)
+    gtest_discover_tests(test_spot_ledger_feeder_boundaries)
 
     add_executable(test_spot_ledger_epoch tests/test_spot_ledger_epoch.cpp)
     target_link_libraries(test_spot_ledger_epoch PRIVATE hengyuan_core GTest::gtest_main)
@@ -487,10 +502,70 @@ if(HY_BUILD_TESTS)
     hengyuan_set_warnings(test_spot_ledger_reconcile_gate)
     gtest_discover_tests(test_spot_ledger_reconcile_gate)
 
+<<<<<<< HEAD
     add_executable(test_user_data_hold_relay tests/test_user_data_hold_relay.cpp)
     target_link_libraries(test_user_data_hold_relay PRIVATE hengyuan_core GTest::gtest_main)
     hengyuan_set_warnings(test_user_data_hold_relay)
     gtest_discover_tests(test_user_data_hold_relay)
+=======
+    add_executable(test_spot_ledger_reconcile_gate_boundaries tests/test_spot_ledger_reconcile_gate_boundaries.cpp)
+    target_link_libraries(test_spot_ledger_reconcile_gate_boundaries PRIVATE hengyuan_core GTest::gtest_main)
+    hengyuan_set_warnings(test_spot_ledger_reconcile_gate_boundaries)
+    gtest_discover_tests(test_spot_ledger_reconcile_gate_boundaries)
+
+    add_executable(test_spot_ledger_property tests/test_spot_ledger_property.cpp)
+    target_link_libraries(test_spot_ledger_property PRIVATE hengyuan_core GTest::gtest_main)
+    hengyuan_set_warnings(test_spot_ledger_property)
+    gtest_discover_tests(test_spot_ledger_property)
+
+    add_executable(test_spot_ledger_property_sequences tests/test_spot_ledger_property_sequences.cpp)
+    target_link_libraries(test_spot_ledger_property_sequences PRIVATE hengyuan_core GTest::gtest_main)
+    hengyuan_set_warnings(test_spot_ledger_property_sequences)
+    gtest_discover_tests(test_spot_ledger_property_sequences)
+
+    add_executable(test_spot_ledger_property_epochs tests/test_spot_ledger_property_epochs.cpp)
+    target_link_libraries(test_spot_ledger_property_epochs PRIVATE hengyuan_core GTest::gtest_main)
+    hengyuan_set_warnings(test_spot_ledger_property_epochs)
+    gtest_discover_tests(test_spot_ledger_property_epochs)
+
+    add_executable(test_spot_ledger_property_feeder tests/test_spot_ledger_property_feeder.cpp)
+    target_link_libraries(test_spot_ledger_property_feeder PRIVATE hengyuan_core GTest::gtest_main)
+    hengyuan_set_warnings(test_spot_ledger_property_feeder)
+    gtest_discover_tests(test_spot_ledger_property_feeder)
+
+    add_executable(test_spot_ledger_property_gate tests/test_spot_ledger_property_gate.cpp)
+    target_link_libraries(test_spot_ledger_property_gate PRIVATE hengyuan_core GTest::gtest_main)
+    hengyuan_set_warnings(test_spot_ledger_property_gate)
+    gtest_discover_tests(test_spot_ledger_property_gate)
+
+    # --- Fuzz targets for the parsers (native/fuzz, docs/FUZZ_AND_MUTATION_PROGRESS.md) ---
+    # Beside the Clang-only libFuzzer harness of compaction_intent_codec (HY_BUILD_FUZZ, below) these run wherever the repo builds: every target is one
+    # executable, hyfuzz_<name>, made of the driver (fuzz/fuzz_driver.cpp) and the target's LLVMFuzzerTestOneInput. With only corpus paths it replays them
+    # once, which is the ctest entry fuzz_replay_<name> (seconds, deterministic, built and run under every compiler and sanitizer tier). With --seconds=N
+    # it mutates the corpus; HY_FUZZ_COVERAGE=ON adds GCC's trace-pc coverage to the target's own translation unit so that the loop keeps the inputs
+    # that reach new code (without it the loop is blind and the driver reports edges=0).
+    option(HY_FUZZ_COVERAGE "Instrument the parser fuzz targets with GCC trace-pc coverage (for the mutation loop of the fuzz driver)" OFF)
+    function(hy_add_fuzz_target name)
+        add_executable(hyfuzz_${name} fuzz/fuzz_driver.cpp fuzz/fuzz_${name}.cpp)
+        target_link_libraries(hyfuzz_${name} PRIVATE hengyuan_core)
+        hengyuan_set_warnings(hyfuzz_${name})
+        if(HY_FUZZ_COVERAGE)
+            if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+                set_source_files_properties(fuzz/fuzz_${name}.cpp PROPERTIES COMPILE_OPTIONS "-fsanitize-coverage=trace-pc")
+                target_compile_definitions(hyfuzz_${name} PRIVATE HY_FUZZ_TRACE_PC)
+            else()
+                message(WARNING "HY_FUZZ_COVERAGE needs GCC's -fsanitize-coverage=trace-pc: hyfuzz_${name} is built without coverage")
+            endif()
+        endif()
+        add_test(NAME fuzz_replay_${name}
+                 COMMAND hyfuzz_${name} ${CMAKE_CURRENT_SOURCE_DIR}/fuzz/corpus/${name} ${CMAKE_CURRENT_SOURCE_DIR}/fuzz/regressions/${name})
+    endfunction()
+    hy_add_fuzz_target(decimal)
+    hy_add_fuzz_target(durable_frame)
+    hy_add_fuzz_target(ws_api_codec)
+    target_link_libraries(hyfuzz_ws_api_codec PRIVATE hengyuan_dataplane)  # simdjson
+    hy_add_fuzz_target(user_data_feed)
+>>>>>>> origin/master
 
     add_executable(test_risk_gate tests/test_risk_gate.cpp)
     target_link_libraries(test_risk_gate PRIVATE hengyuan_core GTest::gtest_main)
@@ -1153,6 +1228,18 @@ if(HY_BUILD_TESTS)
     hengyuan_set_warnings(test_strategy_spec_consistency)
     gtest_discover_tests(test_strategy_spec_consistency)
 
+    # PLAN-07: end-to-end Python <-> C++ replay parity (StreamingEvaluator ->
+    # TargetPositionPlanner -> SpotLedgerProjection / DurableSpotLedgerStore restart).
+    add_executable(test_plan07_parity tests/test_plan07_parity.cpp)
+    target_link_libraries(test_plan07_parity PRIVATE hengyuan_strategy_spec hengyuan_core simdjson GTest::gtest_main)
+    if(_simdjson_inc)
+        target_include_directories(test_plan07_parity SYSTEM PRIVATE ${_simdjson_inc})
+    endif()
+    target_compile_definitions(test_plan07_parity PRIVATE
+        HY_PLAN07_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/plan07")
+    hengyuan_set_warnings(test_plan07_parity)
+    gtest_discover_tests(test_plan07_parity)
+
     # 批次 6 6a-2: HoldingStateTracker -- pure value-type state machine, header-only
     # (hengyuan_core only, no Boost/OpenSSL/strategy_spec dependency of its own).
     add_executable(test_holding_state_tracker tests/test_holding_state_tracker.cpp)
@@ -1400,6 +1487,11 @@ if(HY_BUILD_TESTS)
     target_link_libraries(test_order_tracker PRIVATE hengyuan_core GTest::gtest_main)
     hengyuan_set_warnings(test_order_tracker)
     gtest_discover_tests(test_order_tracker)
+
+    add_executable(test_order_tracker_validation tests/test_order_tracker_validation.cpp)
+    target_link_libraries(test_order_tracker_validation PRIVATE hengyuan_core GTest::gtest_main)
+    hengyuan_set_warnings(test_order_tracker_validation)
+    gtest_discover_tests(test_order_tracker_validation)
 
     # SAFE-03 slice 1 guard (audit P1-002): drain_reconcile_events() takes its durable publisher as a trailing
     # DEFAULT argument, so a call site that leaves it out still compiles and publishes to memory with no
@@ -1751,6 +1843,14 @@ if(HY_BUILD_TESTS)
         hengyuan_set_warnings(test_binance_private_rest)
         hengyuan_allow_third_party_tsan_fences(test_binance_private_rest)
         gtest_discover_tests(test_binance_private_rest)
+
+        # Fuzz target for leading_error_code (binance_private_rest.hpp pulls in Boost and OpenSSL, so it exists only in this block; see the parser fuzz
+        # targets above).
+        hy_add_fuzz_target(leading_error_code)
+        target_link_libraries(hyfuzz_leading_error_code PRIVATE
+            hengyuan_dataplane Boost::system OpenSSL::SSL OpenSSL::Crypto ${HY_OPENSSL_WIN32_LIBS} Threads::Threads)
+        target_include_directories(hyfuzz_leading_error_code SYSTEM PRIVATE ${Boost_INCLUDE_DIRS} ${OPENSSL_INCLUDE_DIR})
+        hengyuan_allow_third_party_tsan_fences(hyfuzz_leading_error_code)
 
         # D5 slice R3b-1: the raw signed GETs of the private REST client (the status and body of ANY answer, the OrderList response cap, the
         # explicit allOrders/openOrders weights, every local refusal sending nothing) against a local routing TLS exchange.

@@ -28,6 +28,9 @@
 #include <cstdio>
 #include <fstream>
 #include <memory>
+#include <span>
+#include <thread>
+#include <string_view>
 #include <string>
 #include <utility>
 #include <vector>
@@ -336,4 +339,128 @@ TEST(QuerySigningClockToken, OnlyAClockReadyTokenIsAcceptedAsTheTimestamp) {
     EXPECT_FALSE((build_signed_query_callable<hy::BoundHmacCredentials&, const hy::CanonicalUnsignedQuery&, int>));
     EXPECT_FALSE((build_signed_query_callable<hy::BoundHmacCredentials&, const hy::CanonicalUnsignedQuery&,
                                               long long>));
+}
+
+// --- Mutation sweep of binance_query_signing.hpp ------------------------------------------------------------------------------------------
+
+TEST(BuildCanonicalQuery, TheUnreservedSetEndsExactlyAtItsBoundaryCharacters) {
+    // The ASCII neighbours of each range ('/' ':' '@' '[' '`' '{') are encoded; the range ends themselves are not.
+    ParamList params = {{"k", "@[`{/:AZaz09-._~"}};
+    auto [err, q] = build_canonical_query(params);
+    ASSERT_EQ(err, QuerySigningError::Ok);
+    EXPECT_EQ(q.bytes(), "k=%40%5B%60%7B%2F%3AAZaz09-._~");
+}
+
+TEST(BuildCanonicalQuery, ExactlyTheMaximumNumberOfParamsIsAccepted) {
+    std::vector<std::string> keys;
+    for (std::size_t i = 0; i < kMaxQueryParams; ++i) {
+        keys.push_back(std::string("k") + (i < 10 ? "0" : "") + std::to_string(i));
+    }
+    ParamList params;
+    for (const auto& k : keys) params.push_back({k, "v"});
+    auto [err, q] = build_canonical_query(params);
+    ASSERT_EQ(err, QuerySigningError::Ok);
+    EXPECT_TRUE(q.bytes().starts_with("k00=v&k01=v&"));
+    EXPECT_TRUE(q.bytes().ends_with("&k31=v"));
+}
+
+TEST(BuildCanonicalQuery, ADuplicateKeyIsFoundWhereverItSortsAmongTheOthers) {
+    const ParamList cases[] = {
+        {{"a", "1"}, {"a", "2"}, {"b", "3"}},   // the duplicates sort first
+        {{"b", "3"}, {"a", "1"}, {"a", "2"}},   // ... and last, given in another order
+        {{"a", "1"}, {"b", "3"}, {"a", "2"}},   // ... and apart in the input
+        {{"b", "1"}, {"a", "2"}, {"c", "3"}, {"c", "4"}},
+    };
+    for (const auto& params : cases) {
+        auto [err, q] = build_canonical_query(params);
+        EXPECT_EQ(err, QuerySigningError::DuplicateParam);
+    }
+}
+
+TEST(AppendPercentEncoded, ABufferTooSmallForTheNextEscapeIsRefusedWithoutWritingPastIt) {
+    std::array<char, 8> mem;
+    mem.fill('#');
+    std::size_t len = 0;
+    EXPECT_FALSE(hy::detail::append_percent_encoded(std::span<char>(mem.data(), 2), len, "/"));
+    EXPECT_EQ(len, 0u);
+    for (const char c : mem) EXPECT_EQ(c, '#') << "nothing was written, inside the span or after it";
+
+    len = 1;
+    EXPECT_FALSE(hy::detail::append_percent_encoded(std::span<char>(mem.data(), 3), len, "/"));
+    EXPECT_EQ(len, 1u);
+    for (const char c : mem) EXPECT_EQ(c, '#');
+}
+
+TEST(AppendPercentEncoded, AnEscapeThatFitsExactlyIsWritten) {
+    std::array<char, 8> mem;
+    mem.fill('#');
+    std::size_t len = 0;
+    EXPECT_TRUE(hy::detail::append_percent_encoded(std::span<char>(mem.data(), 3), len, "/"));
+    EXPECT_EQ(len, 3u);
+    EXPECT_EQ(std::string_view(mem.data(), 3), "%2F");
+    EXPECT_EQ(mem[3], '#');
+
+    mem.fill('#');
+    len = 1;
+    EXPECT_TRUE(hy::detail::append_percent_encoded(std::span<char>(mem.data(), 4), len, "/"));
+    EXPECT_EQ(len, 4u);
+    EXPECT_EQ(std::string_view(mem.data() + 1, 3), "%2F");
+}
+
+TEST(AppendLiteral, ALiteralThatDoesNotFitIsRefusedWithoutWritingAndOneThatFitsExactlyIsWritten) {
+    std::array<char, 8> mem;
+    mem.fill('#');
+    std::size_t len = 0;
+    EXPECT_FALSE(hy::detail::append_literal(std::span<char>(mem.data(), 1), len, "ab"));
+    EXPECT_EQ(len, 0u);
+    for (const char c : mem) EXPECT_EQ(c, '#');
+
+    EXPECT_TRUE(hy::detail::append_literal(std::span<char>(mem.data(), 2), len, "ab"));
+    EXPECT_EQ(len, 2u);
+    EXPECT_EQ(std::string_view(mem.data(), 2), "ab");
+    EXPECT_EQ(mem[2], '#');
+
+    EXPECT_FALSE(hy::detail::append_literal(std::span<char>(mem.data(), 3), len, "cd"));
+    EXPECT_EQ(len, 2u);
+    EXPECT_EQ(mem[2], '#');
+}
+
+TEST_F(BuildSignedQueryFixture, ATimestampShorterThanTheMaximumIsWrittenWithoutPadding) {
+    auto creds = load_creds();
+    ParamList params = {{"recvWindow", "5000"}};
+    auto [q_err, unsigned_query] = build_canonical_query(params);
+    ASSERT_EQ(q_err, QuerySigningError::Ok);
+
+    const std::pair<std::int64_t, std::string_view> cases[] = {
+        {1, "&timestamp=1&signature="},
+        {10, "&timestamp=10&signature="},
+        {123, "&timestamp=123&signature="},
+        {100'000'000'000LL, "&timestamp=100000000000&signature="},
+        {1'700'000'000'000LL, "&timestamp=1700000000000&signature="},
+    };
+    for (const auto& [ts, expected] : cases) {
+        SCOPED_TRACE(ts);
+        auto [err, sq] = build_signed_query(*creds, unsigned_query, token_at(ts));
+        ASSERT_EQ(err, QuerySigningError::Ok);
+        EXPECT_NE(sq.wire_bytes().find(expected), std::string_view::npos) << sq.wire_bytes();
+        EXPECT_EQ(sq.wire_bytes().size(), unsigned_query.bytes().size() + expected.size() + hy::kHexSignatureLen);
+    }
+}
+
+TEST_F(BuildSignedQueryFixture, SigningFromAThreadThatDoesNotOwnTheCredentialsFailsClosed) {
+    auto creds = load_creds();
+    ParamList params = {{"recvWindow", "5000"}};
+    auto [q_err, unsigned_query] = build_canonical_query(params);
+    ASSERT_EQ(q_err, QuerySigningError::Ok);
+
+    QuerySigningError other_thread_err = QuerySigningError::Ok;
+    bool other_thread_empty = false;
+    std::thread other([&] {
+        auto [err, sq] = build_signed_query(*creds, unsigned_query, token_at(1'700'000'000'000LL));
+        other_thread_err = err;
+        other_thread_empty = sq.wire_bytes().empty();
+    });
+    other.join();
+    EXPECT_EQ(other_thread_err, QuerySigningError::SigningFailed);
+    EXPECT_TRUE(other_thread_empty);
 }

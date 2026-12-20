@@ -2087,3 +2087,75 @@ TEST_F(DrainDurableTest, WithoutAPublisherTheDrainStillPublishesToMemoryOnly) {
     EXPECT_EQ(audit_.count(), 1u);
     EXPECT_EQ(truth_.net_qty_ticks(3), 100);
 }
+
+// --- Task 1A.5: typed tracking & poll_once() inbound drop observability ---
+
+TEST_F(OrderTrackerTest, TrackDetailedDistinguishesEmptyDuplicateAndCapacityExhausted) {
+    const auto t0 = test::reconcile_at_ms(1000);
+    EXPECT_EQ(tracker_.track_detailed(InFlightHandle{0, 1}, make_ambiguous_record(""), t0),
+              OrderTrackStatus::EmptyClientOrderId);
+
+    const auto first = make_ambiguous_record("HY-0");
+    EXPECT_EQ(tracker_.track_detailed(InFlightHandle{0, 1}, first, t0), OrderTrackStatus::Tracked);
+    EXPECT_EQ(tracker_.track_detailed(InFlightHandle{1, 1}, first, t0), OrderTrackStatus::DuplicateClientOrderId);
+
+    char coid[32];
+    for (std::size_t i = 1; i < OrderTracker::capacity(); ++i) {
+        std::snprintf(coid, sizeof(coid), "HY-%zu", i);
+        ASSERT_EQ(tracker_.track_detailed(InFlightHandle{i, 1}, make_ambiguous_record(coid), t0),
+                  OrderTrackStatus::Tracked);
+    }
+    EXPECT_EQ(tracker_.track_detailed(InFlightHandle{99, 1}, make_ambiguous_record("HY-OVERFLOW"), t0),
+              OrderTrackStatus::CapacityExhausted);
+    EXPECT_EQ(tracker_.count(), OrderTracker::capacity());
+}
+
+TEST_F(OrderTrackerTest, PollOnceRecordsInboundDropsByReasonAndTracksUntrackedUnknownFate) {
+    const auto t0 = test::reconcile_at_ms(1000);
+
+    // 1. Empty COID via inbound ring -> recorded and counted as unknown fate.
+    ASSERT_TRUE(inbound_.try_push(ReconcileIngress{InFlightHandle{0, 1}, make_ambiguous_record("")}));
+    poll_once(tracker_, inbound_, outbound_, query_port_, policy_, t0);
+    EXPECT_EQ(tracker_.ingress_stats().dropped_empty_coid, 1u);
+    EXPECT_EQ(tracker_.ingress_stats().dropped_duplicate_coid, 0u);
+    EXPECT_EQ(tracker_.ingress_stats().dropped_capacity_exhausted, 0u);
+    EXPECT_EQ(tracker_.ingress_stats().dropped_total(), 1u);
+    EXPECT_EQ(tracker_.ingress_stats().dropped_untracked_orders(), 1u);
+    EXPECT_EQ(tracker_.ingress_stats().last_dropped_status, OrderTrackStatus::EmptyClientOrderId);
+    EXPECT_TRUE(tracker_.ingress_stats().last_dropped_coid.empty());
+    EXPECT_EQ(tracker_.count_unknown_fate(), 1u);
+
+    // 2. Duplicate COID via inbound ring -> recorded for diagnostics, does NOT inflate count_unknown_fate().
+    ASSERT_TRUE(tracker_.track(InFlightHandle{0, 1}, make_ambiguous_record("HY-DUP"), t0));
+    ASSERT_TRUE(inbound_.try_push(ReconcileIngress{InFlightHandle{1, 1}, make_ambiguous_record("HY-DUP")}));
+    poll_once(tracker_, inbound_, outbound_, query_port_, policy_, t0);
+    EXPECT_EQ(tracker_.ingress_stats().dropped_duplicate_coid, 1u);
+    EXPECT_EQ(tracker_.ingress_stats().dropped_total(), 2u);
+    EXPECT_EQ(tracker_.ingress_stats().dropped_untracked_orders(), 1u);
+    EXPECT_EQ(tracker_.ingress_stats().last_dropped_status, OrderTrackStatus::DuplicateClientOrderId);
+    EXPECT_EQ(tracker_.ingress_stats().last_dropped_coid.view(), "HY-DUP");
+    EXPECT_EQ(tracker_.count_unknown_fate(), 1u);
+
+    // 3. Capacity exhaustion via inbound ring -> recorded and increments count_unknown_fate().
+    char coid[32];
+    for (std::size_t i = 1; i < OrderTracker::capacity(); ++i) {
+        std::snprintf(coid, sizeof(coid), "HY-FILL-%zu", i);
+        ASSERT_TRUE(tracker_.track(InFlightHandle{i, 1}, make_ambiguous_record(coid), t0));
+    }
+    ASSERT_EQ(tracker_.count(), OrderTracker::capacity());
+    ASSERT_TRUE(inbound_.try_push(ReconcileIngress{InFlightHandle{99, 1}, make_ambiguous_record("HY-CAP-DROP")}));
+    poll_once(tracker_, inbound_, outbound_, query_port_, policy_, t0);
+    EXPECT_EQ(tracker_.ingress_stats().dropped_capacity_exhausted, 1u);
+    EXPECT_EQ(tracker_.ingress_stats().dropped_total(), 3u);
+    EXPECT_EQ(tracker_.ingress_stats().dropped_untracked_orders(), 2u);
+    EXPECT_EQ(tracker_.ingress_stats().last_dropped_status, OrderTrackStatus::CapacityExhausted);
+    EXPECT_EQ(tracker_.ingress_stats().last_dropped_coid.view(), "HY-CAP-DROP");
+    EXPECT_EQ(tracker_.count_unknown_fate(), 2u);
+
+    // 4. note_inbound_dropped(Tracked, ...) is a no-op.
+    ClientOrderId dummy{};
+    std::snprintf(dummy.id, sizeof(dummy.id), "%s", "HY-OK");
+    tracker_.note_inbound_dropped(OrderTrackStatus::Tracked, dummy);
+    EXPECT_EQ(tracker_.ingress_stats().dropped_total(), 3u);
+    EXPECT_EQ(tracker_.ingress_stats().last_dropped_coid.view(), "HY-CAP-DROP");
+}

@@ -158,7 +158,7 @@ gh pr merge <N> --merge --match-head-commit <完整 head SHA>
 
 ## 6. 合并守卫（`main-merge-guard.yml`）的定位
 
-守卫仍保留，作为纵深防御：它在每次推送到 `master` 后核对“这次推送是否对应一个已合并且检查全绿的 PR”。规则集生效后，直接推送与红色合并都被平台拦下，守卫的 revert 分支基本不会触发；万一触发，它用 `GITHUB_TOKEN` 直接推 `master` 的 revert 也会被“必须经 PR”拦下（规则集没有绕过名单）。所以守卫变红就是警报：用 PR 手动回退（这一点按规则语义推断，没有为实测而故意触发守卫回滚）。守卫读的是 PR 头提交的 GraphQL `statusCheckRollup.state`，只认 `SUCCESS`（汇总为 null 时也放行）；含跳过 job 的汇总实测为 `SUCCESS`——#139 合并时守卫日志是 `Attempt 1: PR #139 rollup=SUCCESS`，所以纯文档 PR 不会被误判。守卫本身不需要改。
+守卫仍保留，作为纵深防御：它在每次推送到 `master` 后核对“这次推送是否对应一个已合并且检查全绿的 PR”。规则集生效后，直接推送与红色合并都被平台拦下，守卫的 revert 分支基本不会触发；万一触发，它用 `GITHUB_TOKEN` 直接推 `master` 的 revert 也会被“必须经 PR”拦下（规则集没有绕过名单）。所以守卫变红就是警报：用 PR 手动回退（这一点按规则语义推断，没有为实测而故意触发守卫回滚）。守卫先读 PR 头提交的 GraphQL `statusCheckRollup.state`：`SUCCESS` 或汇总为 `null` 直接放行（含跳过 job 的汇总实测为 `SUCCESS`，#139 验证过）；若汇总仍为 `PENDING`/`EXPECTED`（典型场景：`native/**` PR 在 9 个必需检查全绿后自动合并，但非必需的 advisory 检查 `native: windows-msvc` 仍在跑，如 #393 曾触发的 5 分钟超时误报），守卫进一步拉取该 head SHA 的全部 check runs 与 commit statuses，按 `integration_id` + 名字核对第 2 节列出的全部 9 项必需检查均已通过且零检查失败后放行（`pr_required_checks_success_advisory_pending`）；若仍有必需检查未通过或任一检查已失败，则按原逻辑等待/报警。
 
 ## 7. 紧急绕过与回滚
 
@@ -168,5 +168,5 @@ gh pr merge <N> --merge --match-head-commit <完整 head SHA>
 
 - 给 gate 守护的 workflow 新增、改名 job：同步更新该 workflow 的 `gate` job 的 `needs` 与环境变量；规则集只认 gate 的名字，job 改名不影响规则集。
 - 改路径过滤：同时改该 workflow 的 `changes` 正则与 `push.paths`。
-- 新增一个会在 PR 上运行的 workflow：照同样的模式加 `changes` 与 `gate`，再把新 gate 加进规则集的必需检查（先让它在 `master` 上跑过一次）。
+- 新增一个会在 PR 上运行的 workflow：照同样的模式加 `changes` 与 `gate`，再把新 gate 加进规则集的必需检查（先让它在 `master` 上跑过一次），并同步更新 `.github/workflows/main-merge-guard.yml` 里的 `REQUIRED_CHECKS` 清单。
 - 检查名、来源（integration_id）不一致会让检查永远“等待状态”：改名后到 PR 页面核对实际名字与来源。

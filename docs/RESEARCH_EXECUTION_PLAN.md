@@ -214,7 +214,7 @@ c_{\mathrm{fixed}}=\frac{FX}{V}.
 
 **登记与准入的因果下限（SAFE-05 / D1）**：台账如实登记每一次运行，包括只带预计算信号文件的运行；这类运行的 `causal_check` 记为 `index_only`，登记合法但不具备准入资格。`py_core/research/experiments.py:is_admission_eligible` 给出准入的三个必要条件：状态为 `COMPLETED`；`causal_check` 为 `prefix_differential`，即策略经 `checked_signals()` 在预热之后的若干 bar 上做过前缀截断差分；训练窗口存在（无训练的全样本回测只是诊断）。三个条件只是必要条件，独立保留数据、成本压力和区间下限仍按 4.1 与 4.3 的其余各条另行核验，通过这个函数不等于准入。因果差分只在被采样的 bar 上生效，不能证明手写策略没有任何隐藏依赖；`index_only` 的运行不得带最终评价结论。
 
-当前代码只在回测命令结束时把 `is_admission_eligible` 的结果打印出来，没有任何环节拿它拦截一个候选进入后续阶段。所以这条下限是登记侧的事实标注，不是已经强制执行的准入门禁；在准入环节落地之前，不得声称“预计算信号不能进入准入”。
+准入拦截已由 PR #391（`c3ffcba`）落地：`py_core/research/admission.py` 的 `evaluate_admission()` / `assert_admission_eligible()` 与 `py_core/backtests/cli.py` 的 `check-admission` 子命令强制校验上述三项必要条件及盲测库访问纪律（失败关闭、非零退出码），并在裁定对象与输出中固化 `CAUSAL_COVERAGE_BOUNDARY_NOTICE`（明确声明采样覆盖边界与 0/1 常值信号局限，不构成实盘授权）；同时 `precheck_blind_set()` 在事前拒绝 `--signals`（`index_only`）路径消耗一次性 `FINAL_EVALUATION` 盲测库，而不带 `--blind-set-id` 的诊断性 `--signals` 回测仍如实登记为 `index_only`。
 
 
 ## 5. 首轮策略与仓位规则
