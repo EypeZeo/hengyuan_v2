@@ -1,0 +1,74 @@
+# 订单侧核查：Testnet 真实交易所运行（2026-12-19 至 2026-12-20）
+
+## 范围
+
+- 对应 LEDGER-01 的"订单侧"核查（`spot_ledger_order_side.hpp`、`spot_ledger_order_side_probe.hpp`）：reconcile gate 在余额出现差异时，向交易所查询订单自己的成交记录，与账本已入账的数量比较，判断差异是否是"账本还没收到的成交"。
+- 目标是第一次在真实交易所上让这条路径跑到 `LedgerBehindFits`。**这个目标没有达到**，见"结果"。
+- 只用 Testnet。没有生产凭证，没有生产资金。运行用的 Testnet 软件测试私钥由 Claude 在会话里生成并签发，仅用于本机的 Testnet scope，不进入仓库。
+
+## 方法
+
+- 工具：`live_submit_preflight_harness --scope-run TESTNET`，环境变量 `HY_SPOT_LEDGER=1` 与 `HY_TESTNET_USER_DATA_HOLD=2:8000`（每收到 2 笔成交，把用户数据流扣住 8 秒；只在 Testnet scope-run 下生效，实现见 `user_data_hold_relay.hpp`）。
+- 订单：用 `hy_scope submit` 交替提交 BTCUSDT 的 SELL 与 BUY 限价单，数量 15 tick（0.00015 BTC），价格越过对手价以便立即成交。
+- scope 授权：策略版本 2，单笔名义上限 25，总敞口上限 60,000 USDT（测试账户本来就持有约 1 BTC，敞口上限要高于它）。
+- 并发测试 `test_user_data_hold_relay_concurrency` 在 WSL2 的 thread 档通过，249/249，4 个 negative control 仍然报出 data race；它已加入 TSan 与 ARM64 的目标列表。
+
+## 结果
+
+### 第一次运行（1500 秒）
+
+| 项 | 值 |
+| --- | --- |
+| 下单 | 5 笔限价单成交，加上更早一次运行留下的 1 笔挂单（6477908） |
+| hold | 进入 HOLDING 两次，每次都按时释放 |
+| gate | 第一次 hold 期间 `blocked (balance_mismatch)`：BTC 期望 100075000，实际 100090000，`could_be_in_flight_fill=yes`，释放后回到 `verified`（`comparisons=136 differences=0 deferred=1`） |
+| 订单侧 | `order_side=no_evidence order_side_queries=1` |
+| 账本 | `trades_seen=5 posted=5`，`clean=yes healthy=yes`，BTC delta -15000，USDT delta +696885900 |
+
+- 账本的 5 笔成交与交易所 `myTrades` 一一对应（成交号 1430549、1430552、1430561、1430568、1430578）。
+- 6477908 不在账本里的原因：它是更早一次运行挂出的限价买单，一直没成交，直到 09:11:29（UTC）才成交，已经在这次运行结束之后。它不是漏记。
+
+### `no_evidence` 的原因（本次新发现）
+
+第一次运行的日志只有 `order_side_queries=1`，那是 gate 调用探针的轮数，不是向交易所发出的查询数。给探针加上"最近一轮"诊断（`SpotLedgerOrderSideProbe::last_round()`，harness 在 gate 差异那一行之后打印）后重跑，同一场景得到：
+
+```
+Spot ledger order side last round: open=1 answered=0 asked=0 first_unanswered_outcome=-1 feeder_complete=yes port_valid=yes ... | probe rounds=1 queries=0 unanswered=0
+```
+
+- `open=1 asked=0`：账本侧的 feeder 认为有 1 笔订单可能还会成交，但 reconcile tracker 里没有这笔订单的记录，探针没有可发的查询，于是整轮证据不完整。
+- 原因是下单响应已经是 FILLED 的订单不会被推进 reconcile tracker，而 feeder 在下单时就保留了它，直到收到成交回报才关闭。回报被 hold 扣住时，这笔订单正是"交易所已成交、账本还没入账"的那一种，也是这个探针要查的那一种。
+- 所以探针在它最该起作用的场景里拿不到证据。这不是网络或交易所的问题。
+
+### 恢复订单让整条提交路径起不来（本次新发现）
+
+第一次运行结束时留下一笔未成交的挂单。重启后：
+
+- `recovered_orders=1 applied_orders=1`，barrier sweep 超时：`sweeps_completed=0 sweep_timeouts=1`，`readiness: authorized=0`，没有任何新订单被接受。对照：没有恢复订单的运行里 `sweeps_completed=1`，`authorized=6`。
+- 原因：`durable_audit_sink.hpp:checkpoint_to_order_record` 产生的恢复记录没有 `rules_snapshot_at_submit.symbol`，`binance_private_rest.hpp:query_order_impl` 对空 symbol 一律返回 `NotSent`，所以 reconcile 永远问不出这笔订单的结局。
+- 验证：在 `startup_recovery.hpp:apply_recovery` 里把已有的 `rules` 填进恢复记录后（仅本地实验，没有提交），同一场景 sweep 完成（`sweeps_completed=1 sweep_timeouts=0`）。
+- 这也让第二次运行一开始的探针询问得到 `NotSent`（`first_symbol_empty=yes`）。
+
+### 第二次运行（带上述实验补丁，用于越过恢复订单）
+
+下了 4 笔订单（SELL、BUY、SELL、BUY，订单号 6539230、6539254、6539316、6539375），全部 `accepted`。hold 进入 HOLDING 两次，gate 两次 `blocked (balance_mismatch)` 后恢复 `verified`，两次订单侧结果都是 `no_evidence`，诊断都是 `open=1 asked=0`。账本入账 4 笔（`trades_seen=4 posted=4`，`clean=yes healthy=yes`），BTC delta 0，USDT delta +293250；`readiness: authorized=4`，`sweeps_completed=1`。
+
+## 能证明什么
+
+- hold 中继能在真实交易所上让账本稳定地落后于交易所，gate 能发现这个差异、标出 `could_be_in_flight_fill=yes`，并在流恢复后回到 `verified`。
+- 账本入账的成交与交易所记录一致。
+- 订单侧探针接入真实 gate 并被调用；它的"最近一轮"诊断能说明为什么没有证据。
+
+## 不能证明什么
+
+- **订单侧探针没有在真实交易所上产生过证据。** `LedgerBehindFits` 只在单元测试里出现过，真实运行两次都是 `no_evidence`。
+- 没有验证带手续费或 BNB 抵扣的路径：这个 Testnet 账户手续费为 0。
+- 单个账户、单个交易对、两次运行，不是统计结论。
+- 实验补丁（恢复记录填入 rules）没有合入，也没有回归测试；它只证明了原因。
+
+## 状态影响
+
+- 没有关闭任何 FI 条目，没有改变任何 FI 状态。
+- 两个新发现需要各自的设计与修复，不在这个分支里做：
+  1. 订单侧探针要覆盖"下单响应已 FILLED、成交回报未到"的订单（tracker 里没有它）。
+  2. 恢复出来的在途订单要带上 symbol，否则 reconcile 无法解决它，barrier sweep 超时，提交路径起不来。
