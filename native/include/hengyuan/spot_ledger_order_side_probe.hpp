@@ -44,17 +44,33 @@ public:
     [[nodiscard]] std::uint64_t rounds() const noexcept { return rounds_; }
     [[nodiscard]] std::uint64_t queries() const noexcept { return queries_; }
     [[nodiscard]] std::uint64_t unanswered() const noexcept { return unanswered_; }
+    // What the most recent round saw, for a run on a real exchange that ends in NoEvidence and has to say why.
+    struct LastRound {
+        std::size_t open{0};            // orders the feeder says may still fill
+        std::size_t answered{0};        // of those, the ones that produced an evidence line
+        std::size_t asked{0};           // queries sent in the round
+        int first_unanswered_outcome{-1};  // QueryOutcome of the first query that did not produce a line (-1: none)
+        bool feeder_complete{true};
+        bool port_valid{true};
+        bool over_capacity{false};
+    };
+    [[nodiscard]] const LastRound& last_round() const noexcept { return last_; }
 
     // The source contract: always true; a caller reads `complete`.
     bool collect(OrderSideEvidence& out) const noexcept {
         out = OrderSideEvidence{};
         ++rounds_;
+        last_ = LastRound{};
         bool open_complete = true;
         const std::size_t open = feeder_.open_orders(open_complete);
+        last_.open = open;
+        last_.feeder_complete = open_complete;
+        last_.port_valid = query_port_.is_valid();
         out.complete = open_complete && query_port_.is_valid();
         if (open == 0 || !out.complete) return true;
         if (open > max_queries_ || open > out.orders.size()) {
             out.complete = false;
+            last_.over_capacity = true;
             return true;
         }
         std::size_t answered = 0;
@@ -62,21 +78,25 @@ public:
             const std::string_view coid = record.client_order_id.view();
             if (!feeder_.may_still_fill(coid) || out.count >= out.orders.size()) return;
             ++queries_;
+            ++last_.asked;
             const QueryResult result = query_port_.call(OrderExpectation::from(record));
             if (result.outcome != QueryOutcome::Found || result.filled_qty_ticks < 0) {
                 ++unanswered_;
+                if (last_.first_unanswered_outcome < 0) last_.first_unanswered_outcome = static_cast<int>(result.outcome);
                 return;
             }
             const std::int64_t exchange_order_id = result.exchange_order_id > 0 ? result.exchange_order_id : record.exchange_order_id;
             if (!feeder_.order_side_entry(coid, exchange_order_id, result.filled_qty_ticks, record.rules_snapshot_at_submit.qty_scale,
                                           out.orders[out.count])) {
                 ++unanswered_;
+                if (last_.first_unanswered_outcome < 0) last_.first_unanswered_outcome = 100;  // no evidence line could be built from the answer
                 return;
             }
             ++out.count;
             ++answered;
         });
         // An order the feeder says may still fill and the tracker does not hold, or one that was not answered, leaves the evidence incomplete.
+        last_.answered = answered;
         if (answered != open) out.complete = false;
         return true;
     }
@@ -93,6 +113,7 @@ private:
     mutable std::uint64_t rounds_{0};
     mutable std::uint64_t queries_{0};
     mutable std::uint64_t unanswered_{0};
+    mutable LastRound last_{};
 };
 
 }  // namespace hy

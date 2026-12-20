@@ -361,6 +361,14 @@ TEST_F(OrderSideProbeTest, ItSetsWhatTheExchangeSaysTheOrderFilledNextToWhatTheL
     EXPECT_EQ(probe.rounds(), 1u);
     EXPECT_EQ(probe.queries(), 1u);
     EXPECT_EQ(probe.unanswered(), 0u);
+    const auto& round = probe.last_round();
+    EXPECT_EQ(round.open, 1u);
+    EXPECT_EQ(round.answered, 1u);
+    EXPECT_EQ(round.asked, 1u);
+    EXPECT_EQ(round.first_unanswered_outcome, -1);
+    EXPECT_TRUE(round.feeder_complete);
+    EXPECT_TRUE(round.port_valid);
+    EXPECT_FALSE(round.over_capacity);
 }
 
 TEST_F(OrderSideProbeTest, AnOrderTheExchangeDidNotAnswerMakesTheEvidenceIncomplete) {
@@ -374,6 +382,9 @@ TEST_F(OrderSideProbeTest, AnOrderTheExchangeDidNotAnswerMakesTheEvidenceIncompl
         ASSERT_TRUE(probe.source().fill(evidence));
         EXPECT_FALSE(evidence.complete) << static_cast<int>(outcome);
         EXPECT_EQ(evidence.count, 0u);
+        EXPECT_EQ(probe.last_round().open, 1u) << static_cast<int>(outcome);
+        EXPECT_EQ(probe.last_round().answered, 0u) << static_cast<int>(outcome);
+        EXPECT_EQ(probe.last_round().first_unanswered_outcome, static_cast<int>(outcome));
     }
     EXPECT_EQ(probe.unanswered(), 2u);
 }

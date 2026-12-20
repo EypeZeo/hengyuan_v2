@@ -403,7 +403,7 @@ const char* spot_ledger_rotation_outcome_name(StartupRotationOutcome outcome) no
     return "?";
 }
 
-void print_spot_ledger_reconcile_gate(const SpotLedgerReconcileGate& gate) {
+void print_spot_ledger_reconcile_gate(const SpotLedgerReconcileGate& gate, const SpotLedgerOrderSideProbe* probe = nullptr) {
     std::printf("Spot ledger reconcile gate: %s (reason=%s comparisons=%" PRIu64 " differences=%zu deferred=%" PRIu64 ")\n",
                 reconcile_gate_state_name(gate.state()), reconcile_gate_reason_name(gate.reason()), gate.comparisons(), gate.last_differences(),
                 gate.deferrals());
@@ -413,6 +413,13 @@ void print_spot_ledger_reconcile_gate(const SpotLedgerReconcileGate& gate) {
                     static_cast<int>(gate.first_kind()), gate.first_subject(), gate.first_expected(), gate.first_actual(),
                     gate.last_mismatch_fits_in_flight_fill() ? "yes" : "no", gate.in_flight_labelled_mismatches(),
                     order_side_verdict_name(gate.last_order_side_verdict()), gate.order_side_queries());
+        if (probe != nullptr) {
+            const auto& r = probe->last_round();
+            std::printf("Spot ledger order side last round: open=%zu answered=%zu asked=%zu first_unanswered_outcome=%d feeder_complete=%s port_valid=%s"
+                        " over_capacity=%s | probe rounds=%" PRIu64 " queries=%" PRIu64 " unanswered=%" PRIu64 "\n",
+                        r.open, r.answered, r.asked, r.first_unanswered_outcome, r.feeder_complete ? "yes" : "no", r.port_valid ? "yes" : "no",
+                        r.over_capacity ? "yes" : "no", probe->rounds(), probe->queries(), probe->unanswered());
+        }
     }
 }
 
@@ -1751,7 +1758,7 @@ int main(int argc, char* argv[]) {
                                               private_pipeline->holder().has_snapshot() ? &private_pipeline->holder().view() : nullptr,
                                               spot_ledger_feeder->healthy(), steady_ms, spot_ledger_feeder->bounds_source(),
                                               spot_ledger_order_side ? spot_ledger_order_side->source() : OrderSideSource{})) {
-            print_spot_ledger_reconcile_gate(spot_ledger_reconcile_gate);
+            print_spot_ledger_reconcile_gate(spot_ledger_reconcile_gate, spot_ledger_order_side ? &*spot_ledger_order_side : nullptr);
         }
         private_pipeline->reconcile_tick(reconcile_now, wall_now_ms);
         watch.poll(*private_pipeline, now_ms);
@@ -1940,7 +1947,7 @@ int main(int argc, char* argv[]) {
 
     print_private_stream_report(*private_pipeline, ws_factory, account_fetcher, kill_switch, watch, probes);
     if (spot_ledger_feeder) {
-        print_spot_ledger_reconcile_gate(spot_ledger_reconcile_gate);
+        print_spot_ledger_reconcile_gate(spot_ledger_reconcile_gate, spot_ledger_order_side ? &*spot_ledger_order_side : nullptr);
         print_spot_ledger_report(*spot_ledger_feeder, *spot_ledger_store, spot_ledger_opening_ready,
                                  private_pipeline->holder().view(), environment == StoreEnvironment::Testnet);
     }
