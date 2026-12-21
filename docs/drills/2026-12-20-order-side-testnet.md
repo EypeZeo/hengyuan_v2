@@ -112,7 +112,7 @@ Spot ledger order side last round: open=1 answered=0 asked=0 first_unanswered_ou
 | 步骤 | 做法 | 结果 |
 | --- | --- | --- |
 | 1 | 启动，安装第一份 grant，提交一笔 BUY 限价单，价格低于买一约 1500 USDT（挂单） | 订单 6870829 `accepted state=2`，交易所上是 NEW，没有成交 |
-| 2 | 用 `taskkill /F` 强制结束 harness（模拟崩溃，挂单仍在） | 交易所上订单仍是 NEW |
+| 2 | 用 `taskkill /F` 强制结束 harness（模拟崩溃，挂单仍在） | 结束进程前交易所上查到订单是 NEW |
 | 3 | 同一个 store 重启 | `Scope recovery: high_water=1 active=0 unresolved=1`；`recovered_orders=1 applied_orders=1`；`sweeps_completed=1 sweep_timeouts=0`；`barrier=Reconciled` |
 | 4 | 安装新的 grant，提交一笔越过对手价的 SELL | 订单 6871252 `accepted state=6`，已成交 15 tick；`readiness: authorized=1` |
 | 5 | 在交易所上撤销 6870829（Testnet，用测试密钥的独立脚本） | 交易所上 CANCELED |
