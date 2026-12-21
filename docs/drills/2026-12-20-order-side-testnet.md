@@ -101,4 +101,31 @@ Spot ledger order side last round: open=1 answered=0 asked=0 first_unanswered_ou
 - 仍是单个账户、单个交易对、手续费为 0，带手续费或 BNB 抵扣的路径没有验证。
 - hold 期间 gate 是否正好做一次比较有运气成分：同一次运行里 4 次 hold 只有 2 次碰上 gate 比较；没碰上的两次什么都没有发生，不算失败。
 - `LedgerBehindNoFit`、`LedgerAheadOfOrders` 等其它判定仍然只有单元测试证据。
-- 恢复订单路径（#410）在这次运行里没有被触发（没有恢复订单）。它在重启场景下的真实效果，要靠再做一次"留一笔挂单、重启"的运行来看。
+- 恢复订单路径（#410）在这次运行里没有被触发（没有恢复订单）。它在重启场景下的真实效果见下一节。
+
+## 第四次运行：留一笔挂单后重启（2026-12-21，master 567e700）
+
+目的：在真实交易所上看 #410（恢复出来的在途订单带上 symbol）的效果。第一次运行里这个场景让 barrier sweep 超时、`readiness: authorized=0`。新建 Testnet store（新的软件测试私钥），不用 hold，`HY_SPOT_LEDGER=1`。
+
+步骤与结果：
+
+| 步骤 | 做法 | 结果 |
+| --- | --- | --- |
+| 1 | 启动，安装第一份 grant，提交一笔 BUY 限价单，价格低于买一约 1500 USDT（挂单） | 订单 6870829 `accepted state=2`，交易所上是 NEW，没有成交 |
+| 2 | 用 `taskkill /F` 强制结束 harness（模拟崩溃，挂单仍在） | 结束进程前交易所上查到订单是 NEW |
+| 3 | 同一个 store 重启 | `Scope recovery: high_water=1 active=0 unresolved=1`；`recovered_orders=1 applied_orders=1`；`sweeps_completed=1 sweep_timeouts=0`；`barrier=Reconciled` |
+| 4 | 安装新的 grant，提交一笔越过对手价的 SELL | 订单 6871252 `accepted state=6`，已成交 15 tick；`readiness: authorized=1` |
+| 5 | 在交易所上撤销 6870829（Testnet，用测试密钥的独立脚本） | 交易所上 CANCELED |
+| 6 | 再次重启同一个 store（60 秒） | `Scope recovery: high_water=2 active=0 unresolved=0`；`recovered_orders=0`；`sweeps_completed=1`；`authorized=0`（这次没有下单） |
+
+- 对照第一次运行：同样是"一笔未成交挂单 + 重启"，当时 `sweeps_completed=0 sweep_timeouts=1 authorized=0`，没有任何新订单被接受；现在 sweep 正常完成，恢复订单存在时新订单能被接受并成交。
+- 步骤 5 到步骤 6 之间恢复订单从 `unresolved=1` 变为 `unresolved=0`，说明 reconcile 向交易所问到了结局（CANCELED）并落盘。这一次的运行中没有直接打印恢复订单的结局，是靠下一次启动的恢复计数推断的。
+- 账本：`trades_seen=1 posted=1`，`clean=yes healthy=yes`，BTC delta -15000，USDT delta +675409500，与交易所成交 1469211 一致；重启后账本以 `opening: recovered` 接上。
+- 结束时交易所上没有挂单；store、测试私钥与签名文件已删除。
+
+### 这次不能证明什么
+
+- 只有一个恢复订单、一个交易对、一次运行；订单在重启期间状态没有变化（始终 NEW），没有覆盖"重启期间已成交"或"重启期间部分成交"的恢复订单。
+- 恢复订单的结局是靠重启计数推断的，不是日志里的直接记录。
+- 手续费为 0，带手续费或 BNB 抵扣的路径没有验证。
+- 起步时 harness 有两次 `TlsHandshake` 失败（`could not read the account uid`），重试后正常；这是网络问题，和被验证的路径无关。
