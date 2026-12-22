@@ -32,10 +32,12 @@
 #include <hengyuan/owner_cancel_approval.hpp>
 #include <hengyuan/spot_ledger_projection.hpp>
 #include <hengyuan/spot_ledger_reconciler.hpp>
+#include <hengyuan/startup_recovery.hpp>
 #include <hengyuan/store_binding_writer.hpp>
 
 #include "binance_environment_test_hooks.hpp"
 #include "binance_private_rest_test_hooks.hpp"
+#include "reconcile_test_clock.hpp"
 #include "test_helpers/blackhole_acceptor.hpp"
 #include "test_helpers/server_time_body.hpp"
 #include "test_helpers/tls_routing_acceptor.hpp"
@@ -3353,6 +3355,224 @@ TEST_F(DurableCancelFixture, HandedOffUncertainDeleteReopensByNumericIdWithoutSe
     EXPECT_EQ(std::count_if(final_requests.begin(), final_requests.end(),
                             [](const auto& request_record) { return request_record.method == "DELETE"; }),
              1u);
+}
+
+// --- The DELETE arrives after the order is already over (cancel/fill race, injected) ---
+//
+// A real race cannot be produced on demand (docs/drills/2026-12-22-cancel-fill-race-feasibility.md), so the scripted
+// server ends the order when the DELETE arrives. The answers are the shapes Spot Testnet gave on 2026-12-22 for a DELETE
+// of an order that was already FILLED or EXPIRED: HTTP 400 {"code":-2011,"msg":"Unknown order sent."}, and then a GET by
+// orderId that reports the terminal status under the original clientOrderId.
+
+namespace {
+
+std::string testnet_shaped_order_body(std::string_view status, std::string_view executed_qty,
+                                      std::string_view cumulative_quote_qty) {
+    return std::string(R"({"symbol":"BTCUSDT","orderId":)") + std::to_string(kSpotCancelExchangeOrderId) +
+           R"(,"orderListId":-1,"clientOrderId":")" + std::string(kSpotCancelOriginalClientId) +
+           R"(","price":"50000.12000000","origQty":"0.10000000","executedQty":")" + std::string(executed_qty) +
+           R"(","cummulativeQuoteQty":")" + std::string(cumulative_quote_qty) + R"(","status":")" + std::string(status) +
+           R"(","timeInForce":"GTC","type":"LIMIT","side":"BUY","stopPrice":"0.00000000","icebergQty":"0.00000000",)" +
+           R"("time":1797948241043,"updateTime":1797948241043,"isWorking":true,"workingTime":1797948241043,)" +
+           R"("origQuoteOrderQty":"0.00000000","selfTradePreventionMode":"EXPIRE_MAKER"})";
+}
+
+hy::AuditAppendResult append_to_sink(void* sink, const AuditRecord& record, std::int64_t now_ms) noexcept {
+    return static_cast<DurableAuditSink*>(sink)->append_durable(record, now_ms);
+}
+bool sink_is_fenced(void* sink) noexcept { return static_cast<DurableAuditSink*>(sink)->fenced(); }
+
+struct CfgQueryPort {
+    BinancePrivateRestClient* client;
+    PrivateRestConfig cfg;
+};
+hy::QueryResult query_with_cfg(const OrderExpectation& expected, void* user_data) noexcept {
+    auto& port = *static_cast<CfgQueryPort*>(user_data);
+    return port.client->query_order(expected, port.cfg);
+}
+
+// What a restarted process holds between the recovery scan and the released slot.
+struct RestartedLife {
+    hy::InFlightRegistry in_flight;
+    hy::OrderTracker tracker;
+    hy::ToReconcileRing to_reconcile;
+    hy::ReconcileEventRing events;
+    hy::PositionTruth truth;
+    hy::OrderFillContext fill_context;
+};
+
+}  // namespace
+
+class CancelAfterTerminalFixture : public DurableCancelFixture {
+protected:
+    // The order is working until the DELETE arrives; from then on the exchange reports it over.
+    void run(std::string_view terminal_status, std::string_view executed_qty, std::string_view cumulative_quote_qty,
+             std::int64_t expected_net_qty_ticks) {
+        seed_working_order();
+        OwnerCancelSigningFixture signer;
+        hy::SpotRateLimitTracker limiter;
+        ASSERT_TRUE(limiter.configure(1000, 0, 1000, 0, 1000, 0));
+
+        const std::string terminal_body = testnet_shaped_order_body(terminal_status, executed_qty, cumulative_quote_qty);
+        const auto over = std::make_shared<std::atomic<bool>>(false);
+        const auto server = std::make_unique<Server>(
+            fixture_path("test_leaf_cert_testnet_host.pem"), fixture_path("test_leaf_key_testnet_host.pem"),
+            [terminal_body, over](const auto& request) {
+                if (request.method == "GET" && request.target.starts_with("/api/v3/account?")) {
+                    return Server::Reply::answer(200, durable_cancel_account_body());
+                }
+                if (request.method == "GET" && request.target.starts_with("/api/v3/order?")) {
+                    return Server::Reply::answer(200, over->load() ? terminal_body : working_order_body());
+                }
+                if (request.method == "DELETE" && request.target.starts_with("/api/v3/order?")) {
+                    over->store(true);
+                    return Server::Reply::answer(400, R"({"code":-2011,"msg":"Unknown order sent."})");
+                }
+                return Server::Reply::answer(404, "{}");
+            });
+
+        BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), &limiter);
+        use_fixtures(client);
+        hy::BinancePrivateRestClientTestHooks::publish_fresh_clock(client);
+        ASSERT_TRUE(client.set_account_scope(scope_of({"BTC", "USDT"})));
+        PrivateRestConfig cfg;
+        cfg.port = std::to_string(server->port());
+        const auto now_ms = fetch_clock_pair().system_ms();
+
+        // Life 1: the offline executor. It cannot tell from -2011 what happened, so it records no terminal state.
+        {
+            auto sink = std::make_unique<DurableAuditSink>(audit_path_, *key_ring_, 1);
+            ASSERT_EQ(sink->recovery_status(), RecoveryScanStatus::Recovered);
+            const auto authority =
+                install_owner_cancel_grant(*sink, signer, 41, now_ms + 60'000, client.clock_publisher());
+            ASSERT_NE(authority, nullptr);
+            KillSwitch kill;
+            kill.trigger();
+            AutomaticCancelRequest request{};
+            request.handle = InFlightHandle{0, 1};
+            request.client_order_id = make_btcusdt_expectation(kSpotCancelOriginalClientId).client_order_id;
+            request.exchange_order_id = kSpotCancelExchangeOrderId;
+            request.symbol_id = sink->recovered_checkpoints().front().symbol_id;
+            request.kill_revision = kill.revision();
+            request.approval_serial = 1;
+            request.subject = authority->subject();
+            std::memcpy(request.symbol, "BTCUSDT", 7);
+            request.approval_not_after_ms = now_ms + 60'000;
+
+            const auto result = client.cancel_handed_off_order(
+                std::move(sink), request, *authority, kill, make_spot_cancel_identity().cancel_client_order_id,
+                make_btcusdt_rules(), now_ms, cfg);
+            EXPECT_TRUE(result.prepared.acked());
+            EXPECT_FALSE(result.terminal.acked());
+            EXPECT_FALSE(result.not_sent.acked()) << "the DELETE crossed the transport";
+            EXPECT_EQ(result.exchange.error, PrivateRestError::HttpStatus);
+            EXPECT_EQ(result.exchange.observation.outcome, QueryOutcome::Inconclusive);
+        }
+
+        // Life 2: startup recovery and the real reconcile path, asking the exchange by orderId.
+        {
+            DurableAuditSink sink(audit_path_, *key_ring_, 1);
+            ASSERT_EQ(sink.recovery_status(), RecoveryScanStatus::Recovered);
+            ASSERT_EQ(sink.recovered_checkpoints().size(), 1u);
+            ASSERT_EQ(sink.recovered_checkpoints().front().resulting_state, OrderState::CancelRequested);
+
+            const auto life = std::make_unique<RestartedLife>();
+            const auto applied = hy::apply_recovery(
+                sink.recovered_checkpoints(), life->in_flight, life->to_reconcile, life->truth, life->fill_context,
+                [](std::uint32_t) {
+                    SymbolRules rules = make_btcusdt_rules();
+                    rules.rules_version = 1;
+                    return rules;
+                });
+            ASSERT_TRUE(applied.ok());
+            ASSERT_EQ(applied.applied, 1u);
+
+            CfgQueryPort query{&client, cfg};
+            hy::ReconcileDurablePublisher publisher(
+                hy::DurableOrderAuditPort{&append_to_sink, &sink_is_fenced, &sink});
+            const hy::ReconcilePollPolicy policy{};
+            hy::poll_once(life->tracker, life->to_reconcile, life->events, hy::QueryPort{&query_with_cfg, &query},
+                          policy, hy::test::reconcile_at_ms(0));
+            hy::drain_reconcile_events(life->in_flight, nullptr, life->events, now_ms, &life->truth,
+                                       &life->fill_context, &publisher);
+
+            EXPECT_FALSE(life->in_flight.is_in_flight(kSpotCancelOriginalClientId));
+            EXPECT_EQ(life->tracker.count(), 0u);
+            EXPECT_EQ(life->truth.net_qty_ticks(1), expected_net_qty_ticks);
+            EXPECT_EQ(publisher.acked_frames(), 1u);
+            EXPECT_EQ(publisher.failed_appends(), 0u);
+        }
+
+        // Life 3: nothing is left to recover or to cancel.
+        {
+            DurableAuditSink sink(audit_path_, *key_ring_, 1);
+            EXPECT_EQ(sink.recovery_status(), RecoveryScanStatus::Clean);
+            EXPECT_TRUE(sink.recovered_checkpoints().empty());
+            const auto before = server->request_count();
+            const auto retry = client.cancel_recovered_testnet_order(
+                sink, kSpotCancelOriginalClientId, make_spot_cancel_identity().cancel_client_order_id,
+                make_btcusdt_rules(), now_ms + 1'000, cfg);
+            EXPECT_FALSE(retry.prepared.acked());
+            EXPECT_EQ(server->request_count(), before);
+        }
+
+        const auto requests = server->requests();
+        ASSERT_EQ(requests.size(), 4u) << "account, working order, DELETE, order by id";
+        EXPECT_EQ(requests[2].method, "DELETE");
+        EXPECT_EQ(requests[3].method, "GET");
+        EXPECT_NE(requests[3].target.find("orderId=12345"), std::string::npos);
+    }
+};
+
+TEST_F(CancelAfterTerminalFixture, DeleteAfterFullFillResolvesToFilledOnRestartAndCountsTheFillOnce) {
+    run("FILLED", "0.10000000", "5000.01200000", 100'000);
+}
+
+TEST_F(CancelAfterTerminalFixture, DeleteAfterExpiryResolvesToExpiredOnRestartWithNoPosition) {
+    run("EXPIRED", "0.00000000", "0.00000000", 0);
+}
+
+TEST_F(DurableCancelFixture, PartialFillBetweenReadAndDeleteIsRecordedWithTheCancel) {
+    seed_working_order();
+    hy::SpotRateLimitTracker limiter;
+    ASSERT_TRUE(limiter.configure(1000, 0, 1000, 0, 1000, 0));
+    const auto server = std::make_unique<Server>(
+        fixture_path("test_leaf_cert_testnet_host.pem"), fixture_path("test_leaf_key_testnet_host.pem"),
+        [](const auto& request) {
+            if (request.method == "GET" && request.target.starts_with("/api/v3/account?")) {
+                return Server::Reply::answer(200, durable_cancel_account_body());
+            }
+            if (request.method == "GET" && request.target.starts_with("/api/v3/order?")) {
+                return Server::Reply::answer(200, working_order_body());
+            }
+            if (request.method == "DELETE" && request.target.starts_with("/api/v3/order?")) {
+                return Server::Reply::answer(200, make_spot_cancel_response("0.050000", "2500.00600000"));
+            }
+            return Server::Reply::answer(404, "{}");
+        });
+
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), &limiter);
+    use_fixtures(client);
+    hy::BinancePrivateRestClientTestHooks::publish_fresh_clock(client);
+    ASSERT_TRUE(client.set_account_scope(scope_of({"BTC", "USDT"})));
+    PrivateRestConfig cfg;
+    cfg.port = std::to_string(server->port());
+
+    {
+        DurableAuditSink sink(audit_path_, *key_ring_, 1);
+        ASSERT_EQ(sink.recovery_status(), RecoveryScanStatus::Recovered);
+        const auto result = client.cancel_recovered_testnet_order(
+            sink, kSpotCancelOriginalClientId, make_spot_cancel_identity().cancel_client_order_id,
+            make_btcusdt_rules(), 2000, cfg);
+        EXPECT_TRUE(result.prepared.acked());
+        EXPECT_TRUE(result.terminal.acked());
+        EXPECT_EQ(result.exchange.observation.confirmed_state, OrderState::Cancelled);
+        EXPECT_EQ(result.exchange.observation.filled_qty_ticks, 50'000);
+        EXPECT_EQ(result.exchange.observation.avg_fill_price_ticks, 5'000'012);
+    }
+    const DurableAuditSink recovered(audit_path_, *key_ring_, 1);
+    EXPECT_EQ(recovered.recovery_status(), RecoveryScanStatus::Clean);
+    EXPECT_TRUE(recovered.recovered_checkpoints().empty());
 }
 
 // --- query_order() rate-limit gate (Batch H, H1) ---
