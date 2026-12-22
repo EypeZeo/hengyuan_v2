@@ -32,3 +32,34 @@
 1. 换一个盘口薄的 Testnet 交易对：线束固定为 BTCUSDT 单标的，改动属于设计变更。
 2. 在原生层加一个故障注入点，在 DELETE 前后让测试服务端把订单改成成交状态：覆盖的是本地收敛逻辑，不是真实交易所的响应样子，离线测试里已有近似覆盖。
 3. 等盘口出现多格价差时按需重试，成本低，但不能保证出现。
+
+## 后续（同日）：取到交易所响应样本，并补注入测试
+
+Owner 选了第 2 条。原记录说注入覆盖不了真实响应样子，这一点改用另一种方式补上：不抢竞态，直接对一笔已经结束的订单发 DELETE。
+
+### Testnet 样本
+
+| 订单 | 下单结果 | 随后 DELETE | 再按 `orderId` 查 |
+| --- | --- | --- | --- |
+| ETHUSDT 4713241（买 0.004） | `FILLED` | `400 {"code":-2011,"msg":"Unknown order sent."}` | `FILLED`，原 `clientOrderId`，`orderListId:-1` |
+| BTCUSDT 7182145、7182162 | `EXPIRED`（`expiryReason: EXECUTION_RULE_PRICE_RANGE_EXCEEDED`） | 同上 `-2011` | `EXPIRED`，成交量 0 |
+
+- BTCUSDT 当时的参考价是 25282.62，价格区间规则是 ±15%，而盘口在 29736 / 29819，落在区间外，所以吃单一律 `EXPIRED`。在这种时段用 BTCUSDT 做成交类演练会失败。
+- 取样后两个交易对都没有挂单。账户的测试资产多了 0.004 ETH。
+
+### 注入测试（`native/tests/test_binance_private_rest.cpp`）
+
+测试服务端在 DELETE 到达时把订单改成已结束，其余走真实代码（撤单执行器、启动恢复、对账查询、持久日志）。生产代码没有改。
+
+- `DeleteAfterFullFillResolvesToFilledOnRestartAndCountsTheFillOnce`：执行器收到 `-2011` 后不记终态；重启后按 `orderId` 查到 `FILLED`，释放槽位，成交量只记一次；第三次启动没有待恢复订单，也不再发 DELETE。
+- `DeleteAfterExpiryResolvesToExpiredOnRestartWithNoPosition`：同上，终态为 `EXPIRED`，持仓为 0。
+- `PartialFillBetweenReadAndDeleteIsRecordedWithTheCancel`：读到工作单之后、DELETE 之前发生部分成交，撤单返回带成交量的 `CANCELED`，日志收口。
+
+去掉 `CancelRequested` 到 `Filled` / `Expired` 的合法查询转移后，前两个测试失败。
+
+### 仍不能证明什么
+
+- 交易所端 DELETE 与撮合同时到达的情形。
+- 部分成交后撤单的响应样子没有从 Testnet 取到，测试用的是构造的响应。
+- 线束（`--cancel-only` 之后重启）没有在 Testnet 上按这条路径跑过。
+
