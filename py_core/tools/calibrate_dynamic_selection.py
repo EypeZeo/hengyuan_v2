@@ -176,7 +176,7 @@ def calibrate_scenario(
 def run_calibration(*, smoke: bool = False, lagged_signs: bool = False) -> dict:
     repetitions, randomizations = (12, 19) if smoke else (REPETITIONS, RANDOMIZATIONS)
     seed = LAGGED_SEED if lagged_signs else SEED
-    scenarios: tuple[Scenario, ...] | tuple[LaggedScenario, ...] = LAGGED_SCENARIOS if lagged_signs else SCENARIOS
+    scenarios: tuple[Scenario | LaggedScenario, ...] = LAGGED_SCENARIOS if lagged_signs else SCENARIOS
     seeds = np.random.SeedSequence(seed).spawn(len(scenarios))
     rows = [
         calibrate_scenario(scenario, repetitions, randomizations, scenario_seed)
