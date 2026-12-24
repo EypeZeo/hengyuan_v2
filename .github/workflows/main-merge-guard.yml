@@ -117,10 +117,97 @@ jobs:
 
             core.setOutput("pr_number", String(mergedPr.number));
 
+            // Must stay in sync with the `master-gate` ruleset (docs/REQUIRED_CHECKS_RUNBOOK.md §2 & §8).
+            // Binding each required check to its expected GitHub App integration_id prevents spoofing.
+            const REQUIRED_CHECKS = [
+              { name: "native: gate", appId: 15368, allowed: ["success"] },
+              { name: "spec: gate", appId: 15368, allowed: ["success"] },
+              { name: "recorder: gate", appId: 15368, allowed: ["success"] },
+              { name: "py_core: gate", appId: 15368, allowed: ["success"] },
+              { name: "Analyze (actions)", appId: 15368, allowed: ["success"] },
+              { name: "Analyze (c-cpp)", appId: 15368, allowed: ["success"] },
+              { name: "Analyze (javascript-typescript)", appId: 15368, allowed: ["success"] },
+              { name: "Analyze (python)", appId: 15368, allowed: ["success"] },
+              { name: "CodeQL", appId: 57789, allowed: ["success", "neutral"] },
+            ];
+            const PASSING_CONCLUSIONS = new Set(["success", "skipped", "neutral"]);
+
+            const evaluatePendingRollup = async (headSha) => {
+              if (!headSha) {
+                return { outcome: "pending", details: "missing-pr-head-sha" };
+              }
+              const checkRuns = await github.paginate(
+                github.rest.checks.listForRef,
+                { owner, repo, ref: headSha, per_page: 100 },
+              );
+              const { data: combinedStatus } = await github.rest.repos.getCombinedStatusForRef({
+                owner,
+                repo,
+                ref: headSha,
+              });
+
+              const latestByAppAndName = new Map();
+              for (const run of checkRuns) {
+                const key = `${run.app?.id ?? 0}::${run.name}`;
+                const prev = latestByAppAndName.get(key);
+                if (!prev || run.id > prev.id) {
+                  latestByAppAndName.set(key, run);
+                }
+              }
+
+              const failedRuns = [];
+              const pendingRuns = [];
+              for (const run of latestByAppAndName.values()) {
+                if (run.status !== "completed") {
+                  pendingRuns.push(`${run.name}(${run.status})`);
+                } else if (!PASSING_CONCLUSIONS.has(run.conclusion)) {
+                  failedRuns.push(`${run.name}(${run.conclusion})`);
+                }
+              }
+
+              const failedStatuses = (combinedStatus.statuses ?? [])
+                .filter((s) => s.state === "failure" || s.state === "error")
+                .map((s) => `${s.context}(${s.state})`);
+
+              if (failedRuns.length > 0 || failedStatuses.length > 0) {
+                const allFailed = [...failedRuns, ...failedStatuses];
+                return {
+                  outcome: "failed",
+                  details: `checks-failed:[${allFailed.join(", ")}]`,
+                };
+              }
+
+              const unmetRequired = [];
+              for (const req of REQUIRED_CHECKS) {
+                const run = latestByAppAndName.get(`${req.appId}::${req.name}`);
+                if (!run) {
+                  unmetRequired.push(`${req.name}(missing)`);
+                } else if (run.status !== "completed") {
+                  unmetRequired.push(`${req.name}(${run.status})`);
+                } else if (!req.allowed.includes(run.conclusion)) {
+                  unmetRequired.push(`${req.name}(${run.conclusion})`);
+                }
+              }
+
+              if (unmetRequired.length === 0) {
+                const advisoryList = pendingRuns.length > 0 ? pendingRuns.join(", ") : "none";
+                return {
+                  outcome: "required_ok",
+                  details: `required=${REQUIRED_CHECKS.length}/${REQUIRED_CHECKS.length} passed; advisory_pending=[${advisoryList}]`,
+                };
+              }
+
+              return {
+                outcome: "pending",
+                details: `required_unmet=[${unmetRequired.join(", ")}]; pending=[${pendingRuns.join(", ")}]`,
+              };
+            };
+
             const query = `
               query($owner: String!, $repo: String!, $number: Int!) {
                 repository(owner: $owner, name: $repo) {
                   pullRequest(number: $number) {
+                    headRefOid
                     statusCheckRollup {
                       state
                     }
@@ -134,6 +221,7 @@ jobs:
 
             for (let attempt = 1; attempt <= 15; attempt += 1) {
               let rollupIsNull = false;
+              let headSha = mergedPr.head?.sha ?? null;
               try {
                 const result = await github.graphql(query, {
                   owner,
@@ -141,7 +229,9 @@ jobs:
                   number: mergedPr.number,
                 });
 
-                const rollup = result.repository.pullRequest.statusCheckRollup;
+                const prNode = result.repository.pullRequest;
+                headSha = prNode.headRefOid ?? headSha;
+                const rollup = prNode.statusCheckRollup;
                 // `statusCheckRollup` itself is null when the commit has zero
                 // associated check runs/statuses — this is the expected,
                 // intentional state for a PR whose changed paths didn't match
@@ -174,9 +264,32 @@ jobs:
                 return;
               }
 
-              if ((finalState === "PENDING" || finalState === "EXPECTED") && attempt < 15) {
-                await sleep(20000);
-                continue;
+              if (finalState === "PENDING" || finalState === "EXPECTED") {
+                try {
+                  const pendingEval = await evaluatePendingRollup(headSha);
+                  core.info(`Attempt ${attempt}: pending-eval=${pendingEval.outcome} (${pendingEval.details})`);
+                  if (pendingEval.outcome === "required_ok") {
+                    core.setOutput("mode", "ok");
+                    core.setOutput("reason", "pr_required_checks_success_advisory_pending");
+                    core.setOutput("state", "PENDING_ADVISORY_ONLY");
+                    core.setOutput("details", pendingEval.details);
+                    return;
+                  }
+                  if (pendingEval.outcome === "failed") {
+                    finalState = "FAILURE";
+                    detailSummary = pendingEval.details;
+                    break;
+                  }
+                  detailSummary = `rollup-state:${finalState}; ${pendingEval.details}`;
+                } catch (error) {
+                  detailSummary = `rollup-state:${finalState}; check-runs-error: ${error.message}`;
+                  core.info(detailSummary);
+                }
+
+                if (attempt < 15) {
+                  await sleep(20000);
+                  continue;
+                }
               }
 
               break;

@@ -260,20 +260,23 @@ struct DrainPin {
     const char* barrier_arg;    // the exact text of the seventh argument; "" for a call that passes none
     const char* late_fill_arg;  // the exact text of the eighth argument (D5 slice R4); "" for a call that passes none
     const char* durable_arg;    // the exact text of the ninth argument (private-stream migration M4); "" for a call that passes none
+    const char* tap_arg;        // the exact text of the tenth argument (LEDGER-01, optional by design: unset is the drain as before); "" for none
     const char* why;
 };
 
+constexpr std::size_t kTapArgCount = 10;
 constexpr std::size_t kDurableArgCount = 9;
 constexpr std::size_t kLateFillArgCount = 8;
 constexpr std::size_t kBarrierArgCount = 7;
 
 // Every production call of drain_user_data_events(), and what kind it is.
 const DrainPin kUserDataDrains[] = {
-    {"include/hengyuan/live_submit_orchestrator.hpp", 1, kDurableArgCount, "ctx.readiness != nullptr ? &ctx.readiness->barrier() : nullptr",
-     "ctx.late_fill", "ctx.user_data_durable",
+    {"include/hengyuan/live_submit_orchestrator.hpp", 1, kTapArgCount, "ctx.readiness != nullptr ? &ctx.readiness->barrier() : nullptr",
+     "ctx.late_fill", "ctx.user_data_durable", "ctx.user_data_tap",
      "orchestrate_submit(): the barrier of the readiness Gate 2b consults (no readiness: no barrier, and Gate 2b refuses anyway), the late-fill "
      "alarm of the context (unset: the drain ignores a report about a written-off order, as before R4), and the durable publisher of the context "
-     "(unset: the memory-first drain, acceptable only where no durable sink exists; a process that has one wires it -- M4)"},
+     "(unset: the memory-first drain, acceptable only where no durable sink exists; a process that has one wires it -- M4), and the optional "
+     "accounting tap of the context (unset: nothing observes the reports; LEDGER-01)"},
 };
 
 }  // namespace
@@ -426,9 +429,10 @@ TEST(SubmitReadinessGuard, SyntheticReadinessIsUsedOnlyByTheListedDrillsAndHarne
 TEST(SubmitReadinessGuard, TheTokenHasOneMintSiteAndOneFriend) {
     const SourceFile* header = find_source("include/hengyuan/submit_readiness.hpp");
     ASSERT_NE(header, nullptr);
-    const std::size_t evaluator = header->code.find("ReadinessResult evaluate(std::int64_t now_ms) noexcept");
+    const std::size_t evaluator = header->code.find(
+        "ReadinessResult evaluate(std::int64_t now_ms, std::optional<TradeScopeEpoch> scope_epoch) noexcept");
     const std::size_t mint = header->code.find(
-        "SubmitReadyToken(feed.generation, now_ms, epoch, barrier_.epoch(), kill_switch_.revision(), this)");
+        "SubmitReadyToken(feed.generation, now_ms, epoch, barrier_.epoch(), *kill_revision, scope_epoch, this)");
     const std::size_t claim_api = header->code.find("public:", evaluator);
     ASSERT_NE(evaluator, std::string::npos);
     ASSERT_NE(mint, std::string::npos);
@@ -436,17 +440,17 @@ TEST(SubmitReadinessGuard, TheTokenHasOneMintSiteAndOneFriend) {
     EXPECT_LT(evaluator, mint) << "the evaluator is the one token issuer";
     EXPECT_LT(mint, claim_api) << "authorize() and claim() share this evaluator rather than minting separately";
     EXPECT_EQ(count_substring(header->code,
-                              "SubmitReadyToken(feed.generation, now_ms, epoch, barrier_.epoch(), kill_switch_.revision(), this)"),
+                              "SubmitReadyToken(feed.generation, now_ms, epoch, barrier_.epoch(), *kill_revision, scope_epoch, this)"),
               1u);
-    // The private token constructor now binds stream generation, issue time, authority epoch, barrier epoch, kill revision and issuer.
+    // The private token constructor binds stream generation, issue time, authority epoch, barrier epoch, kill revision, scope and issuer.
     std::size_t two_argument_constructions = 0;
-    std::size_t six_argument_constructions = 0;
+    std::size_t seven_argument_constructions = 0;
     for (const std::vector<std::string>& args : call_args(header->code, "SubmitReadyToken")) {
         if (args.size() == 2) ++two_argument_constructions;
-        if (args.size() == 6) ++six_argument_constructions;
+        if (args.size() == 7) ++seven_argument_constructions;
     }
     EXPECT_EQ(two_argument_constructions, 0u);
-    EXPECT_EQ(six_argument_constructions, 1u);
+    EXPECT_EQ(seven_argument_constructions, 1u);
     EXPECT_EQ(count_substring(header->code, "SubmitReadyToken{"), 0u);
     EXPECT_EQ(count_substring(header->code, "friend"), 1u);
     EXPECT_EQ(count_substring(header->code, "friend class SubmitReadiness;"), 1u) << "the one friend is the issuer";
@@ -458,6 +462,31 @@ TEST(SubmitReadinessGuard, TheTokenHasOneMintSiteAndOneFriend) {
         EXPECT_EQ(count_substring(f.code, "friend class SubmitReadyToken"), 0u) << f.rel;
         EXPECT_EQ(count_substring(f.code, "SubmitReadyToken{"), 0u) << f.rel << " brace-constructs a SubmitReadyToken";
     }
+}
+
+TEST(SubmitReadinessGuard, TheScopedTradeEpochFlowsFromContextThroughTheFinalClaim) {
+    const SourceFile* orchestrator = find_source("include/hengyuan/live_submit_orchestrator.hpp");
+    const SourceFile* readiness = find_source("include/hengyuan/submit_readiness.hpp");
+    ASSERT_NE(orchestrator, nullptr);
+    ASSERT_NE(readiness, nullptr);
+
+    const std::vector<std::vector<std::string>> authorizations{{"ctx.now_ms", "authorized_scope_epoch"}};
+    EXPECT_EQ(call_args(orchestrator->code, "ctx.readiness->authorize"), authorizations);
+
+    const std::vector<std::vector<std::string>> evaluations{
+        {"now_ms", "scope_epoch"},
+        {"now_ms", "token.scope_epoch_"},
+    };
+    EXPECT_EQ(call_args(readiness->code, "evaluate"), evaluations);
+
+    const std::vector<std::vector<std::string>> claims{{
+        "token.kill_revision_",
+        "[&]() noexcept { return guard() && authority().claim(token.epoch_); }",
+        "token.scope_epoch_",
+    }};
+    EXPECT_EQ(call_args(readiness->code, "kill_switch_.claim_normal"), claims);
+    EXPECT_EQ(call_args(orchestrator->code, "scope->permits_claim"),
+              (std::vector<std::vector<std::string>>{{"scope_serial"}}));
 }
 
 // --- the user-data drain is wired to the barrier where there is one ---------------------------------------------------------------------------
@@ -496,6 +525,10 @@ TEST(SubmitReadinessGuard, EveryProductionUserDataDrainIsPinnedWithItsBarrierArg
                 problems.push_back(f.rel + ": the eighth argument is `" + args[kLateFillArgCount - 1] + "`, expected `" + pin->late_fill_arg +
                                    "` -- anything else (an explicit nullptr above all) is a drain with no late-fill alarm in disguise");
             }
+            if (pin->args >= kTapArgCount && args[kTapArgCount - 1] != pin->tap_arg) {
+                problems.push_back(f.rel + ": the tenth argument is `" + args[kTapArgCount - 1] + "`, expected `" + pin->tap_arg +
+                                   "` -- the accounting tap must come from the context, never a literal");
+            }
             if (pin->args >= kDurableArgCount && args[kDurableArgCount - 1] != pin->durable_arg) {
                 problems.push_back(f.rel + ": the ninth argument is `" + args[kDurableArgCount - 1] + "`, expected `" + pin->durable_arg +
                                    "` -- anything else (an explicit nullptr above all) is a memory-first drain in disguise: a report would reach "
@@ -518,9 +551,10 @@ TEST(SubmitReadinessGuard, EveryProductionUserDataDrainIsPinnedWithItsBarrierArg
 // and needs a conversation, not a row.
 namespace {
 
-// A row of kUserDataDrains is complete when its call passes all nine arguments and the row names the barrier, the late-fill alarm and the durable publisher.
+// A row of kUserDataDrains is complete when its call passes at least the nine arguments of the safety set and the row names the barrier, the late-fill alarm and
+// the durable publisher. (The tenth, the accounting tap, is optional by design and pinned separately.)
 bool drain_row_is_complete(const DrainPin& p) {
-    return p.args == kDurableArgCount && !std::string_view(p.barrier_arg).empty() && !std::string_view(p.late_fill_arg).empty() &&
+    return p.args >= kDurableArgCount && !std::string_view(p.barrier_arg).empty() && !std::string_view(p.late_fill_arg).empty() &&
            !std::string_view(p.durable_arg).empty();
 }
 
@@ -538,12 +572,12 @@ TEST(SubmitReadinessGuard, NoUserDataDrainWithoutABarrierAnAlarmAndADurablePubli
 
 TEST(SubmitReadinessGuard, ARowThatLeavesOutAnArgumentIsNotComplete) {
     // The negative control of the test above: rows with known answers.
-    EXPECT_TRUE(drain_row_is_complete({"f", 1, kDurableArgCount, "b", "l", "d", "why"}));
-    EXPECT_FALSE(drain_row_is_complete({"f", 1, kLateFillArgCount, "b", "l", "d", "why"})) << "eight arguments: no durable publisher in the call";
-    EXPECT_FALSE(drain_row_is_complete({"f", 1, kBarrierArgCount, "b", "", "", "why"})) << "seven arguments: no alarm and no publisher in the call";
-    EXPECT_FALSE(drain_row_is_complete({"f", 1, kDurableArgCount, "", "l", "d", "why"})) << "the row names no barrier";
-    EXPECT_FALSE(drain_row_is_complete({"f", 1, kDurableArgCount, "b", "", "d", "why"})) << "the row names no alarm";
-    EXPECT_FALSE(drain_row_is_complete({"f", 1, kDurableArgCount, "b", "l", "", "why"})) << "the row names no publisher";
+    EXPECT_TRUE(drain_row_is_complete({"f", 1, kDurableArgCount, "b", "l", "d", "", "why"}));
+    EXPECT_FALSE(drain_row_is_complete({"f", 1, kLateFillArgCount, "b", "l", "d", "", "why"})) << "eight arguments: no durable publisher in the call";
+    EXPECT_FALSE(drain_row_is_complete({"f", 1, kBarrierArgCount, "b", "", "", "", "why"})) << "seven arguments: no alarm and no publisher in the call";
+    EXPECT_FALSE(drain_row_is_complete({"f", 1, kDurableArgCount, "", "l", "d", "", "why"})) << "the row names no barrier";
+    EXPECT_FALSE(drain_row_is_complete({"f", 1, kDurableArgCount, "b", "", "d", "", "why"})) << "the row names no alarm";
+    EXPECT_FALSE(drain_row_is_complete({"f", 1, kDurableArgCount, "b", "l", "", "", "why"})) << "the row names no publisher";
 }
 
 TEST(SubmitReadinessGuard, TheOrchestratorOrdersGate2bAfterTheKillSwitchAndBeforeTheEvidence) {
@@ -714,14 +748,38 @@ TEST(SubmitReadinessGuard, ThePreflightHarnessCanOnlyHandItsOrderFillTheMockPort
     for (const char* forbidden : {"poll_once(", "drain_hot_inputs(", "drain_reconcile_events(", "drain_user_data_events(", "supervisor().poll(", "ws_supervisor"}) {
         EXPECT_EQ(count_substring(f->code, forbidden), 0u) << "the preflight harness must not call " << forbidden << " itself";
     }
-    EXPECT_EQ(count_substring(f->code, "reconcile_tick("), 1u) << "the one loop calls the reconcile half once per cycle";
-    EXPECT_EQ(count_substring(f->code, "hot_tick("), 2u) << "...the hot half once per cycle, and once more after the sessions are gone";
+    EXPECT_EQ(count_substring(f->code, "reconcile_tick("), 3u) << "each mode calls the reconcile half once per cycle";
+    EXPECT_EQ(count_substring(f->code, "hot_tick("), 5u) << "one call per mode and two shutdown drains";
+    const auto claim = f->code.find("request = pipeline->take_automatic_cancel()");
+    const auto shutdown = f->code.find("pipeline->supervisor().shutdown()", claim);
+    const auto join = f->code.find("io_thread.join()", shutdown);
+    const auto dispose = f->code.find("pipeline.reset()", join);
+    const auto handoff = f->code.find("client.cancel_handed_off_order(std::move(sink)", dispose);
+    ASSERT_NE(handoff, std::string::npos);
+    EXPECT_LT(claim, shutdown);
+    EXPECT_LT(shutdown, join);
+    EXPECT_LT(join, dispose);
+    EXPECT_LT(dispose, handoff);
 
     // The negative controls of this check, on text with known answers.
     const auto stripped = [](const char* t) { return code_only(t); };
     EXPECT_EQ(member_assignments(stripped("env.submit_port = {mock, nullptr, version};"), "submit_port"), (Rhs{"{mock, nullptr, version}"}));
     EXPECT_EQ(member_assignments(stripped("ctx.submit_port = real_port;"), "submit_port"), (Rhs{"real_port"})) << "a real port assigned anywhere is visible";
     EXPECT_EQ(count_substring(stripped("// ctx.confirmation.confirmed = true;\n"), "ctx.confirmation"), 0u) << "prose";
+}
+
+TEST(SubmitReadinessGuard, AccountPolicyPersistenceUsesFreshExchangeUtcNotProcessUptime) {
+    const SourceFile* f = find_source("src/live_submit_preflight_harness.cpp");
+    ASSERT_NE(f, nullptr);
+    const auto changed = f->code.find("if (!risk.policy() || *risk.policy() != requested) {");
+    ASSERT_NE(changed, std::string::npos);
+    const auto time = f->code.find("account_policy_clock = issue_clock_ready_token(client.clock_publisher(), fetch_clock_pair())", changed);
+    ASSERT_NE(time, std::string::npos);
+    const auto refusal = f->code.find("if (!account_policy_clock || account_policy_clock->server_ms() <= 0)", time);
+    ASSERT_NE(refusal, std::string::npos);
+    EXPECT_NE(f->code.find("append_account_risk_policy(*account_policy, 0, account_policy_clock->server_ms())", refusal),
+              std::string::npos);
+    EXPECT_EQ(count_substring(f->code, "append_account_risk_policy("), 1u);
 }
 
 TEST(SubmitReadinessGuard, PreflightAndPrivatePipelineShareOneSubmitAuthority) {
@@ -745,10 +803,10 @@ TEST(SubmitReadinessGuard, PreparedAckAndFinalClaimPrecedeTheOnlySubmitCall) {
     const SourceFile* orchestrator = find_source("include/hengyuan/live_submit_orchestrator.hpp");
     ASSERT_NE(orchestrator, nullptr);
     const std::string& code = orchestrator->code;
-    const std::size_t prepared = code.find("ar.event_type = AuditEventType::OrderSubmitPrepared;");
-    const std::size_t prepared_ack = code.find("if (!detail::append_order_frame(ctx, ar))", prepared);
+    const std::size_t prepared = code.find("prepared.event_type = AuditEventType::OrderSubmitPrepared;");
+    const std::size_t prepared_ack = code.find("if (!detail::append_order_frame(ctx, prepared))", prepared);
     const std::size_t transition = code.find("result.order.transition_to(OrderState::Submitting);", prepared_ack);
-    const std::size_t claim = code.find("ctx.readiness->claim(*ready_token, authorization_wall_ms, final_check)", transition);
+    const std::size_t claim = code.find("ctx.readiness->claim(*ready_token, authorization_wall_ms, final_check, at_claim)", transition);
     const std::size_t refusal = code.find("if (final_refusal)", claim);
     const std::size_t submitted_audit = code.find("ar.event_type = AuditEventType::OrderSubmitted;", refusal);
     const std::size_t submit = code.find("ctx.submit_port.call(", submitted_audit);
@@ -763,6 +821,9 @@ TEST(SubmitReadinessGuard, PreparedAckAndFinalClaimPrecedeTheOnlySubmitCall) {
     EXPECT_LT(prepared, prepared_ack);
     EXPECT_LT(prepared_ack, transition);
     EXPECT_LT(transition, claim);
+    const auto final_account_check = code.find("scope->permits_account_claim(account_policy_version, prepared.timestamp_ms)", transition);
+    ASSERT_NE(final_account_check, std::string::npos);
+    EXPECT_LT(final_account_check, claim);
     EXPECT_LT(claim, refusal);
     EXPECT_LT(refusal, submitted_audit);
     EXPECT_LT(submitted_audit, submit);

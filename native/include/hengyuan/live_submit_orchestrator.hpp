@@ -46,6 +46,7 @@
 #include <hengyuan/spot_rate_limit_budget.hpp>
 #include <hengyuan/submit_readiness.hpp>
 #include <hengyuan/sweep_pump.hpp>
+#include <hengyuan/trade_scope_execution.hpp>
 #include <hengyuan/transport_policy.hpp>
 
 #include <chrono>
@@ -283,6 +284,10 @@ enum class OrchestratorGate : std::uint8_t {
     FinalAuthorizationRefused = 24,
     InFlightCapacityExceeded = 25,
     IntentOrphanBudgetExceeded = 26,
+    TradeScopeNotAuthorized = 27,
+    TradeScopeBudgetExhausted = 28,
+    AccountPeriodNotAuthorized = 29,
+    RestrictedExitNotAuthorized = 30,
 };
 
 struct OrchestratorResult {
@@ -370,6 +375,10 @@ struct OrchestratorContext {
     // as durable_audit and reconcile_durable: one order's frames must not be split across two logs.
     UserDataDurablePublisher* user_data_durable{nullptr};
 
+    // LEDGER-01: an optional, non-owning per-report observer (the spot ledger feeder). Unset, the drain behaves exactly as before. It runs on the draining
+    // thread before any filter, so what it does is on this thread's latency; it must outlive every call.
+    const UserDataFillTap* user_data_tap{nullptr};
+
     // D5 slice R4 (late_fill_alarm.hpp): the alarm for an execution report about an order an operator wrote off, built from the recovered store's
     // recovered_operator_resolved() list. Nullable, and unset means the drain above ignores such a report as it always did -- so a process that
     // recovered a non-empty list must wire it (nothing does yet: no process runs the live drain loop, M5; test_submit_readiness_guard.cpp pins
@@ -382,6 +391,14 @@ struct OrchestratorContext {
     // owns the ReconnectBarrier, whose state spans calls). The same barrier filters the user-data events drained above: once Reconciled(G), an event of
     // an older generation is dropped. test_submit_readiness_guard.cpp pins that every OrchestratorContext built under include/ and src/ sets it.
     SubmitReadiness* readiness{nullptr};
+
+    // Scope mode requires the current grant from the pipeline's execution owner.
+    std::optional<TradeScopeEpoch> trade_scope_epoch{};
+    TradeScopeExecution* trade_scope{nullptr};
+    bool trade_scope_required{false};
+    bool restricted_exit{false};
+    std::int64_t scope_reference_price_ticks{0};
+    std::int64_t order_wall_ms{0};
 
     // Private-stream migration M3b (sweep_pump.hpp): the hot thread's side of the barrier sweep. Nullable like the fields around it: unset means
     // orchestrate_submit() does not move the sweep, and the barrier completes only if somebody else drives it (the synthetic readiness scripts the
@@ -440,6 +457,19 @@ struct OrchestratorContext {
 
 namespace detail {
 
+[[nodiscard]] inline bool exit_orders_known(const OrchestratorContext& ctx, std::string_view submitting = {}) noexcept {
+    if (!ctx.in_flight || !ctx.fill_context) return false;
+    bool known = true;
+    ctx.in_flight->visit_active([&](InFlightHandle, std::string_view id) noexcept {
+        if (id == submitting) return true;
+        const auto* entry = ctx.fill_context->find(id);
+        known = entry && entry->exchange_order_id > 0 &&
+                (entry->shadow.state == OrderState::Accepted || entry->shadow.state == OrderState::PartialFill);
+        return known;
+    });
+    return known;
+}
+
 // The ONE place this file appends a frame of an order's life to the durable log (private-stream migration M4): the append and -- only after its ACK --
 // the shadow of the order it belongs to (OrderFillContext::durable_acked()). What the planner of a LATER frame for the same order (order_durable_path.hpp,
 // used by the WebSocket and the reconcile publishers) judges legality against has to be what the log holds, so a frame that does not go through here is a
@@ -449,9 +479,12 @@ namespace detail {
 // shadow at Intent, which is what that frame says.
 [[nodiscard]] inline bool append_order_frame(OrchestratorContext& ctx, const AuditRecord& ar) noexcept {
     if (!ctx.durable_audit.is_valid()) [[unlikely]] return false;
-    if (!ctx.durable_audit.append_durable(ar, ctx.now_ms).acked()) [[unlikely]] return false;
+    const auto time = account_risk_audit::is_account_prepared(ar.event_type)
+                          ? ar.timestamp_ms : (ctx.order_wall_ms > 0 ? ctx.order_wall_ms : ctx.now_ms);
+    if (!ctx.durable_audit.append_durable(ar, time).acked()) [[unlikely]] return false;
     if (ctx.fill_context != nullptr) {
-        ctx.fill_context->durable_acked(std::string_view(ar.client_order_id), ar.resulting_state, ar.filled_qty_ticks);
+        ctx.fill_context->durable_acked(std::string_view(ar.client_order_id), ar.resulting_state, ar.filled_qty_ticks,
+                                        ar.exchange_order_id);
     }
     return true;
 }
@@ -463,8 +496,9 @@ namespace detail {
                                                            never_sent::Reason reason, OrderRecord& order) noexcept {
     auto target = never_sent::class_a_target_of(intent);
     target.state = order.state;
+    const auto time = ctx.order_wall_ms > 0 ? ctx.order_wall_ms : ctx.now_ms;
     const ClosureAppendResult r = ctx.durable_audit.append_never_sent(
-        target, never_sent::class_a_closure_of(intent, reason, ctx.now_ms), ctx.now_ms);
+        target, never_sent::class_a_closure_of(intent, reason, time), time);
     if (r.status == ClosureAppendStatus::Appended || r.status == ClosureAppendStatus::Failed) {
         ctx.recently_closed.remember(std::string_view(intent.client_order_id));
     }
@@ -526,7 +560,7 @@ inline void drain_hot_inputs(OrchestratorContext& ctx) noexcept {
         drain_user_data_events(*ctx.in_flight, ctx.audit, *ctx.user_data_events, ctx.now_ms,
                                 ctx.position_truth, ctx.fill_context,
                                 ctx.readiness != nullptr ? &ctx.readiness->barrier() : nullptr,
-                                ctx.late_fill, ctx.user_data_durable);
+                                ctx.late_fill, ctx.user_data_durable, ctx.user_data_tap);
     }
 }
 
@@ -544,7 +578,8 @@ inline OrchestratorResult orchestrate_submit(OrchestratorContext& ctx) noexcept 
     }
 
     // Gate 2: Kill switch Normal
-    if (!ctx.kill_switch || ctx.kill_switch->state() != KillState::Normal) {
+    const auto kill_revision = ctx.kill_switch ? ctx.kill_switch->open_revision() : std::nullopt;
+    if (!kill_revision) {
         result.gate = OrchestratorGate::KillSwitchNotNormal;
         AuditRecord ar{};
         ar.timestamp_ms = ctx.now_ms;
@@ -560,13 +595,32 @@ inline OrchestratorResult orchestrate_submit(OrchestratorContext& ctx) noexcept 
     // its generation travels back in the result. Unwired is a refusal, not a pass-through (the reverse of the nullable fields above).
     const auto authorization_started = ctx.monotonic_now ? ctx.monotonic_now(ctx.monotonic_clock) : -1;
     const auto authorization_wall_ms = ctx.now_ms;
-    const auto kill_revision = ctx.kill_switch->revision();
     const KillSwitch* const authorized_kill_switch = ctx.kill_switch;
+    const auto* const scope = ctx.trade_scope_required ? ctx.trade_scope : nullptr;
+    const bool restricted_exit = ctx.restricted_exit;
+    const auto* const grant = scope && !restricted_exit ? scope->active() : nullptr;
+    const auto account_policy_version = scope ? scope->account_policy_version() : 0;
+    if (restricted_exit && (!scope || account_policy_version == 0 ||
+                            ctx.side != OrderSide::Sell || ctx.order_type != OrderType::Limit ||
+                            ctx.base_asset != kAccountRiskBaseAsset || ctx.quote_asset != kAccountRiskQuoteAsset ||
+                            !detail::exit_orders_known(ctx))) {
+        result.gate = OrchestratorGate::RestrictedExitNotAuthorized;
+        return result;
+    }
+    if (ctx.trade_scope_required &&
+        ((!restricted_exit && !grant) || !ctx.readiness ||
+         !scope->matches(ctx.readiness->authority(), ctx.durable_audit.user_data) ||
+         ctx.durable_audit.closure_fn == nullptr || ctx.mode != ExecutionMode::Live || ctx.order_wall_ms <= 0)) {
+        result.gate = OrchestratorGate::TradeScopeNotAuthorized;
+        return result;
+    }
+    const auto scope_serial = grant ? grant->serial : 0;
+    const auto authorized_scope_epoch = grant ? std::optional(grant->binding.scope_epoch) : ctx.trade_scope_epoch;
     std::optional<SubmitReadyToken> ready_token;
     {
         NotReadyReason why = NotReadyReason::Unwired;
         if (ctx.readiness != nullptr) {
-            ReadinessResult readiness_result = ctx.readiness->authorize(ctx.now_ms);
+            ReadinessResult readiness_result = ctx.readiness->authorize(ctx.now_ms, authorized_scope_epoch);
             ready_token = std::move(readiness_result.token);
             why = readiness_result.reason;
         }
@@ -648,9 +702,14 @@ inline OrchestratorResult orchestrate_submit(OrchestratorContext& ctx) noexcept 
         return result;
     }
 
+    const auto pre_trade_limits = [&]() noexcept {
+        auto limits = ctx.exposure_limits;
+        if (restricted_exit) limits.total_exposure_notional_cap = 0;
+        return limits;
+    };
     auto ptc = validate_pre_trade(
         ctx.pre_trade_rules_snapshot, ctx.side, ctx.price_ticks, ctx.qty_ticks,
-        *ctx.account, ctx.base_asset, ctx.quote_asset, ctx.now_ms, ctx.exposure_limits);
+        *ctx.account, ctx.base_asset, ctx.quote_asset, ctx.now_ms, pre_trade_limits());
     if (ptc != PreTradeCheck::Ok) {
         result.gate = OrchestratorGate::PreTradeFailed;
         result.pre_trade_detail = ptc;
@@ -680,7 +739,8 @@ inline OrchestratorResult orchestrate_submit(OrchestratorContext& ctx) noexcept 
     }
 
     // Gate 9: Generate idempotent clientOrderId
-    auto coid = make_client_order_id(ctx.now_ms, ctx.sequence, ctx.symbol_id);
+    const auto order_time = ctx.order_wall_ms > 0 ? ctx.order_wall_ms : ctx.now_ms;
+    auto coid = make_client_order_id(order_time, ctx.sequence, ctx.symbol_id);
     result.order.client_order_id = coid;
     result.order.symbol_id = ctx.symbol_id;
     result.order.intended_price_ticks = ctx.price_ticks;
@@ -741,7 +801,7 @@ inline OrchestratorResult orchestrate_submit(OrchestratorContext& ctx) noexcept 
     AuditRecord intent_frame{};  // Q23 S6: kept for the class A closure -- what the log holds of this order, if a local gate refuses it below
     {
         AuditRecord& ar = intent_frame;
-        ar.timestamp_ms = ctx.now_ms;
+        ar.timestamp_ms = order_time;
         ar.event_type = AuditEventType::OrderIntentCreated;
         ar.mode = ctx.mode;
         ar.symbol_id = ctx.symbol_id;
@@ -771,14 +831,61 @@ inline OrchestratorResult orchestrate_submit(OrchestratorContext& ctx) noexcept 
     const OrderConfirmation confirmed_order = ctx.confirmation;
     std::int64_t confirm_notional = 0;
     (void)checked_notional(intent_frame.price_ticks, intent_frame.qty_ticks, confirm_notional);
-    if (!confirmed_order.confirmed) {
+    AuditRecord prepared = intent_frame;
+    prepared.event_type = AuditEventType::OrderSubmitPrepared;
+    prepared.resulting_state = OrderState::Submitting;
+    const auto& rules = result.order.rules_snapshot_at_submit;
+    const auto scope_authorizes = [&]() noexcept {
+        if (!scope || ctx.trade_scope != scope || ctx.restricted_exit != restricted_exit) return false;
+        if (restricted_exit) {
+            return scope->authorizes_exit(account_policy_version, rules, intent_frame.side, result.order.order_type,
+                                          intent_frame.price_ticks, ctx.scope_reference_price_ticks);
+        }
+        return scope->authorizes(scope_serial, rules, intent_frame.side, result.order.order_type,
+                                 intent_frame.price_ticks, intent_frame.qty_ticks,
+                                 ctx.scope_reference_price_ticks, ctx.exposure_limits);
+    };
+    if (scope) {
+        if (!scope_authorizes()) {
+            result.gate = restricted_exit ? OrchestratorGate::RestrictedExitNotAuthorized
+                                          : OrchestratorGate::TradeScopeNotAuthorized;
+            const auto reason = restricted_exit ? never_sent::Reason::RestrictedExitRefused
+                                                : never_sent::Reason::TradeScopeRefused;
+            result.closure = detail::close_class_a_never_sent(ctx, intent_frame, reason, result);
+            return result;
+        }
+        // This thread owns both installation and submission. No other order
+        // can spend this allowance before its Prepared append is attempted.
+        if (!restricted_exit && !scope->can_reserve(scope_serial, rules, intent_frame.price_ticks, intent_frame.qty_ticks)) {
+            result.gate = OrchestratorGate::TradeScopeBudgetExhausted;
+            result.closure = detail::close_class_a_never_sent(ctx, intent_frame, never_sent::Reason::TradeScopeBudgetExhausted, result);
+            return result;
+        }
+        if (account_policy_version != 0) {
+            const auto time = scope->account_time();
+            if (time) {
+                account_risk_audit::tag_prepared(prepared, restricted_exit,
+                    restricted_exit ? account_policy_version : scope_serial, rules, *time);
+            }
+            if (!time || !scope->can_reserve_account_order(prepared)) {
+                result.gate = restricted_exit ? OrchestratorGate::RestrictedExitNotAuthorized
+                                              : OrchestratorGate::AccountPeriodNotAuthorized;
+                const auto reason = restricted_exit ? never_sent::Reason::RestrictedExitRefused
+                                                    : never_sent::Reason::AccountPeriodRefused;
+                result.closure = detail::close_class_a_never_sent(ctx, intent_frame, reason, result);
+                return result;
+            }
+        } else {
+            trade_scope_audit::tag_prepared(prepared, scope_serial, static_cast<int>(rules.price_scale) + rules.qty_scale);
+        }
+    } else if (!confirmed_order.confirmed) {
         result.gate = OrchestratorGate::OperatorNotConfirmed;
         result.closure = detail::close_class_a_never_sent(ctx, intent_frame, never_sent::Reason::ConfirmationMissing, result);
         return result;
     }
-    if (!confirmed_order.authorizes(intent_frame.symbol_id, intent_frame.side, result.order.order_type,
-                                     intent_frame.price_ticks, intent_frame.qty_ticks,
-                                     confirm_notional, authorization_wall_ms)) {
+    if (!scope && !confirmed_order.authorizes(intent_frame.symbol_id, intent_frame.side, result.order.order_type,
+                                              intent_frame.price_ticks, intent_frame.qty_ticks,
+                                              confirm_notional, authorization_wall_ms)) {
         result.gate = OrchestratorGate::ConfirmationMismatch;
         AuditRecord ar{};
         ar.timestamp_ms = ctx.now_ms;
@@ -878,7 +985,11 @@ inline OrchestratorResult orchestrate_submit(OrchestratorContext& ctx) noexcept 
                                        ctx.pre_trade_rules_snapshot.price_scale,
                                        ctx.pre_trade_rules_snapshot.qty_scale,
                                        ctx.pre_trade_rules_snapshot.quote_scale,
-                                       ctx.qty_ticks);  // M4: the bound a planned fill is held against
+                                       ctx.qty_ticks,
+                                       ctx.mode == ExecutionMode::Live &&
+                                               ctx.pre_trade_rules_snapshot.symbol[kSymbolNameLen - 1] == '\0'
+                                           ? ctx.pre_trade_rules_snapshot.symbol_name() : std::string_view{},
+                                       ctx.price_ticks);
     }
 
     // Gate 12d (spec §3/§6.2): real durable Ack for OrderSubmitPrepared, before
@@ -887,18 +998,11 @@ inline OrchestratorResult orchestrate_submit(OrchestratorContext& ctx) noexcept 
     // comment and docs/SPEC_INVARIANTS.md's Phase 3 section for why: the old
     // "transition right after in-flight registration" timing is the P0 that
     // OrderState::AbortedPreSend used to paper over before it was removed).
-    {
-        AuditRecord ar = intent_frame;
-        ar.event_type = AuditEventType::OrderSubmitPrepared;
-        ar.resulting_state = OrderState::Submitting;  // target state this record authorizes; not applied yet
-
-        if (!detail::append_order_frame(ctx, ar)) {
-            // Never release the in-flight slot here -- a Failed result may still
-            // have genuinely landed on the medium. State stays Intent; the
-            // transition below never runs.
-            result.gate = OrchestratorGate::AuditWriteNotAcked;
-            return result;
-        }
+    if (!detail::append_order_frame(ctx, prepared)) {
+        // A failed append may still have reached the medium. Retain the
+        // in-flight slot and leave the order in Intent until recovery.
+        result.gate = OrchestratorGate::AuditWriteNotAcked;
+        return result;
     }
 
     // Transition to Submitting -- the one and only transition site, and only
@@ -917,19 +1021,23 @@ inline OrchestratorResult orchestrate_submit(OrchestratorContext& ctx) noexcept 
             final_refusal = never_sent::Reason::AuthorizationExpired;
         } else {
             final_wall += final_steady - authorization_started;
-            if (!confirmed_order.authorizes(intent_frame.symbol_id, intent_frame.side, result.order.order_type,
-                                             intent_frame.price_ticks, intent_frame.qty_ticks, confirm_notional, final_wall)) {
+            if (scope && !scope_authorizes()) {
+                final_refusal = never_sent::Reason::TradeScopeInvalidated;
+            } else if (!scope && !confirmed_order.authorizes(
+                           intent_frame.symbol_id, intent_frame.side, result.order.order_type,
+                           intent_frame.price_ticks, intent_frame.qty_ticks, confirm_notional, final_wall)) {
                 final_refusal = never_sent::Reason::ConfirmationExpired;
             } else if (ctx.in_flight != slot_owner || !slot_owner->owns(in_flight_handle, coid.view())) {
                 final_refusal = never_sent::Reason::SlotOwnershipLost;
             } else if (!ctx.rate_limiter || !ctx.rate_limiter->reservation_valid(*reservation)) {
                 final_refusal = never_sent::Reason::ReservationLost;
-            } else if (ctx.kill_switch != authorized_kill_switch || ctx.kill_switch->state() != KillState::Normal ||
-                       ctx.kill_switch->revision() != kill_revision) {
+            } else if ((!scope && ctx.trade_scope_epoch != authorized_scope_epoch) ||
+                       ctx.kill_switch != authorized_kill_switch || ctx.kill_switch->open_revision() != kill_revision) {
                 final_refusal = never_sent::Reason::ReadinessRevoked;
-            } else if (!ctx.account || validate_pre_trade(result.order.rules_snapshot_at_submit, intent_frame.side,
+            } else if (!ctx.account || (restricted_exit && !detail::exit_orders_known(ctx, coid.view())) ||
+                       validate_pre_trade(result.order.rules_snapshot_at_submit, intent_frame.side,
                                           intent_frame.price_ticks, intent_frame.qty_ticks, *ctx.account,
-                                          order_base_asset, order_quote_asset, final_wall, ctx.exposure_limits) != PreTradeCheck::Ok) {
+                                          order_base_asset, order_quote_asset, final_wall, pre_trade_limits()) != PreTradeCheck::Ok) {
                 final_refusal = never_sent::Reason::AccountChanged;
             } else if (!ctx.audit || !can_submit_order(*ctx.audit) || !ctx.signer_ready || !ctx.depth_synced ||
                        !ctx.durable_audit.is_valid() || ctx.durable_audit.fenced() || !ctx.submit_port.is_valid() ||
@@ -939,8 +1047,20 @@ inline OrchestratorResult orchestrate_submit(OrchestratorContext& ctx) noexcept 
         }
         return !final_refusal.has_value();
     };
+    const auto at_claim = [&]() noexcept {
+        if (!scope) return true;
+        if (!restricted_exit && !scope->permits_claim(scope_serial)) {
+            final_refusal = never_sent::Reason::TradeScopeInvalidated;
+            return false;
+        }
+        if (account_policy_version != 0 && !scope->permits_account_claim(account_policy_version, prepared.timestamp_ms)) {
+            final_refusal = never_sent::Reason::AccountPeriodChanged;
+            return false;
+        }
+        return true;
+    };
     result.not_ready_reason = ctx.readiness
-                                  ? ctx.readiness->claim(*ready_token, authorization_wall_ms, final_check)
+                                  ? ctx.readiness->claim(*ready_token, authorization_wall_ms, final_check, at_claim)
                                   : NotReadyReason::Unwired;
     if (result.not_ready_reason != NotReadyReason::None && !final_refusal) {
         final_refusal = never_sent::Reason::ReadinessRevoked;
@@ -986,47 +1106,37 @@ inline OrchestratorResult orchestrate_submit(OrchestratorContext& ctx) noexcept 
     // transition to Ambiguous in the hope of reconciling in THIS process -- that
     // path is unreachable under a fenced sink"), not an oversight of this round.
     //
-    // A reply that CLAIMS Accepted but names a state no step from Submitting can reach is not a
-    // result (audit F-A-012, L-54 / TB-1). Three states are legal first steps for an order the
-    // exchange has taken: Accepted, PartialFill, Filled -- exactly validate_transition()'s
-    // Submitting row minus Rejected and Ambiguous, which have their own outcomes above. The
-    // Accepted branch writes whatever state it is given as the order's next durable frame and, for
-    // a final state, releases the in-flight slot; for CANCELED / EXPIRED / EXPIRED_IN_MATCH /
-    // PENDING_CANCEL that frame is a Submitting -> terminal edge the state machine does not have,
-    // which run_recovery_scan() answers for the WHOLE log with Corrupt at the next start (the append
-    // side does not judge transitions). The real port cannot return such a reply any more
-    // (parse_submit_order_response() refuses it, and refuses impossible quantities, as
-    // NetworkError); this guard is the orchestrator's own half, for any SubmitPort -- it decides
-    // what frame to write, so it, not the port, has to know which frames are legal. The reply is
-    // then an unknown result like any other the port could not vouch for: Ambiguous, held, handed
-    // to reconcile. Quantities stay the port's to validate (it alone knows what it sent).
-    bool reply_unusable = false;
+    // An unspecified status is the original Accepted response used by
+    // SubmitPorts that supply only the outcome and exchange order ID.
+    const OrderState target_state = resp.exchange_status == OrderState::Ambiguous
+                                        ? OrderState::Accepted : resp.exchange_status;
+    static_assert(validate_transition(OrderState::Submitting, OrderState::Accepted) == TransitionResult::Ok);
+    static_assert(validate_transition(OrderState::Submitting, OrderState::PartialFill) == TransitionResult::Ok);
+    static_assert(validate_transition(OrderState::Submitting, OrderState::Filled) == TransitionResult::Ok);
+    const char* reply_problem = nullptr;
     if (resp.outcome == SubmitOutcome::Accepted) {
-        const OrderState reply_state =
-            (resp.exchange_status == OrderState::Ambiguous) ? OrderState::Accepted : resp.exchange_status;
-        static_assert(validate_transition(OrderState::Submitting, OrderState::Accepted) == TransitionResult::Ok);
-        static_assert(validate_transition(OrderState::Submitting, OrderState::PartialFill) == TransitionResult::Ok);
-        static_assert(validate_transition(OrderState::Submitting, OrderState::Filled) == TransitionResult::Ok);
-        if (reply_state != OrderState::Accepted && reply_state != OrderState::PartialFill &&
-            reply_state != OrderState::Filled) {
-            reply_unusable = true;
+        if (resp.exchange_order_id <= 0) {
+            reply_problem = "POST reply has a nonpositive order ID - ambiguous";
+        } else if (target_state != OrderState::Accepted && target_state != OrderState::PartialFill &&
+                   target_state != OrderState::Filled) {
+            reply_problem = "POST reply named a state no new order can be in - ambiguous";
+        }
+        if (reply_problem) {
             resp = SubmitResponse{SubmitOutcome::NetworkError, 0, -1};
         }
     }
 
+    // Keep a runtime fallback for unknown values and require explicit handling
+    // when a named SubmitOutcome is added.
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(error : 4061)
+#elif defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic error "-Wswitch-enum"
+#endif
     switch (resp.outcome) {
         case SubmitOutcome::Accepted: {
-            // TODO 1A.3: exchange_status now actually carries the real, validated status a
-            // genuine submit_order() response parsed (Accepted/PartialFill/Filled). Left at
-            // its default OrderState::Ambiguous, it means "no specific status was populated"
-            // -- true for every pre-1A.3 mock (`g_mock_response = {SubmitOutcome::Accepted,
-            // id, code}`, a 3-arg positional init that never touches this trailing field) --
-            // and falls back to the original, simpler OrderState::Accepted behavior those
-            // mocks already depend on, not a genuine ambiguous outcome.
-            const OrderState target_state = (resp.exchange_status == OrderState::Ambiguous)
-                                                 ? OrderState::Accepted
-                                                 : resp.exchange_status;
-
             AuditRecord ar{};
             ar.timestamp_ms = ctx.now_ms;
             ar.event_type = (target_state == OrderState::Filled)     ? AuditEventType::OrderFilled
@@ -1175,7 +1285,8 @@ inline OrchestratorResult orchestrate_submit(OrchestratorContext& ctx) noexcept 
             break;
         }
 
-        case SubmitOutcome::NetworkError: {
+        case SubmitOutcome::NetworkError:
+        default: {
             AuditRecord ar{};
             ar.timestamp_ms = ctx.now_ms;
             ar.event_type = AuditEventType::OrderAmbiguous;
@@ -1184,8 +1295,12 @@ inline OrchestratorResult orchestrate_submit(OrchestratorContext& ctx) noexcept 
             ar.set_client_order_id(coid.view());
             ar.resulting_state = OrderState::Ambiguous;
             ar.side = result.order.side;
-            ar.set_detail(reply_unusable ? "POST reply named a state no new order can be in - ambiguous"
-                                         : "network error - ambiguous");
+            if (resp.outcome == SubmitOutcome::NetworkError) {
+                ar.set_detail(reply_problem ? reply_problem : "network error - ambiguous");
+            } else {
+                ar.detail_code = static_cast<std::int64_t>(resp.outcome);
+                ar.set_detail("POST reply has an unknown outcome - ambiguous");
+            }
 
             if (!detail::append_order_frame(ctx, ar)) {
                 result.gate = OrchestratorGate::AuditWriteNotAcked;
@@ -1237,6 +1352,11 @@ inline OrchestratorResult orchestrate_submit(OrchestratorContext& ctx) noexcept 
             break;
         }
     }
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#elif defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 
     return result;
 }

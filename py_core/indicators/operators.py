@@ -45,6 +45,8 @@ reason (an ``inf`` anywhere in this system has no defined downstream meaning; on
 
 from __future__ import annotations
 
+from typing import cast
+
 import numpy as np
 import pandas as pd
 
@@ -75,7 +77,7 @@ def _align(left: NodeInput, right: NodeInput) -> tuple[np.ndarray, np.ndarray, p
             raise ValueError("left/right 的索引必须完全一致")
         return left.to_numpy(dtype=np.float64), right.to_numpy(dtype=np.float64), left.index
     if isinstance(left, pd.Series):
-        return left.to_numpy(dtype=np.float64), np.full(len(left), float(right)), left.index
+        return left.to_numpy(dtype=np.float64), np.full(len(left), float(cast(float, right))), left.index  # right is not a Series here: both-Series returned above
     if isinstance(right, pd.Series):
         return np.full(len(right), float(left)), right.to_numpy(dtype=np.float64), right.index
     raise TypeError("left 和 right 至少一个必须是 pd.Series")

@@ -1,0 +1,462 @@
+{
+  "version": 1,
+  "defaults": {"max_mutants": 200, "seed": 1},
+  "headers": {
+    "spot_ledger_projection": {
+      "path": "native/include/hengyuan/spot_ledger_projection.hpp",
+      "targets": ["test_spot_ledger_projection", "test_spot_ledger_epoch", "test_spot_ledger_property", "test_spot_ledger_property_sequences", "test_spot_ledger_validation"],
+      "ctest_regex": "SpotLedgerProjection|DurableSpotLedgerTest|EpochRotationTest|LedgerPropertyTest|LedgerPropertySequenceTest|SpotLedgerValidation",
+      "skip": [],
+      "equivalent": [
+        {"operator": "swap_assignments", "line_text": "key.symbol_id = event.symbol_id;", "index": 0, "reason": "The two assignments that build the posting key set independent fields of a local; their order cannot be observed."},
+        {"operator": "int_plus", "line_text": "std::size_t length = 0;", "index": 0, "reason": "A coid whose first byte is zero is still refused: with the counter starting at 1 the character loop reads that zero byte and finds it outside the alphabet."},
+        {"operator": "int_plus", "line_text": "std::int64_t factor = 0;", "index": 0, "reason": "The initial value of `factor` is never read: pow10_i64 either sets it or the function returns first."},
+        {"operator": "true_false", "line_text": "if (!pow10_i64(static_cast<std::uint8_t>(distance), factor)) return false;", "index": 0, "reason": "Dead branch: pow10_i64 succeeds for every distance up to 18, and the scale checks above bound the distance by 18, so this refusal cannot be reached."},
+        {"operator": "relational", "line_text": "if (from_scale < to_scale) {", "index": 0, "reason": "Equal scales return earlier in the function, so `from_scale <= to_scale` selects the same branch for every input that reaches this line."},
+        {"operator": "int_plus", "line_text": "if (value > 0 && value > std::numeric_limits<std::int64_t>::max() / static_cast<std::int64_t>(factor)) return false;", "index": 0, "reason": "`value > 1` instead of `value > 0` differs only for value 1, and 1 * factor (at most 10^18) never overflows, so the bound is false for it either way."},
+        {"operator": "relational", "line_text": "if (value < 0 && value < std::numeric_limits<std::int64_t>::min() / static_cast<std::int64_t>(factor)) return false;", "index": 0, "reason": "`value <= 0` instead of `value < 0` differs only for value 0, and 0 is never below min / factor, so the bound is false for it either way."},
+        {"operator": "relational", "line_text": "if ((b > 0 && a > std::numeric_limits<std::int64_t>::max() - b) ||", "index": 0, "reason": "`b >= 0` instead of `b > 0` differs only for b == 0, and a > max - 0 is never true for an int64, so the overflow test is false for it either way."},
+        {"operator": "int_plus", "line_text": "std::int64_t base = 0, quote = 0, fee = 0;", "index": 2, "reason": "The initial values are never read: every one is assigned by ledger_rescale_exact before use, and a failed rescale returns before any of them is used."},
+        {"operator": "swap_assignments", "line_text": "order->cumulative_filled_qty_ticks = event.cumulative_filled_qty_ticks;", "index": 0, "reason": "The two assignments set independent fields of the same order; their order cannot be observed."},
+        {"operator": "swap_assignments", "line_text": "out.order_count = 0;", "index": 0, "reason": "The two assignments clear independent fields of the output; their order cannot be observed."},
+        {"operator": "and_or", "line_text": "if (seed.order_count > kLedgerMaxOrders || seed.fence_count > kLedgerMaxFences) return false;", "index": 0, "reason": "The count guard protects an out-of-bounds read of the seed arrays. With `&&` an oversized count that is the only oversized one reads past the array (undefined behaviour); nothing observable in a normal build, caught only by the address sanitizer tier, which runs test_spot_ledger_validation."},
+        {"operator": "delete_guard", "line_text": "if (name.size() >= sizeof(asset.asset)) return false;", "index": 0, "reason": "Defence in depth, unreachable: apply_delta_to is only called with asset names that valid_canonical_execution already limited to at most 15 characters."},
+        {"operator": "true_false", "line_text": "return false;", "index": 0, "reason": "Defence in depth, unreachable: assets_required() refuses (CapacityExceeded) every event that would need a slot beyond the table before apply_delta_to can run out of slots."}
+      ]
+    },
+    "durable_spot_ledger": {
+      "path": "native/include/hengyuan/durable_spot_ledger.hpp",
+      "targets": ["test_spot_ledger_projection", "test_spot_ledger_epoch", "test_spot_ledger_opening", "test_spot_ledger_property", "test_spot_ledger_property_sequences", "test_spot_ledger_property_epochs", "test_durable_ledger_forged_files"],
+      "ctest_regex": "DurableSpotLedgerTest|EpochRotationTest|OpeningSnapshotTest|LedgerPropertyTest|LedgerPropertySequenceTest|LedgerPropertyEpochTest|ForgedOpeningTest|ForgedSeedTest|ForgedWalTest|ForgedAnchorTest|ForgedStoreTest",
+      "skip": [],
+      "equivalent": [
+        {
+          "operator": "and_or",
+          "line_text": "if (ec || exists(stale_seed)) return fail_recovery(DurableLedgerStatus::Corrupt);",
+          "index": 0,
+          "reason": "Only a removal that reports an error yet leaves no file (or reports success and leaves the file) tells `||` from `&&`; a temporary that cannot be removed (a directory with a file in it, covered by ASeedGapOrAStaleSeedTemporaryDecidesTheEpoch) has both set."
+        },
+        {
+          "operator": "swap_assignments",
+          "line_text": "projected_sequence_ = 0;",
+          "index": 0,
+          "reason": "The two assignments reset independent members to the same value; their order cannot be observed."
+        },
+        {
+          "operator": "swap_assignments",
+          "line_text": "seed.epoch = epoch_ + 1;",
+          "index": 0,
+          "reason": "Fills independent fields of a local SeedRecord; their order cannot be observed."
+        },
+        {
+          "operator": "swap_assignments",
+          "line_text": "wal_sequence_ = 0;",
+          "index": 0,
+          "reason": "The two assignments reset independent members to the same value; their order cannot be observed."
+        },
+        {
+          "operator": "swap_assignments",
+          "line_text": "checkpoint_anchor_ = std::move(checkpoint_anchor);",
+          "index": 0,
+          "reason": "Moves independent members (the store's WAL, checkpoint and tip handles); their order cannot be observed."
+        },
+        {
+          "operator": "true_false",
+          "line_text": "if (!balance.total(total) || name.empty() || name.size() >= kLedgerAssetNameLen) return false;",
+          "index": 0,
+          "reason": "Defensive: AccountSnapshot's builder already refuses an empty or over-long asset name and a total that does not fit, so a snapshot that reaches encode_opening never fails here."
+        },
+        {
+          "operator": "true_false",
+          "line_text": "return false;",
+          "index": 0,
+          "reason": "The catch of reserve_events, reached only when a vector reserve throws bad_alloc; there is no allocation-failure seam to reach it."
+        },
+        {
+          "operator": "true_false",
+          "line_text": "if (detail::read_u8(p) != 1 || detail::read_u8(p) != 1 || detail::read_u8(p) != 0 || detail::read_u8(p) != 0) return false;",
+          "index": 0,
+          "reason": "The mutant returns true from decode_frame with an event that was never filled in; recover() then applies a zero event, which the projection refuses (the same Corrupt verdict), and the append path never decodes."
+        },
+        {
+          "operator": "delete_guard",
+          "line_text": "if (status_ == DurableLedgerStatus::Corrupt || status_ == DurableLedgerStatus::CapacityExceeded) return false;",
+          "index": 0,
+          "reason": "Defensive: every caller of write_checkpoint (recover, append, rotate, retry) runs it with the status already Ready or Degraded; retry_checkpoint is guarded before it."
+        },
+        {
+          "operator": "true_false",
+          "line_text": "if (!DurableAnchorFile::read_image(path, image)) return false;",
+          "index": 0,
+          "reason": "The image is value-initialised to zeros; when read_image fails the loop finds no valid record in it and returns false all the same."
+        },
+        {
+          "operator": "relational",
+          "line_text": "for (std::size_t i = 0; i < DurableAnchorFile::kSlots; ++i) {",
+          "index": 0,
+          "reason": "`<=` reads a third slot past the end of the image, which is undefined behaviour with no defined observable result; `!=` is the same loop."
+        },
+        {
+          "operator": "swap_assignments",
+          "line_text": "slot = i;",
+          "index": 0,
+          "reason": "Independent assignments (the slot index and the record found); their order cannot be observed."
+        },
+        {
+          "operator": "delete_guard",
+          "line_text": "if (raw.size() != kSpotLedgerTipSize) return false;",
+          "index": 0,
+          "reason": "Dead: the only caller passes a span of exactly kSpotLedgerTipSize bytes."
+        },
+        {
+          "operator": "true_false",
+          "line_text": "if (raw.size() != kSpotLedgerTipSize) return false;",
+          "index": 0,
+          "reason": "Dead: the only caller passes a span of exactly kSpotLedgerTipSize bytes."
+        }
+      ]
+    },
+    "spot_ledger_feeder": {
+      "path": "native/include/hengyuan/spot_ledger_feeder.hpp",
+      "targets": ["test_spot_ledger_feeder", "test_spot_ledger_session_rotation", "test_spot_ledger_property_feeder", "test_spot_ledger_feeder_boundaries"],
+      "ctest_regex": "SpotLedgerFeederTest|OrderSideProbeTest|SessionRotationTest|SessionRotationWiring|LedgerPropertyFeederTest|FeederBoundariesTest|FeederRetiredTest",
+      "skip": [],
+      "equivalent": [
+        {
+          "operator": "relational",
+          "line_text": "for (std::size_t i = 0; i < meta_count_; ++i) {",
+          "index": 0,
+          "reason": "`<=` also visits the slot after the last one, a zeroed Meta that has no exchange id and is not closed: collect_live_orders skips it (its id is not above 0) and closed_untracked skips it (not closed). Only a full table would read past the end."
+        },
+        {
+          "operator": "int_plus",
+          "line_text": "std::int64_t intended = 0;",
+          "index": 0,
+          "reason": "The initial value is never read: it is assigned by inflight_qty_to_balance_ticks, and when that fails the order is skipped before the value is used."
+        },
+        {
+          "operator": "relational",
+          "line_text": "!inflight_qty_to_balance_ticks(entry->intended_qty_ticks, entry->qty_scale, intended) || out.count >= out.orders.size()) {",
+          "index": 0,
+          "reason": "out.orders and the feeder's table both hold kMaxInFlight entries and each retained order adds at most one bound, so count never reaches the size before the last order: `>=` and `>` give the same answer."
+        },
+        {
+          "operator": "relational",
+          "line_text": "if (m.exchange_order_id > 0 && !posted_qty_balance_ticks(m.exchange_order_id, entry->qty_scale, posted)) {",
+          "index": 0,
+          "reason": "With an exchange id of 0 posted_qty_balance_ticks finds no order, sets 0 and returns true, so `>=` takes the same path as skipping the call."
+        },
+        {
+          "operator": "true_false",
+          "line_text": "out.complete = false;",
+          "index": 0,
+          "reason": "Unreachable: the ledger holds an order's cumulative quantity only after the same quantity was posted to the base balance in the same ticks, so converting it to balance ticks cannot overflow once the intended quantity converted."
+        },
+        {
+          "operator": "swap_assignments",
+          "line_text": "b.side = entry->side;",
+          "index": 0,
+          "reason": "Sets independent fields of the bound; their order cannot be observed."
+        },
+        {
+          "operator": "relational",
+          "line_text": "b.max_base_ticks = intended > posted ? intended - posted : 0;",
+          "index": 0,
+          "reason": "At intended == posted both branches give 0, so `>=` is the same."
+        },
+        {
+          "operator": "int_plus",
+          "line_text": "std::int64_t exchange_ticks = 0;",
+          "index": 0,
+          "reason": "The initial value is never read: the conversion assigns it, and on failure the function returns before it is used."
+        },
+        {
+          "operator": "int_plus",
+          "line_text": "std::int64_t posted_ticks = 0;",
+          "index": 0,
+          "reason": "The initial value is never read: posted_qty_balance_ticks sets its output to 0 first."
+        },
+        {
+          "operator": "swap_assignments",
+          "line_text": "out.side = entry->side;",
+          "index": 0,
+          "reason": "Sets independent fields of the output line; their order cannot be observed."
+        },
+        {
+          "operator": "swap_assignments",
+          "line_text": "out.exchange_filled_ticks = exchange_ticks;",
+          "index": 0,
+          "reason": "Sets independent fields of the output line; their order cannot be observed."
+        },
+        {
+          "operator": "relational",
+          "line_text": "for (std::size_t i = 0; i < meta_count_; ++i) {",
+          "index": 1,
+          "reason": "`<=` also visits the slot after the last one, a zeroed Meta that is not closed: closed_untracked skips it. Only a full table would read past the end."
+        },
+        {
+          "operator": "relational",
+          "line_text": "if (m.exchange_order_id > 0 && store_.projection().has_order(m.exchange_order_id)) continue;",
+          "index": 0,
+          "reason": "With an exchange id of 0 has_order(0) is false (the ledger holds no order under id 0), so `>=` takes the same path."
+        },
+        {
+          "operator": "relational",
+          "line_text": "if (outcome.conversion == SpotFeedResult::UnknownOrder && ev.exchange_order_id > 0 &&",
+          "index": 0,
+          "reason": "is_fenced(0) is false: a fence is only ever written for an order that had a positive exchange id, so `>=` gives the same result."
+        },
+        {
+          "operator": "relational",
+          "line_text": "} else if (kept && meta_count_ < meta_.size()) {",
+          "index": 0,
+          "reason": "meta_ and the feeder's table both hold kMaxInFlight entries and a Meta is added only together with its table entry, so when the table accepted an order the Meta table is not full: `<=` gives the same answer."
+        },
+        {
+          "operator": "relational",
+          "line_text": "for (std::size_t i = 0; i < projection.order_count(); ++i) {",
+          "index": 0,
+          "reason": "`<=` also asks for the slot after the last one; order_at refuses it and the loop continues."
+        }
+      ]
+    },
+    "spot_ledger_reconcile_gate": {
+      "path": "native/include/hengyuan/spot_ledger_reconcile_gate.hpp",
+      "targets": ["test_spot_ledger_reconcile_gate", "test_spot_ledger_property_gate", "test_spot_ledger_reconcile_gate_boundaries"],
+      "ctest_regex": "InFlightBoundsTest|OrderSideTest|ReconcileGateLabelTest|ReconcileGateOrderSideTest|ReconcileGateTest|ReconcileGateWiring|LedgerPropertyGateTest|GateBoundariesTest",
+      "skip": [],
+      "equivalent": [
+        {
+          "operator": "swap_assignments",
+          "line_text": "state_ = state;",
+          "index": 0,
+          "reason": "Sets independent members of the gate; their order cannot be observed."
+        },
+        {
+          "operator": "swap_assignments",
+          "line_text": "compared_any_ = true;",
+          "index": 0,
+          "reason": "Sets independent members of the gate; their order cannot be observed."
+        },
+        {
+          "operator": "swap_assignments",
+          "line_text": "last_stamp_ = stamp;",
+          "index": 0,
+          "reason": "Sets independent members of the gate; their order cannot be observed."
+        },
+        {
+          "operator": "swap_assignments",
+          "line_text": "mismatch_in_flight_ = false;",
+          "index": 0,
+          "reason": "Sets independent members of the gate; their order cannot be observed."
+        },
+        {
+          "operator": "swap_assignments",
+          "line_text": "last_differences_ = 0;",
+          "index": 0,
+          "reason": "Sets independent members of the gate; their order cannot be observed."
+        },
+        {
+          "operator": "delete_guard",
+          "line_text": "if (!in_flight.valid()) return;",
+          "index": 0,
+          "reason": "InFlightBoundsSource::fill is `valid() && fn(...)`, so with no source it returns false and the next line returns all the same."
+        },
+        {
+          "operator": "swap_assignments",
+          "line_text": "events_known_ = true;",
+          "index": 0,
+          "reason": "Sets independent members of the gate; their order cannot be observed."
+        },
+        {
+          "operator": "swap_assignments",
+          "line_text": "events_seen_ = events;",
+          "index": 0,
+          "reason": "Sets independent members of the gate; their order cannot be observed."
+        },
+        {
+          "operator": "swap_assignments",
+          "line_text": "change_pending_ = true;",
+          "index": 0,
+          "reason": "Sets independent members of the gate; their order cannot be observed."
+        },
+        {
+          "operator": "swap_assignments",
+          "line_text": "first_subject_[0] = '\\0';",
+          "index": 0,
+          "reason": "Sets independent members of the gate; their order cannot be observed."
+        },
+        {
+          "operator": "swap_assignments",
+          "line_text": "first_expected_ = 0;",
+          "index": 0,
+          "reason": "Sets independent members of the gate; their order cannot be observed."
+        },
+        {
+          "operator": "swap_assignments",
+          "line_text": "first_expected_ = first.expected;",
+          "index": 0,
+          "reason": "Sets independent members of the gate; their order cannot be observed."
+        }
+      ]
+    },
+    "order_tracker": {
+      "path": "native/include/hengyuan/order_tracker.hpp",
+      "targets": ["test_order_tracker", "test_order_tracker_sweep", "test_sweep_orchestrator", "test_order_tracker_validation"],
+      "ctest_regex": "DrainDurableTest|DrainEventsTest|OrderTrackerSweepBookkeeping|OrderTrackerTest|OrderTrackerValidation|ReconcileDurablePublisherSurface|ReconcileEventPriorState|SweepDrainTest|SweepOrchestratorTest|SweepTrackerTest",
+      "skip": [],
+      "equivalent": [
+        {"operator": "relational", "line_text": "if (policy.base_interval_ms <= 0 || policy.max_interval_ms <= 0) {", "index": 1, "reason": "When base_interval_ms > 0 and max_interval_ms == 0, line 198 (`interval > policy.max_interval_ms`) still returns 0; when base_interval_ms <= 0, the left arm already triggers."},
+        {"operator": "delete_guard", "line_text": "if (interval > policy.max_interval_ms) return policy.max_interval_ms;", "index": 0, "reason": "Redundant early return: both the loop overflow guard (line 202, for attempt > 0) and the final clamp (line 209, for attempt == 0) clamp any interval > max_interval_ms to max_interval_ms."},
+        {"operator": "relational", "line_text": "if (interval > policy.max_interval_ms) return policy.max_interval_ms;", "index": 0, "reason": "When interval == max_interval_ms, any positive multiplier >= 1 keeps interval == max_interval_ms or saturates at max_interval_ms via line 202/209."},
+        {"operator": "swap_assignments", "line_text": "slots_[i].last_poll_ms = kNeverPolled;", "index": 0, "reason": "The two assignments initialise independent fields of the same slot; their order cannot be observed."},
+        {"operator": "relational", "line_text": "if (count_ > 0) --count_;", "index": 0, "reason": "Defensive guard: untrack() only reaches this line after finding an active slot, so count_ >= 1 is an invariant and count_ > 0 and count_ >= 0 are both always true."},
+        {"operator": "relational", "line_text": "for (std::size_t i = 0; i < kMaxInFlight; ++i) {", "index": 0, "reason": "Out-of-bounds read of slots_[kMaxInFlight] (undefined behaviour): not reliably observable in an uninstrumented MSVC build, caught by the address sanitizer tier."},
+        {"operator": "relational", "line_text": "return n > std::numeric_limits<std::uint32_t>::max() ? std::numeric_limits<std::uint32_t>::max() : static_cast<std::uint32_t>(n);", "index": 0, "reason": "When n == UINT32_MAX, both ternary branches evaluate to UINT32_MAX."},
+        {"operator": "delete_guard", "line_text": "if (coid.empty()) return kNotFound;", "index": 0, "reason": "Equivalent short-circuit: track() rejects empty COIDs, so no active slot holds an empty COID and the full scan still returns kNotFound."},
+        {"operator": "swap_assignments", "line_text": "ar.resulting_state = ev.resulting_state;", "index": 0, "reason": "The two assignments set independent fields of a local AuditRecord; their order cannot be observed."},
+        {"operator": "swap_assignments", "line_text": "ar.resulting_state = OrderState::Ambiguous;", "index": 0, "reason": "The two assignments set independent fields of a local AuditRecord; their order cannot be observed."},
+        {"operator": "delete_guard", "line_text": "if (escalated.transition_to(OrderState::EscalatedToOperator) != TransitionResult::Ok) return;", "index": 0, "reason": "Unreachable defensive check: only reached inside `if (ambiguous)` where Ambiguous -> EscalatedToOperator always succeeds, and line 722 assigns ev.resulting_state directly without reading escalated.state."},
+        {"operator": "swap_assignments", "line_text": "ev.symbol_id = escalated.symbol_id;", "index": 0, "reason": "The two assignments set independent fields of a local ReconcileEvent; their order cannot be observed."},
+        {"operator": "swap_assignments", "line_text": "ev.exchange_order_id = escalated.exchange_order_id;", "index": 0, "reason": "The two assignments set independent fields of a local ReconcileEvent; their order cannot be observed."},
+        {"operator": "swap_assignments", "line_text": "attempted.filled_qty_ticks = result.filled_qty_ticks;", "index": 0, "reason": "The two assignments set independent fields of a local OrderRecord; their order cannot be observed."},
+        {"operator": "swap_assignments", "line_text": "ev.avg_fill_price_ticks = resolved.avg_fill_price_ticks;", "index": 0, "reason": "The two assignments set independent fields of a local ReconcileEvent; their order cannot be observed."},
+        {"operator": "swap_assignments", "line_text": "ev.symbol_id = resolved.symbol_id;", "index": 0, "reason": "The two assignments set independent fields of a local ReconcileEvent; their order cannot be observed."},
+        {"operator": "swap_assignments", "line_text": "marker.kind = ReconcileEventKind::SweepDone;", "index": 0, "reason": "The two assignments set independent fields of a local ReconcileEvent; their order cannot be observed."},
+        {"operator": "swap_assignments", "line_text": "marker.sweep_epoch = sweep_epoch;", "index": 0, "reason": "The two assignments set independent fields of a local ReconcileEvent; their order cannot be observed."},
+        {"operator": "swap_assignments", "line_text": "has_pending_ = true;", "index": 0, "reason": "The two assignments set independent boolean members of ReconcileDurablePublisher; their order cannot be observed."},
+        {"operator": "swap_assignments", "line_text": "record_out = record;", "index": 0, "reason": "The two assignments write independent targets (an output parameter and a member flag); their order cannot be observed."},
+        {"operator": "swap_assignments", "line_text": "ev_out = pending_;", "index": 0, "reason": "The two assignments write independent output parameters; their order cannot be observed."},
+        {"operator": "relational", "line_text": "if (position_truth && safe_delta_qty_ticks > 0) {", "index": 0, "reason": "PositionTruth::apply_fill() begins with `if (qty_delta_ticks <= 0) return;`, so passing 0 is an exact no-op."}
+      ]
+    },
+    "binance_private_rest": {
+      "path": "native/include/hengyuan/binance_private_rest.hpp",
+      "targets": ["test_binance_private_rest", "test_binance_private_rest_raw", "test_rest_config_surface", "test_binance_submit_adapter", "test_operator_resolution_transport", "test_rest_account_fetcher", "test_account_snapshot_boundary"],
+      "ctest_regex": "AccountSnapshotFuzz|BinancePrivateRestClientInit|BlockedEndpointFixture|BoundCredentialsFixture|BudgetedClientFixture|BuildExchangeInfoTarget|BuildSpotCancelQuery|DurableCancelFixture|FetchAccountEntryGuards|LedgerAccountScope|MapBinanceOrderStatus|ParseAccountResponse|ParseExchangeInfoResponse|ParseOrderQueryResponse|ParseServerTimeResponse|ParseSpotCancelResponse|ParseSubmitOrderResponse|PrivateRestConfigEffectiveTimeouts|QueryOrderAdapter|QueryOrderEntryGuards|SubmitFailureClassification|SubmitOrderAdapter|SubmitOrderEntryGuards|RawReadTest|RestConfigSurface|RestFreezeGuardTypes|RestTestSeamSurface|DurableCancelGuardsTest|RecordTlsHandshakeFailure|PercentEncodeAppend|BinanceSubmitAdapter|SubmitAdapterOrchestratorTest|PortTest|WholeProcedureTest|SummarizeAccount|AccountFetchOutcomeOf|FetchExchangeAccountUid|RealClientTest|RealClientThread|RestAccountFetcherFake|AccountAssetScopeFuzz|AccountAssetScopeRules|AccountSnapshotAccessors|AccountSnapshotBudget|AccountSnapshotBuilderRules|AccountSnapshotFuzz|AccountSnapshotTypes|FutureTimestamp",
+      "skip": [],
+      "equivalent": [
+        {"operator": "true_false", "line_text": "bool can_trade = false;", "index": 0, "reason": "`can_trade` is written by get_bool() on success and the function returns MalformedResponse on failure: the initial value is never read."},
+        {"operator": "int_minus", "line_text": "if (digits > 1 && body[first_digit] == '0') return 0;", "index": 0, "reason": "For the leading-zero check `digits > 0` and `digits > 1` differ only for the single digit '0', i.e. the body `{\"code\":0,`; both return 0 (the value 0, not negated)."},
+        {"operator": "relational", "line_text": "if (i >= body.size() || (body[i] != ',' && body[i] != '}')) return 0;", "index": 0, "reason": "`i > body.size()` differs from `i >= body.size()` only when i == body.size(), a read one past the end of the view (undefined behaviour). The byte there is never ',' or '}' in any caller, so both give 0; only a sanitizer on an exactly sized buffer could tell them apart."},
+        {"operator": "int_plus", "line_text": "std::array<char, 24> order_id{};", "index": 0, "reason": "A 25-byte buffer instead of 24: std::to_chars of an int64 needs at most 20 characters."},
+        {"operator": "int_plus", "line_text": "std::int64_t tick_ticks = 0, min_ticks = 0, max_ticks = 0;", "index": 0, "reason": "The initial values of these locals are overwritten by parse_decimal_to_ticks_with_scale() on success, and on failure the function returns before they are read."},
+        {"operator": "swap_assignments", "line_text": "rules.tick_size_ticks = tick_ticks;", "index": 0, "reason": "Assigns two independent members of SymbolRules; their order cannot be observed."},
+        {"operator": "int_plus", "line_text": "std::int64_t step_ticks = 0, minq_ticks = 0, maxq_ticks = 0;", "index": 1, "reason": "The initial values of these locals are overwritten by parse_decimal_to_ticks_with_scale() on success, and on failure the function returns before they are read."},
+        {"operator": "int_plus", "line_text": "std::int64_t executed_qty_ticks = 0;", "index": 0, "reason": "The initial value is overwritten by parse_decimal_to_ticks_with_scale() on success, and on failure the function returns before it is read."},
+        {"operator": "delete_guard", "line_text": "if (!SSL_set_tlsext_host_name(stream.native_handle(), host.c_str())) {", "index": 0, "reason": "SSL_set_tlsext_host_name() fails only on an allocation failure, which a test cannot cause; the branch is unreachable for every host the transport policy issues."},
+        {"operator": "swap_assignments", "line_text": "failure->http_status = static_cast<std::uint16_t>(res.result_int());", "index": 0, "reason": "Assigns two independent members of HttpFailureCapture; their order cannot be observed."},
+        {"operator": "int_plus", "line_text": "!checked_add_i64(r.local_send_ms, rtt_ms / 2, local_mid_ms) ||", "index": 0, "reason": "NOT PROVABLY EQUIVALENT, only untestable: `rtt_ms / 3` moves the request midpoint on the local clock by rtt/6 ms, which changes the clock-skew verdict only when the skew lands within that distance of the recv window. The local clock cannot be placed there deterministically (the client reads the real clock; there is no clock seam)."},
+        {"operator": "int_minus", "line_text": "char recv_window_buf[24];", "index": 0, "reason": "A 23-byte buffer instead of 24: snprintf of an int64 with %lld needs at most 20 characters plus the terminator."},
+        {"operator": "delete_guard", "line_text": "if (n <= 0 || static_cast<std::size_t>(n) >= sizeof(recv_window_buf)) {", "index": 0, "reason": "snprintf of an int64 with %lld never fails and never truncates into a 24-byte buffer: the branch is unreachable."},
+        {"operator": "int_plus", "line_text": "char recv_window_buf[24];", "index": 0, "reason": "A 25-byte buffer instead of 24: snprintf of an int64 with %lld needs at most 20 characters plus the terminator."},
+        {"operator": "relational", "line_text": "if (n <= 0 || static_cast<std::size_t>(n) >= sizeof(recv_window_buf)) {", "index": 0, "reason": "snprintf of an int64 with %lld returns at least 1, never 0: `n < 0` and `n <= 0` agree."},
+        {"operator": "delete_guard", "line_text": "if (qerr != QuerySigningError::Ok) return QueryResult::not_sent();", "index": 0, "reason": "When build_canonical_query() fails the query is the default (empty) one, and build_signed_query() rejects an empty query with QueryTooLarge on the next line, which returns the same not_sent(): the guard is covered by that check."},
+        {"operator": "delete_guard", "line_text": "if (!permit) return not_sent(PrivateRestError::InvalidConfig);", "index": 0, "reason": "endpoint_permit() takes the host and the policy from the client's own binding, which issues a permit for both environments: the refusal is defensive and cannot be reached."},
+        {"operator": "int_plus", "line_text": "if (!creds_->copy_api_key(key_buf, key_len) || key_len == 0) {", "index": 0, "reason": "is_valid_api_key() at bind time guarantees a non-empty key, so key_len is never 0 (nor 1) here: the guard cannot be reached."},
+        {"operator": "swap_assignments", "line_text": "terminal.filled_qty_ticks = observation.filled_qty_ticks;", "index": 0, "reason": "Assigns two independent members of the terminal record; their order cannot be observed."},
+        {"operator": "swap_assignments", "line_text": "terminal.avg_fill_price_ticks = observation.avg_fill_price_ticks;", "index": 0, "reason": "Assigns two independent members of the terminal record; their order cannot be observed."},
+        {"operator": "int_plus", "line_text": "char recv_window_buf[24];", "index": 0, "reason": "A 25-byte buffer instead of 24: snprintf of an int64 with %lld needs at most 20 characters plus the terminator."},
+        {"operator": "int_plus", "line_text": "return {SubmitOutcome::NetworkError, 0, -1};", "index": 0, "reason": "snprintf of an int64 with %lld never fails and never truncates into a 24-byte buffer: the branch is unreachable."},
+        {"operator": "int_plus", "line_text": "if (serr != QuerySigningError::Ok) return {SubmitOutcome::NetworkError, 0, -1};", "index": 0, "reason": "build_signed_query() fails only for an empty query (excluded by the qerr check just above) or a timestamp outside 0..10^13 (the clock token carries a validated server time): the branch is unreachable."},
+        {"operator": "int_plus", "line_text": "return {SubmitOutcome::NetworkError, 0, -1};  // see the noexcept note above", "index": 1, "reason": "The catch-all of a noexcept function: nothing in the try block throws on any input a test can build (only an allocation failure would)."},
+        {"operator": "relational", "line_text": "if (ns <= 0 || static_cast<std::size_t>(ns) >= sizeof(start_buf) || ne <= 0 || static_cast<std::size_t>(ne) >= sizeof(end_buf) ||", "index": 1, "reason": "snprintf of an int64 with %lld returns at least 1, never 0: `ne < 0` and `ne <= 0` agree."},
+        {"operator": "relational", "line_text": "nl <= 0 || static_cast<std::size_t>(nl) >= sizeof(limit_buf)) {", "index": 0, "reason": "snprintf of a size_t with %zu returns at least 1, never 0: `nl < 0` and `nl <= 0` agree."},
+        {"operator": "int_plus", "line_text": "char recv_window_buf[24];", "index": 0, "reason": "A 25-byte buffer instead of 24: snprintf of an int64 with %lld needs at most 20 characters plus the terminator."},
+        {"operator": "int_plus", "line_text": "if (business_params.size() + 1 > params.size()) return PrivateRestError::InvalidConfig;", "index": 0, "reason": "Every caller passes at most four business parameters; the limit of eight (seven plus recvWindow) is never approached."},
+        {"operator": "delete_guard", "line_text": "if (serr != QuerySigningError::Ok) return PrivateRestError::SigningFailed;", "index": 0, "reason": "build_signed_query() fails only for an empty query (excluded by the qerr check just above) or a timestamp outside 0..10^13 (the clock token carries a validated server time): the branch is unreachable."},
+        {"operator": "int_plus", "line_text": "std::size_t key_len = 0;", "index": 0, "reason": "The initial value is overwritten by copy_api_key() on success, and on failure the function returns before it is read."},
+        {"operator": "int_plus", "line_text": "if (!creds_->copy_api_key(key_buf, key_len) || key_len == 0) return PrivateRestError::SigningFailed;", "index": 0, "reason": "is_valid_api_key() at bind time guarantees a non-empty key, so key_len is never 0 (nor 1) here: the guard cannot be reached."}
+      ]
+    },
+    "binance_query_signing": {
+      "path": "native/include/hengyuan/binance_query_signing.hpp",
+      "targets": ["test_binance_query_signing", "test_binance_environment"],
+      "ctest_regex": "AppendLiteral|AppendPercentEncoded|BuildCanonicalQuery|BuildSignedQueryFixture|QuerySigningClockToken|BoundHmacCredentialsTest|EnvironmentBinding|EnvironmentBindingWsApi|IsValidApiKey|OperatorBindings",
+      "skip": [],
+      "equivalent": [
+        {"operator": "int_plus", "line_text": "for (std::size_t i = 0; i < params.size(); ++i) order[i] = i;", "index": 0, "reason": "order is value-initialised, so order[0] is already 0: starting the fill at index 1 leaves the same array."},
+        {"operator": "relational", "line_text": "for (std::size_t i = 0; i < params.size(); ++i) order[i] = i;", "index": 0, "reason": "The extra element order[params.size()] written by `<=` is never read: the sort and the later loops cover [0, size). At size == kMaxQueryParams it is an out-of-bounds write of one element (undefined behaviour with no deterministic effect), which no assertion can observe. NOT PROVABLY EQUIVALENT at the maximum size, only untestable without a sanitizer."},
+        {"operator": "relational", "line_text": "return params[a].first < params[b].first;", "index": 0, "reason": "For distinct keys `<` and `<=` order every pair the same way, so every accepted input sorts identically; equal keys are rejected right after the sort, whichever order the equal elements ended up in. The comparator is only wrong (undefined behaviour in std::sort) for a duplicate-heavy input, whose outcome is DuplicateParam either way in practice."},
+        {"operator": "int_minus", "line_text": "for (std::size_t i = 1; i < params.size(); ++i) {", "index": 0, "reason": "Starting the adjacency check at 0 reads order[-1], an out-of-bounds read whose value is whatever lies before the array: undefined behaviour, not a deterministic result (the build passes every test, so it did not happen to compare equal). NOT PROVABLY EQUIVALENT, only untestable without a sanitizer."},
+        {"operator": "and_or", "line_text": "if (fresh_ts_ms < 0 || fresh_ts_ms >= 10'000'000'000'000LL) {", "index": 0, "reason": "With `&&` the range check never fires, and every out-of-range timestamp is refused by the `v != 0` check on line 252 with the same QueryTooLarge."},
+        {"operator": "delete_guard", "line_text": "if (fresh_ts_ms < 0 || fresh_ts_ms >= 10'000'000'000'000LL) {", "index": 0, "reason": "Redundant guard: a timestamp outside [0, 10^13) formats to more than 13 digits, the digit loop stops at 13 and the `v != 0` check on line 252 returns the same QueryTooLarge before anything is written. Observable result identical."},
+        {"operator": "int_plus", "line_text": "if (fresh_ts_ms < 0 || fresh_ts_ms >= 10'000'000'000'000LL) {", "index": 1, "reason": "A bound of 10^13 + 1 lets exactly 10^13 through this check; it is refused by line 252 with the same QueryTooLarge (the existing TimestampAtUpperBoundaryRejected test sees the same result either way)."},
+        {"operator": "relational", "line_text": "if (fresh_ts_ms < 0 || fresh_ts_ms >= 10'000'000'000'000LL) {", "index": 1, "reason": "`>=` -> `>` lets exactly 10^13 through this check; it has 14 digits, so the digit loop leaves v == 1 and line 252 returns the same QueryTooLarge."},
+        {"operator": "relational", "line_text": "while (v > 0 && n < static_cast<int>(kMaxTimestampDigits)) {", "index": 1, "reason": "`n < 13` -> `n <= 13` only matters when digits remain after 13 have been written, i.e. for a timestamp of 10^13 or more, which the range check (and line 252) refuses; every accepted timestamp has at most 13 digits and leaves v == 0 before n reaches 13."},
+        {"operator": "delete_guard", "line_text": "if (v != 0) {", "index": 0, "reason": "Unreachable given the range check on line 230: an accepted timestamp has at most 13 digits, so v is 0 when the loop ends. The branch is the second line of defence its own comment names."},
+        {"operator": "add_sub", "line_text": "if (q.len_ + static_cast<std::size_t>(n) > q.buf_.size()) {", "index": 0, "reason": "Dead by arithmetic (see the delete_guard entry for this line): the sum is at most 2072 against a 2147-byte buffer, and with `-` it is smaller still."},
+        {"operator": "delete_guard", "line_text": "if (q.len_ + static_cast<std::size_t>(n) > q.buf_.size()) {", "index": 0, "reason": "Capacity cannot be exceeded: the unsigned query is at most kMaxQueryLen (2048) bytes plus the 11-byte literal and at most 13 digits is 2072, below the 2147-byte buffer. Dead by arithmetic."},
+        {"operator": "relational", "line_text": "if (q.len_ + static_cast<std::size_t>(n) > q.buf_.size()) {", "index": 0, "reason": "Dead by arithmetic (see the delete_guard entry for this line): 2072 is below 2147, so `>=` is false as well."},
+        {"operator": "delete_guard", "line_text": "if (q.len_ + sig.size() > q.buf_.size()) {", "index": 0, "reason": "Dead by arithmetic: at most 2048 + 11 + 13 + 11 bytes precede the signature, plus 64 hex digits is exactly 2147 == buf_.size(), so `>` is never true (MaxLengthCanonicalQueryDoesNotOverflowSignedQuery sits on that exact boundary and kills the relational mutant)."}
+      ]
+    },
+    "binance_signer": {
+      "path": "native/include/hengyuan/binance_signer.hpp",
+      "targets": ["test_binance_signer"],
+      "ctest_regex": "BinanceSigner|BinanceSignerLockInjection|OwnerCancelApproval|OwnerCancelEnrollment|OwnerResetApproval|OwnerResetRequestFiles|ProductionResetKey",
+      "skip": [],
+      "equivalent": [
+        {"operator": "int_plus", "line_text": "\"digest\", const_cast<char*>(\"SHA256\"), 0),", "index": 0, "reason": "OSSL_PARAM_construct_utf8_string: a data_size of 0 means 'use strlen'. With 1 the OpenSSL HMAC provider still reads the digest name through the parameter's pointer as a C string, so the digest is SHA256 either way: init succeeds and the known-answer vector still matches (observed)."},
+        {"operator": "int_plus", "line_text": "if (!EVP_MAC_init(ctx_, nullptr, 0, params)) {", "index": 0, "reason": "EVP_MAC_init(ctx_, nullptr, 0, params) re-initialises the context with the key it already holds: the key pointer is null, so the key length is not consulted, and a length of 1 is the same call."},
+        {"operator": "delete_guard", "line_text": "if (!HMAC_Init_ex(ctx_legacy_, nullptr, 0, nullptr, nullptr)) {", "index": 0, "reason": "Legacy OpenSSL 1.1 branch (#else of OPENSSL_VERSION_NUMBER >= 0x30000000L). Not compiled in this build or in CI (OpenSSL 3), so the token-level mutator rewrites code that never reaches the object file. Not testable here, not provably equivalent."},
+        {"operator": "int_plus", "line_text": "if (!HMAC_Init_ex(ctx_legacy_, nullptr, 0, nullptr, nullptr)) {", "index": 0, "reason": "Legacy OpenSSL 1.1 branch (#else of OPENSSL_VERSION_NUMBER >= 0x30000000L). Not compiled in this build or in CI (OpenSSL 3), so the token-level mutator rewrites code that never reaches the object file. Not testable here, not provably equivalent."},
+        {"operator": "negate_condition", "line_text": "if (!HMAC_Init_ex(ctx_legacy_, nullptr, 0, nullptr, nullptr)) {", "index": 0, "reason": "Legacy OpenSSL 1.1 branch (#else of OPENSSL_VERSION_NUMBER >= 0x30000000L). Not compiled in this build or in CI (OpenSSL 3), so the token-level mutator rewrites code that never reaches the object file. Not testable here, not provably equivalent."},
+        {"operator": "delete_guard", "line_text": "if (!HMAC_Update(ctx_legacy_,", "index": 0, "reason": "Legacy OpenSSL 1.1 branch (#else): not compiled in this build or in CI. Not testable here."},
+        {"operator": "negate_condition", "line_text": "if (!HMAC_Update(ctx_legacy_,", "index": 0, "reason": "Legacy OpenSSL 1.1 branch (#else): not compiled in this build or in CI. Not testable here."},
+        {"operator": "int_plus", "line_text": "unsigned int len = 0;", "index": 0, "reason": "Legacy OpenSSL 1.1 branch (#else): not compiled in this build or in CI. Not testable here."},
+        {"operator": "delete_guard", "line_text": "if (!HMAC_Final(ctx_legacy_, hmac_raw, &len)) {", "index": 0, "reason": "Legacy OpenSSL 1.1 branch (#else): not compiled in this build or in CI. Not testable here."},
+        {"operator": "negate_condition", "line_text": "if (!HMAC_Final(ctx_legacy_, hmac_raw, &len)) {", "index": 0, "reason": "Legacy OpenSSL 1.1 branch (#else): not compiled in this build or in CI. Not testable here."},
+        {"operator": "swap_assignments", "line_text": "hex_buf_[i * 2] = hex[hmac_raw[i] >> 4];", "index": 0, "reason": "The two assignments write distinct elements of hex_buf_ (2*i and 2*i+1) from independent values; their order cannot be observed."},
+        {"operator": "delete_guard", "line_text": "if (!mac_) {", "index": 0, "reason": "EVP_MAC_fetch returning null needs the OpenSSL provider to fail (out of memory or a missing HMAC implementation); there is no seam to inject that. NOT PROVABLY EQUIVALENT, only untestable without fault injection into OpenSSL."},
+        {"operator": "true_false", "line_text": "return false;", "index": 0, "reason": "Failure path of EVP_MAC_fetch (see line 195): needs an OpenSSL failure to reach. NOT PROVABLY EQUIVALENT, only untestable without fault injection into OpenSSL."},
+        {"operator": "delete_guard", "line_text": "if (!ctx_) {", "index": 0, "reason": "EVP_MAC_CTX_new returning null needs an allocation failure inside OpenSSL; no seam to inject it. NOT PROVABLY EQUIVALENT, only untestable without fault injection into OpenSSL."},
+        {"operator": "true_false", "line_text": "return false;", "index": 0, "reason": "Failure path of EVP_MAC_CTX_new (see line 201). NOT PROVABLY EQUIVALENT, only untestable without fault injection into OpenSSL."},
+        {"operator": "int_plus", "line_text": "\"digest\", const_cast<char*>(\"SHA256\"), 0),", "index": 0, "reason": "Same as the SHA256 parameter in sign(): the digest name is read through the pointer as a C string, so a data_size of 1 instead of 0 selects the same SHA256 (observed: every signature unchanged)."},
+        {"operator": "true_false", "line_text": "return false;", "index": 0, "reason": "Failure path of the keyed EVP_MAC_init: with a 1..256 byte key and a fixed SHA256 digest it cannot fail, and there is no seam to make it. NOT PROVABLY EQUIVALENT, only untestable without fault injection into OpenSSL."},
+        {"operator": "delete_guard", "line_text": "if (!ctx_legacy_) {", "index": 0, "reason": "Legacy OpenSSL 1.1 branch (#else): not compiled in this build or in CI. Not testable here."},
+        {"operator": "negate_condition", "line_text": "if (!ctx_legacy_) {", "index": 0, "reason": "Legacy OpenSSL 1.1 branch (#else): not compiled in this build or in CI. Not testable here."},
+        {"operator": "true_false", "line_text": "return false;", "index": 0, "reason": "Legacy OpenSSL 1.1 branch (#else): not compiled in this build or in CI. Not testable here."},
+        {"operator": "delete_guard", "line_text": "if (!HMAC_Init_ex(ctx_legacy_,", "index": 0, "reason": "Legacy OpenSSL 1.1 branch (#else): not compiled in this build or in CI. Not testable here."},
+        {"operator": "negate_condition", "line_text": "if (!HMAC_Init_ex(ctx_legacy_,", "index": 0, "reason": "Legacy OpenSSL 1.1 branch (#else): not compiled in this build or in CI. Not testable here."},
+        {"operator": "true_false", "line_text": "return false;", "index": 0, "reason": "Legacy OpenSSL 1.1 branch (#else): not compiled in this build or in CI. Not testable here."},
+        {"operator": "delete_guard", "line_text": "if (ctx_) { EVP_MAC_CTX_free(ctx_); ctx_ = nullptr; }", "index": 0, "reason": "EVP_MAC_CTX_free(nullptr) is a documented no-op and the pointer is set to null on the next statement, so the guard only skips a call that does nothing."},
+        {"operator": "negate_condition", "line_text": "if (ctx_) { EVP_MAC_CTX_free(ctx_); ctx_ = nullptr; }", "index": 0, "reason": "With the condition negated the context is simply not freed: the only difference is a leak, which an assertion cannot see on this toolchain (LeakSanitizer in the ASan tier would). After destroy() initialized_ is false, so no signing can use the stale pointer."},
+        {"operator": "delete_guard", "line_text": "if (mac_) { EVP_MAC_free(mac_); mac_ = nullptr; }", "index": 0, "reason": "EVP_MAC_free(nullptr) is a documented no-op and the pointer is set to null on the next statement, so the guard only skips a call that does nothing."},
+        {"operator": "negate_condition", "line_text": "if (mac_) { EVP_MAC_free(mac_); mac_ = nullptr; }", "index": 0, "reason": "With the condition negated the EVP_MAC is simply not freed: the only difference is a leak, which an assertion cannot see on this toolchain (LeakSanitizer in the ASan tier would)."},
+        {"operator": "delete_guard", "line_text": "if (ctx_legacy_) { HMAC_CTX_free(ctx_legacy_); ctx_legacy_ = nullptr; }", "index": 0, "reason": "Legacy OpenSSL 1.1 branch (#else): not compiled in this build or in CI. Not testable here."},
+        {"operator": "negate_condition", "line_text": "if (ctx_legacy_) { HMAC_CTX_free(ctx_legacy_); ctx_legacy_ = nullptr; }", "index": 0, "reason": "Legacy OpenSSL 1.1 branch (#else): not compiled in this build or in CI. Not testable here."},
+        {"operator": "int_plus", "line_text": "secret_len_ = 0;", "index": 0, "reason": "secret_len_ is never read between destroy() and the next init_impl(), which assigns it before use; the value left behind by destroy() is not observable."},
+        {"operator": "swap_assignments", "line_text": "secret_len_ = 0;", "index": 0, "reason": "secret_len_ = 0 and initialized_ = false set independent members; their order cannot be observed."}
+      ]
+    },
+    "binance_environment": {
+      "path": "native/include/hengyuan/binance_environment.hpp",
+      "targets": ["test_binance_environment", "test_binance_query_signing", "test_binance_ws_api_signing"],
+      "ctest_regex": "BoundHmacCredentialsTest|EnvironmentBinding|EnvironmentBindingWsApi|IsValidApiKey|OperatorBindings|AppendLiteral|AppendPercentEncoded|BuildCanonicalQuery|BuildSignedQueryFixture|QuerySigningClockToken|WsApiRequestCosts|WsApiRequestTypes|WsApiSigningTest|WsApiUnsignedRequests",
+      "skip": [],
+      "equivalent": [
+        {"operator": "swap_assignments", "line_text": "copy.api_key_env_key_ = api_key_env;", "index": 0, "reason": "The two assignments set independent members of the copy (the api-key name and the secret name); their order cannot be observed."},
+        {"operator": "swap_assignments", "line_text": "p.endpoint_allowlist.hosts[0] = \"testnet.binance.vision\";", "index": 0, "reason": "The two assignments set independent members of a local policy (the first host slot and the count); their order cannot be observed."},
+        {"operator": "swap_assignments", "line_text": "p.ws_api_allowlist.hosts[0] = \"ws-api.testnet.binance.vision\";", "index": 0, "reason": "The two assignments set independent members of a local policy (the first host slot and the count); their order cannot be observed."},
+        {"operator": "delete_guard", "line_text": "if (api_key_len_ == 0) { written = 0; return true; }", "index": 0, "reason": "With api_key_len_ == 0 the general path below gives the same answer: `out.size() < 0` is false, memcpy copies zero bytes and written is set to 0 with true returned. The guard only repeats that result."},
+        {"operator": "int_plus", "line_text": "if (api_key_len_ == 0) { written = 0; return true; }", "index": 0, "reason": "The mutated guard tests for a length of 1. is_valid_api_key() at bind time admits only keys of the fixed valid length, so a bound key is never 1 byte long and the branch is unreachable; length 0 is handled identically by the general path (see the delete_guard entry)."},
+        {"operator": "swap_assignments", "line_text": "creds->api_key_unlock_fn_ = b.unlock;", "index": 0, "reason": "The two assignments set independent members (the unlock function pointer and the locked flag), neither read in between; their order cannot be observed."}
+      ]
+    },
+    "rest_account_fetcher": {
+      "path": "native/include/hengyuan/rest_account_fetcher.hpp",
+      "targets": ["test_rest_account_fetcher"],
+      "ctest_regex": "AccountFetchOutcomeOf|FetchExchangeAccountUid|RealClientTest|RealClientThread|RestAccountFetcherFake",
+      "skip": [],
+      "equivalent": []
+    },
+    "binance_submit_adapter": {
+      "path": "native/include/hengyuan/binance_submit_adapter.hpp",
+      "targets": ["test_binance_submit_adapter"],
+      "ctest_regex": "BinanceSubmitAdapter|BoundCredentialsFixture|SubmitAdapterOrchestratorTest",
+      "skip": [],
+      "equivalent": []
+    }
+  }
+}

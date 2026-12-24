@@ -3,6 +3,8 @@
 #include <hengyuan/binance_market_event.hpp>
 #include <hengyuan/event_recorder.hpp>
 
+#include "test_helpers/temp_directory.hpp"
+
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -13,18 +15,12 @@ using hy::EventRecorder;
 using hy::EventType;
 using hy::Side;
 
-namespace {
-std::filesystem::path temp_hyf() {
-    return std::filesystem::temp_directory_path() / "hy_test_recorder.hyf";
-}
-}  // namespace
-
 TEST(EventRecorder, OpenWriteClose) {
-    auto path = temp_hyf();
-    std::filesystem::remove(path);
+    const hy::test_helpers::TempDirectory temp;
+    const auto path = temp.file("recorder.hyf");
 
     EventRecorder rec;
-    ASSERT_TRUE(rec.open(path.string()));
+    ASSERT_TRUE(rec.open(path));
     EXPECT_TRUE(rec.is_open());
 
     for (std::uint64_t i = 0; i < 10; ++i) {
@@ -39,17 +35,15 @@ TEST(EventRecorder, OpenWriteClose) {
     EXPECT_EQ(rec.records_written(), 10u);
     rec.close();
     EXPECT_FALSE(rec.is_open());
-
-    std::filesystem::remove(path);
 }
 
 TEST(EventRecorder, HeaderAndRecordsReadBack) {
-    auto path = temp_hyf();
-    std::filesystem::remove(path);
+    const hy::test_helpers::TempDirectory temp;
+    const auto path = temp.file("recorder.hyf");
 
     {
         EventRecorder rec;
-        ASSERT_TRUE(rec.open(path.string()));
+        ASSERT_TRUE(rec.open(path));
         for (std::uint64_t i = 0; i < 5; ++i) {
             BinanceMarketEvent ev{};
             ev.event_id = i * 100;
@@ -87,19 +81,16 @@ TEST(EventRecorder, HeaderAndRecordsReadBack) {
         EXPECT_EQ(ev.type, EventType::DepthDelta);
         EXPECT_EQ(ev.side, Side::Sell);
     }
-
-    f.close();
-    std::filesystem::remove(path);
 }
 
 TEST(EventRecorder, FlushAcrossBufferBoundary) {
-    auto path = temp_hyf();
-    std::filesystem::remove(path);
+    const hy::test_helpers::TempDirectory temp;
+    const auto path = temp.file("recorder.hyf");
 
     const std::uint64_t n = EventRecorder::kBufferRecords * 2 + 17;
     {
         EventRecorder rec;
-        ASSERT_TRUE(rec.open(path.string()));
+        ASSERT_TRUE(rec.open(path));
         for (std::uint64_t i = 0; i < n; ++i) {
             BinanceMarketEvent ev{};
             ev.event_id = i;
@@ -112,8 +103,6 @@ TEST(EventRecorder, FlushAcrossBufferBoundary) {
 
     auto file_size = std::filesystem::file_size(path);
     EXPECT_EQ(file_size, 64u + n * sizeof(BinanceMarketEvent));
-
-    std::filesystem::remove(path);
 }
 
 TEST(EventRecorder, RecordWithoutOpenIsNoOp) {

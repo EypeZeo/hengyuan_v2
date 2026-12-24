@@ -186,6 +186,7 @@ constexpr const char* kFlow = "include/hengyuan/operator_resolution_flow.hpp";
 constexpr const char* kTransport = "include/hengyuan/operator_resolution_transport.hpp";
 constexpr const char* kClient = "include/hengyuan/binance_private_rest.hpp";
 constexpr const char* kEnvironment = "include/hengyuan/binance_environment.hpp";
+constexpr const char* kPreflightHarness = "src/live_submit_preflight_harness.cpp";
 constexpr const char* kCli = "include/hengyuan/operator_resolution_cli.hpp";
 constexpr const char* kTerminal = "include/hengyuan/operator_resolution_terminal.hpp";
 constexpr const char* kTool = "include/hengyuan/operator_resolution_tool.hpp";
@@ -320,10 +321,9 @@ TEST(OperatorResolutionGuard, TheScannerHelpersHaveKnownAnswers) {
     EXPECT_TRUE(call_args(code_only("// enc(a, b)\nconst char* s = \"enc(a, b)\";"), "enc").empty());
 }
 
-TEST(OperatorResolutionGuard, TheOperatorEventIsNamedOnlyByItsDefinitionTheCodecAndTheReader) {
+TEST(OperatorResolutionGuard, TheOperatorEventIsNamedOnlyByItsDefinitionAndItsOwners) {
     expect_named_only_in("OrderOperatorResolved",
                          {{kTrail, 2, "the enumerator and its name in audit_event_name()"},
-                          {kCodec, 1, "is_legal_audit_event_type_for_version(): the one version that may carry it"},
                           {kSink, 2, "the recovery scan recognising the frame, and append_operator_resolution() recognising "
                                      "the one record it may write (R3-0) -- neither constructs one"},
                           {kFlow, 1, "the one frame the tool builds, from a checkpoint and a conclusion (R3a)"}});
@@ -411,18 +411,15 @@ TEST(OperatorResolutionGuard, TheWriteVersionIsAssignedByTheRecoveryScanAndByThe
         }
     }
     for (const std::string& f : elsewhere) ADD_FAILURE() << f << " names write_version_";
-    EXPECT_EQ(assignments, 3u)
-        << "write_version_ is set exactly three times: from the highest version the recovery scan saw, and to 6 right after "
-           "append_operator_resolution() has had an operator frame acknowledged, and to 6 right after append_never_sent() has "
-           "had a closure frame acknowledged (Q23 S4: this was two until then, and moving it is a reviewed edit of this "
-           "test). A fourth assignment is a way to write the first v6 frame of a store without a v6 frame ever having been "
-           "there (or to go back to v5 after one)";
+    EXPECT_EQ(assignments, 5u)
+        << "the scan selects the recovered version, and each typed writer advances it after durable acknowledgement. "
+           "A further assignment is a way to write the first v6 frame of a store without a v6 frame ever having been there "
+           "(or to go back to v5 after one)";
     const std::string scan = function_body(sink->code, "run_recovery_scan_impl");
     ASSERT_FALSE(scan.empty());
     EXPECT_EQ(count_assignments(scan, "write_version_"), 1u) << "the first assignment belongs to the recovery scan";
-    // ...and each of the other two comes AFTER its append was acknowledged, never before: a refused or failed append leaves
-    // the version alone.
-    for (const char* writer : {"append_operator_resolution", "append_never_sent"}) {
+    // Each typed writer advances the version after acknowledgement.
+    for (const char* writer : {"append_cancel_prepared", "append_operator_resolution", "append_never_sent", "append_scope_control"}) {
         const std::string append = function_body(sink->code, writer);
         ASSERT_FALSE(append.empty()) << writer;
         EXPECT_EQ(count_assignments(append, "write_version_"), 1u) << "one assignment belongs to " << writer << "()";
@@ -434,7 +431,7 @@ TEST(OperatorResolutionGuard, TheWriteVersionIsAssignedByTheRecoveryScanAndByThe
     }
 }
 
-TEST(OperatorResolutionGuard, TheOnlyProductionEncoderCallPassesItsOwnVersionAndHasThreeCallers) {
+TEST(OperatorResolutionGuard, TheOnlyProductionEncoderCallPassesItsOwnVersion) {
     std::size_t total_calls = 0;
     for (const SourceFile& f : production_sources()) {
         const std::vector<std::vector<std::string>> calls = call_args(f.code, "encode_order_event_frame");
@@ -449,12 +446,12 @@ TEST(OperatorResolutionGuard, TheOnlyProductionEncoderCallPassesItsOwnVersionAnd
     }
     EXPECT_EQ(total_calls, 1u);
 
-    // append_impl() is where that version comes from: the store's write version for append_durable(), 6 for the operator
-    // frame and for the Q23 closure frame -- and each 6 is passed only from inside its own writer.
+    // append_impl() is where that version comes from: the store's write version for append_durable() and the proven
+    // cancellation restoration, and 6 for the cancel preparation, operator, and Q23 closure frames.
     const SourceFile* sink = find_source(kSink);
     ASSERT_NE(sink, nullptr);
     const std::vector<std::vector<std::string>> impl_calls = call_args(sink->code, "append_impl");
-    ASSERT_EQ(impl_calls.size(), 3u);
+    ASSERT_EQ(impl_calls.size(), 6u);
     std::size_t with_write_version = 0;
     std::size_t with_v6 = 0;
     for (const std::vector<std::string>& args : impl_calls) {
@@ -462,13 +459,17 @@ TEST(OperatorResolutionGuard, TheOnlyProductionEncoderCallPassesItsOwnVersionAnd
         if (args.back() == "write_version_") ++with_write_version;
         if (args.back() == "kFrameFormatVersionV6") ++with_v6;
     }
-    EXPECT_EQ(with_write_version, 1u);
-    EXPECT_EQ(with_v6, 2u);
-    for (const char* writer : {"append_operator_resolution", "append_never_sent"}) {
+    EXPECT_EQ(with_write_version, 2u);
+    EXPECT_EQ(with_v6, 4u);
+    for (const char* writer : {"append_cancel_prepared", "append_operator_resolution", "append_never_sent", "append_scope_control"}) {
         EXPECT_EQ(count_identifier(function_body(sink->code, writer), "kFrameFormatVersionV6"), 2u)
             << writer << ": the append call and the assignment after it";
     }
     EXPECT_EQ(count_identifier(function_body(sink->code, "append_durable"), "write_version_"), 1u);
+    const std::string not_sent = function_body(sink->code, "append_cancel_not_sent");
+    ASSERT_FALSE(not_sent.empty());
+    EXPECT_EQ(count_identifier(not_sent, "write_version_"), 1u)
+        << "proven pre-write refusal restores the store's current format version";
 }
 
 TEST(OperatorResolutionGuard, FormatVersionSixIsNamedOnlyByCodecSinkAndReadOnlyExport) {
@@ -824,9 +825,8 @@ TEST(OperatorResolutionGuard, ThePortsHaveNoFreeTextAccountSummaryLeft) {
 //  17. The tool's headers and entry point are a closed set: each is included by exactly the files that need it; the three headers that need
 //      no Boost have an exact include list (so nothing heavy, and nothing of the trading path, comes in unnoticed); the entry point is a
 //      thin main() that connects them to the process.
-//  18. The tool's credentials: EnvironmentBinding's two operator factories are named by the binding header (the definitions) and the
-//      tool's real exchange (the one use each) and nothing else, the private helper that builds them by nothing but the factories, and
-//      nothing of the tool names the trading factories.
+//  18. The two operator bindings are used by the resolver. The Testnet binding is also used by the reset drill.
+//      The factories alone construct the read-only bindings, and the resolver uses only those factories.
 //  19. The order of events in the tool: the exchange (credentials) is asked for before the key material is read, the KEK is wiped once the ring
 //      holds it, both logs are open -- the audit log in OperatorOpen mode -- before the session begins, --list never begins one, and the
 //      procedure runs once.
@@ -904,10 +904,18 @@ TEST(OperatorResolutionGuard, NothingOfTheToolReachesTheTradingPath) {
     }
 }
 
-TEST(OperatorResolutionGuard, TheToolsBindingsAreNamedByTheBindingHeaderAndTheToolsRealExchangeAlone) {
-    expect_named_only_in("operator_testnet", {{kEnvironment, 1, "the definition"}, {kRealExchange, 1, "the one use"}});
-    expect_named_only_in("operator_production", {{kEnvironment, 1, "the definition"}, {kRealExchange, 1, "the one use"}});
-    expect_named_only_in("with_credential_env_keys", {{kEnvironment, 3, "the definition and the two operator factories"}});
+TEST(OperatorResolutionGuard, ReadOnlyBindingsAreLimitedToTheResolverAndResetModes) {
+    expect_named_only_in("operator_testnet", {{kEnvironment, 1, "the definition"}, {kRealExchange, 1, "the resolver"},
+                                             {kPreflightHarness, 1, "the reset drill"}});
+    const SourceFile* harness = find_source(kPreflightHarness);
+    ASSERT_NE(harness, nullptr);
+    EXPECT_NE(function_body(harness->code, "main").find("reset_drill ? EnvironmentBinding::operator_testnet()"),
+              std::string::npos);
+    EXPECT_NE(function_body(harness->code, "main").find("production_reset ? EnvironmentBinding::operator_production()"),
+              std::string::npos);
+    expect_named_only_in("operator_production", {{kEnvironment, 1, "the definition"}, {kRealExchange, 1, "the resolver"},
+                                                {kPreflightHarness, 1, "the persistent reset process"}});
+    expect_named_only_in("with_credential_env_keys", {{kEnvironment, 4, "the definition, the two operator factories, and the Testnet scope factory"}});
     // ...and nothing of the tool names the TRADING factories: it cannot ask for the key that places orders
     for (const char* f : kToolFiles) {
         const SourceFile* src = find_source(f);
@@ -1051,7 +1059,6 @@ namespace {
 constexpr const char* kBinding = "include/hengyuan/store_binding.hpp";
 constexpr const char* kBindingWriter = "include/hengyuan/store_binding_writer.hpp";
 constexpr const char* kPipelineFile = "include/hengyuan/private_stream_pipeline.hpp";
-constexpr const char* kPreflightHarness = "src/live_submit_preflight_harness.cpp";
 constexpr const char* kPreparedDrill = "src/hy_r6_prepare_drill.cpp";
 
 const char* const kOperatorFiles[] = {kFrame, kRules, kEvidence, kResponse, kConfirmation, kPorts,        kBundle,
@@ -1087,18 +1094,20 @@ TEST(OperatorResolutionGuard, TheToolReadsABindingAndNothingOfItEverWritesOne) {
         << "the uid is the parameter of bind_store(): what the exchange reported for the key in use (rest_account_fetcher.hpp::fetch_exchange_account_uid()), never a "
            "field of a configuration";
     // the preflight harness (M5b-1) is the first process that creates the pipeline: its one bind_store() passes the uid it read from the exchange itself
-    // (fetch_exchange_account_uid() on the client that holds the key in use), the Testnet environment it is bound to, and the wall clock
+    // (fetch_exchange_account_uid() on the client that holds the key in use), the selected environment and the wall clock
     const SourceFile* harness = find_source(kPreflightHarness);
     ASSERT_NE(harness, nullptr);
     const auto harness_binds = call_args(harness->code, "bind_store");
     ASSERT_EQ(harness_binds.size(), 1u);
-    EXPECT_EQ(harness_binds[0], (std::vector<std::string>{"StoreEnvironment::Testnet", "exchange_uid", "reconcile_wall_now_ms()"}))
+    EXPECT_EQ(harness_binds[0], (std::vector<std::string>{"environment", "exchange_uid", "reconcile_wall_now_ms()"}))
         << "the uid is what the exchange reported for the key in use, never a field of a configuration";
     const auto harness_uid_reads = call_args(harness->code, "fetch_exchange_account_uid");
     ASSERT_EQ(harness_uid_reads.size(), 1u);
     EXPECT_EQ(harness_uid_reads[0], (std::vector<std::string>{"client", "exchange_uid"}));
-    EXPECT_EQ(count_identifier(harness->code, "exchange_uid"), 4u)
-        << "declared, read from the exchange, counted for the log (the value itself is never printed), handed to bind_store(): nothing else may set it";
+    EXPECT_EQ(count_identifier(harness->code, "exchange_uid"), 7u)
+        << "declared, read from the exchange, counted, compared with the persistent binding, handed to the kill-switch store "
+           "(SAFE-04: DurableKillSwitchConfig, which binds the sidecar to the account), handed to the opt-in spot ledger store "
+           "(LEDGER-01: DurableSpotLedgerConfig, whose opening snapshot is bound to the account) and handed to bind_store()";
     const SourceFile* prepared_drill = find_source(kPreparedDrill);
     ASSERT_NE(prepared_drill, nullptr);
     const auto prepared_drill_binds = call_args(prepared_drill->code, "ensure_store_binding");
@@ -1132,11 +1141,15 @@ TEST(OperatorResolutionGuard, TheAccountAssetScopeIsDeclaredByTheTradingSideOnly
     const auto declarations = call_args(harness->code, "set_account_scope");
     ASSERT_EQ(declarations.size(), 1u);
     EXPECT_EQ(declarations[0], (std::vector<std::string>{"account_scope"}));
-    // the scope is made of the two assets the order path checks (the probe's base and quote asset), nothing else
+    // the scope is made of the two assets the order path checks (the probe's base and quote asset) and, only with the spot ledger on, the one fee
+    // asset its fills can pay commission in -- nothing else
     const auto adds = call_args(harness->code, "account_scope.add");
-    ASSERT_EQ(adds.size(), 2u);
+    ASSERT_EQ(adds.size(), 3u);
     EXPECT_EQ(adds[0], (std::vector<std::string>{"kProbeBaseAsset"}));
     EXPECT_EQ(adds[1], (std::vector<std::string>{"kProbeQuoteAsset"}));
+    EXPECT_EQ(adds[2], (std::vector<std::string>{"kLedgerFeeAsset"}));
+    EXPECT_NE(harness->code.find("spot_ledger_requested() && !account_scope.add(kLedgerFeeAsset)"), std::string::npos)
+        << "the fee asset is declared only when the spot ledger is on";
     // the probe's environment names the very same two assets: what the order path checks is what the scope kept
     EXPECT_NE(harness->code.find("env.base_asset = kProbeBaseAsset;"), std::string::npos);
     EXPECT_NE(harness->code.find("env.quote_asset = kProbeQuoteAsset;"), std::string::npos);
@@ -1152,10 +1165,14 @@ TEST(OperatorResolutionGuard, TheBindingIsReadByTheToolOnceAndJudgedByTheFlowOnc
     expect_named_only_in("read_store_binding",
                          {{kBinding, 1, "the definition"},
                           {kBindingWriter, 3, "bind_store() reads before and after it writes, ensure_store_binding() once"},
-                          {kTool, 1, "the one read, with the audit sink's own identity"}});
+                          {kTool, 1, "the one read, with the audit sink's own identity"},
+                          {kSink, 1, "recovered Testnet cancellation reads the held store's binding"}});
     expect_named_only_in("judge_store_binding", {{kBinding, 1, "the definition"},
+                                                 {kSink, 2, "scope and account policy installation check the bound store"},
                                                 {kBindingWriter, 1, "ensure_store_binding()"},
-                                                {kFlow, 1, "resolve_order(): the one judgement of a resolution"}});
+                                                {kFlow, 1, "resolve_order(): the one judgement of a resolution"},
+                                                {"include/hengyuan/binance_private_rest.hpp", 1, "durable cancellation checks the exchange account"},
+                                                {kPreflightHarness, 1, "cancellation startup checks the persistent binding"}});
 
     // the tool reads the audit log's own sidecar with the sink's own identity, and hands the session what it read
     const SourceFile* tool = find_source(kTool);

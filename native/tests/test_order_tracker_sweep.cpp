@@ -12,6 +12,7 @@
 //   * drain_reconcile_events() hands the marker to the sink only after every resolution in front of it was durably acknowledged and published, and the
 //     marker itself touches nothing: no durable frame, no audit record, no PositionTruth, no slot.
 #include <gtest/gtest.h>
+#include "reconcile_test_clock.hpp"
 
 #include <hengyuan/order_tracker.hpp>
 
@@ -47,10 +48,22 @@ OrderRecord make_record(const char* coid, OrderState target, std::int64_t qty = 
             rec.transition_to(OrderState::Accepted);
             rec.transition_to(OrderState::PartialFill);
             break;
+        case OrderState::CancelRequested:
+            rec.transition_to(OrderState::Accepted);
+            rec.transition_to(OrderState::CancelRequested);
+            break;
         case OrderState::EscalatedToOperator:
             rec.transition_to(OrderState::Ambiguous);
             rec.transition_to(OrderState::EscalatedToOperator);
             break;
+        case OrderState::Intent:
+        case OrderState::Submitting:
+        case OrderState::Filled:
+        case OrderState::Cancelled:
+        case OrderState::Rejected:
+        case OrderState::Expired:
+        case OrderState::Reconciled:
+        case OrderState::NeverSent:
         default:
             break;
     }
@@ -106,11 +119,11 @@ protected:
     std::size_t next_slot_{0};
 
     void track(const OrderRecord& rec, std::int64_t now_ms = 0) {
-        ASSERT_TRUE(tracker_.track(InFlightHandle{next_slot_++, 1}, rec, now_ms));
+        ASSERT_TRUE(tracker_.track(InFlightHandle{next_slot_++, 1}, rec, hy::test::reconcile_at_ms(now_ms)));
     }
     void post(std::uint64_t epoch) { ASSERT_TRUE(requests_.try_push(SweepRequest{epoch})); }
-    void tick(std::int64_t now_ms) { poll_once(tracker_, inbound_, outbound_, port_, policy_, now_ms, OrderRecord::kClockUnset, &job_); }
-    void tick_without_sweep(std::int64_t now_ms) { poll_once(tracker_, inbound_, outbound_, port_, policy_, now_ms); }
+    void tick(std::int64_t now_ms) { poll_once(tracker_, inbound_, outbound_, port_, policy_, hy::test::reconcile_at_ms(now_ms), OrderRecord::kClockUnset, &job_); }
+    void tick_without_sweep(std::int64_t now_ms) { poll_once(tracker_, inbound_, outbound_, port_, policy_, hy::test::reconcile_at_ms(now_ms)); }
 };
 
 }  // namespace
@@ -119,7 +132,7 @@ protected:
 
 TEST(OrderTrackerSweepBookkeeping, AnAnswerBelongsToOneEpochAndAFreshSlotStartsUnanswered) {
     OrderTracker tracker;
-    ASSERT_TRUE(tracker.track(InFlightHandle{0, 1}, make_record("HY-A", OrderState::Accepted), 0));
+    ASSERT_TRUE(tracker.track(InFlightHandle{0, 1}, make_record("HY-A", OrderState::Accepted), hy::test::reconcile_at_ms(0)));
     EXPECT_EQ(tracker.answered_epoch("HY-A"), 0U);
     EXPECT_EQ(tracker.count_unanswered(5), 1U);
     tracker.note_answered("HY-A", 5);
@@ -128,7 +141,7 @@ TEST(OrderTrackerSweepBookkeeping, AnAnswerBelongsToOneEpochAndAFreshSlotStartsU
     EXPECT_EQ(tracker.count_unanswered(6), 1U) << "a newer epoch starts with every order unanswered again";
 
     tracker.untrack("HY-A");
-    ASSERT_TRUE(tracker.track(InFlightHandle{0, 2}, make_record("HY-B", OrderState::Accepted), 0));
+    ASSERT_TRUE(tracker.track(InFlightHandle{0, 2}, make_record("HY-B", OrderState::Accepted), hy::test::reconcile_at_ms(0)));
     EXPECT_EQ(tracker.answered_epoch("HY-B"), 0U) << "the reused slot must not inherit the previous order's answer";
     EXPECT_EQ(tracker.answered_epoch("HY-GONE"), 0U);
     tracker.note_answered("HY-GONE", 5);  // not tracked: ignored, no crash
@@ -136,11 +149,12 @@ TEST(OrderTrackerSweepBookkeeping, AnAnswerBelongsToOneEpochAndAFreshSlotStartsU
 
 TEST(OrderTrackerSweepBookkeeping, OnlyOrdersThatCanBePolledAreWaitedFor) {
     OrderTracker tracker;
-    ASSERT_TRUE(tracker.track(InFlightHandle{0, 1}, make_record("HY-AMB", OrderState::Ambiguous), 0));
-    ASSERT_TRUE(tracker.track(InFlightHandle{1, 1}, make_record("HY-LIVE", OrderState::Accepted), 0));
-    ASSERT_TRUE(tracker.track(InFlightHandle{2, 1}, make_record("HY-PART", OrderState::PartialFill), 0));
-    ASSERT_TRUE(tracker.track(InFlightHandle{3, 1}, make_record("HY-ESC", OrderState::EscalatedToOperator), 0));
-    EXPECT_EQ(tracker.count_unanswered(1), 3U) << "the escalated one is never asked about, so the sweep does not wait for it";
+    ASSERT_TRUE(tracker.track(InFlightHandle{0, 1}, make_record("HY-AMB", OrderState::Ambiguous), hy::test::reconcile_at_ms(0)));
+    ASSERT_TRUE(tracker.track(InFlightHandle{1, 1}, make_record("HY-LIVE", OrderState::Accepted), hy::test::reconcile_at_ms(0)));
+    ASSERT_TRUE(tracker.track(InFlightHandle{2, 1}, make_record("HY-PART", OrderState::PartialFill), hy::test::reconcile_at_ms(0)));
+    ASSERT_TRUE(tracker.track(InFlightHandle{3, 1}, make_record("HY-CANCEL", OrderState::CancelRequested), hy::test::reconcile_at_ms(0)));
+    ASSERT_TRUE(tracker.track(InFlightHandle{4, 1}, make_record("HY-ESC", OrderState::EscalatedToOperator), hy::test::reconcile_at_ms(0)));
+    EXPECT_EQ(tracker.count_unanswered(1), 4U) << "CancelRequested is pollable; only the escalated one is never asked about";
     EXPECT_EQ(tracker.count_unknown_fate(), 1U) << "...but its fate is unknown, and that is reported";
 }
 
@@ -150,7 +164,7 @@ TEST(OrderTrackerSweepBookkeeping, AnEscalationIsRememberedAfterTheOrderLeftTheT
     tracker.note_escalated();
     tracker.note_escalated();
     EXPECT_EQ(tracker.count_unknown_fate(), 2U);
-    ASSERT_TRUE(tracker.track(InFlightHandle{0, 1}, make_record("HY-ESC", OrderState::EscalatedToOperator), 0));
+    ASSERT_TRUE(tracker.track(InFlightHandle{0, 1}, make_record("HY-ESC", OrderState::EscalatedToOperator), hy::test::reconcile_at_ms(0)));
     EXPECT_EQ(tracker.count_unknown_fate(), 3U);
     tracker.untrack("HY-ESC");
     EXPECT_EQ(tracker.count_unknown_fate(), 2U) << "an order that was tracked and then untracked leaves only the escalation counter";
@@ -248,6 +262,27 @@ TEST_F(SweepTrackerTest, ASameStateAnswerIsDefinite_AndTheNextEpochAsksAgain) {
     events = pop_all(outbound_);
     ASSERT_EQ(events.size(), 1U);
     EXPECT_EQ(events[0].sweep_epoch, 2U);
+}
+
+TEST_F(SweepTrackerTest, CancelRequestedIsAnsweredAndItsFillProgressPrecedesTheMarker) {
+    OrderRecord rec = make_record("HY-CANCEL", OrderState::CancelRequested);
+    rec.filled_qty_ticks = 40;
+    rec.avg_fill_price_ticks = 5000;
+    track(rec);
+    exchange_.answers["HY-CANCEL"] = found(OrderState::CancelRequested, 60, 5000);
+    post(1);
+    tick(1000);
+
+    const std::vector<ReconcileEvent> events = pop_all(outbound_);
+    ASSERT_EQ(events.size(), 2U);
+    EXPECT_EQ(events[0].kind, ReconcileEventKind::Resolution);
+    EXPECT_EQ(events[0].prior_state, OrderState::CancelRequested);
+    EXPECT_EQ(events[0].resulting_state, OrderState::CancelRequested);
+    EXPECT_EQ(events[0].fill_delta_qty_ticks, 20);
+    EXPECT_TRUE(is_marker(events[1]));
+    EXPECT_EQ(events[1].sweep_unresolved, 0U);
+    EXPECT_EQ(tracker_.answered_epoch("HY-CANCEL"), 1U);
+    EXPECT_EQ(tracker_.count(), 1U) << "identified as still pending: keep polling to an exchange-final state";
 }
 
 TEST_F(SweepTrackerTest, AnAmbiguousOrderFoundStillLiveIsAnsweredAndStaysTracked) {
@@ -367,6 +402,33 @@ TEST_F(SweepTrackerTest, AResolutionTheFullRingRefusedIsNotAnAnswerAndHoldsTheMa
     EXPECT_EQ(events[0].resulting_state, OrderState::Filled);
     EXPECT_TRUE(is_marker(events[1]));
     EXPECT_FALSE(job_.running());
+}
+
+TEST_F(SweepTrackerTest, SameStateFillProgressRefusedByAFullRingIsNotAnAnswerAndKeepsItsBaseline) {
+    for (std::size_t i = 0; i < ReconcileEventRing::capacity(); ++i) ASSERT_TRUE(outbound_.try_push(ReconcileEvent{}));
+    OrderRecord rec = make_record("HY-CANCEL", OrderState::CancelRequested);
+    rec.filled_qty_ticks = 40;
+    rec.avg_fill_price_ticks = 5000;
+    track(rec);
+    exchange_.answers["HY-CANCEL"] = found(OrderState::CancelRequested, 60, 5000);
+    post(1);
+    tick(1000);
+
+    EXPECT_EQ(tracker_.answered_epoch("HY-CANCEL"), 0U);
+    EXPECT_TRUE(job_.running());
+    tracker_.for_each_active([](InFlightHandle, OrderRecord& current, std::int64_t) {
+        EXPECT_EQ(current.state, OrderState::CancelRequested);
+        EXPECT_EQ(current.filled_qty_ticks, 40) << "backpressure must leave the old baseline so the same delta is retried";
+    });
+
+    (void)pop_all(outbound_);
+    tick(1500);  // past the sweep retry interval, well inside the ordinary live cadence
+    const std::vector<ReconcileEvent> events = pop_all(outbound_);
+    ASSERT_EQ(events.size(), 2U);
+    EXPECT_EQ(events[0].resulting_state, OrderState::CancelRequested);
+    EXPECT_EQ(events[0].fill_delta_qty_ticks, 20);
+    EXPECT_TRUE(is_marker(events[1]));
+    EXPECT_EQ(tracker_.answered_epoch("HY-CANCEL"), 1U);
 }
 
 TEST_F(SweepTrackerTest, AMarkerTheFullRingRefusedIsRetriedNextTickAndNeverLost) {
@@ -683,7 +745,7 @@ TEST_F(SweepDrainTest, ARealSweepEndToEndThroughTheRingsLeavesMemoryConsistentAt
     ASSERT_TRUE(inbound.try_push(ReconcileIngress{h, rec}));
     ASSERT_TRUE(requests.try_push(SweepRequest{11}));
 
-    poll_once(tracker, inbound, events_, port, ReconcilePollPolicy{}, 1000, OrderRecord::kClockUnset, &job);
+    poll_once(tracker, inbound, events_, port, ReconcilePollPolicy{}, hy::test::reconcile_at_ms(1000), OrderRecord::kClockUnset, &job);
     drain(&sink_, &publisher_);
 
     ASSERT_EQ(seen_.calls.size(), 1U);
@@ -692,4 +754,54 @@ TEST_F(SweepDrainTest, ARealSweepEndToEndThroughTheRingsLeavesMemoryConsistentAt
     EXPECT_FALSE(seen_.calls[0].slot_held);
     EXPECT_EQ(seen_.calls[0].net_qty, 100);
     EXPECT_EQ(seen_.calls[0].durable_frames, 1U);
+}
+
+TEST_F(SweepTrackerTest, CapacityDroppedInboundOrderFailsClosedInSweepUnresolved) {
+    const auto t0 = hy::test::reconcile_at_ms(1000);
+    char coid[32];
+    for (std::size_t i = 0; i < OrderTracker::capacity(); ++i) {
+        std::snprintf(coid, sizeof(coid), "HY-FULL-%zu", i);
+        ASSERT_TRUE(tracker_.track(InFlightHandle{i, 1}, make_record(coid, OrderState::Ambiguous), t0));
+        exchange_.answers[coid] = filled_all();
+    }
+    ASSERT_TRUE(inbound_.try_push(ReconcileIngress{InFlightHandle{99, 1}, make_record("HY-LOST", OrderState::Ambiguous)}));
+    ASSERT_TRUE(requests_.try_push(SweepRequest{1}));
+
+    // Poll enough ticks to answer/untrack all 64 tracked orders (max_queries_per_tick defaults to 16).
+    std::vector<ReconcileEvent> events;
+    for (int tick = 0; tick < 8; ++tick) {
+        poll_once(tracker_, inbound_, outbound_, port_, policy_, hy::test::reconcile_at_ms(1000 + tick * 100),
+                  OrderRecord::kClockUnset, &job_);
+        auto batch = pop_all(outbound_);
+        events.insert(events.end(), batch.begin(), batch.end());
+    }
+
+    EXPECT_EQ(tracker_.count(), 0U);
+    EXPECT_EQ(tracker_.ingress_stats().dropped_capacity_exhausted, 1U);
+    EXPECT_EQ(tracker_.ingress_stats().last_dropped_coid.view(), "HY-LOST");
+    ASSERT_EQ(marker_count(events), 1U);
+    const auto it = std::find_if(events.begin(), events.end(), is_marker);
+    ASSERT_NE(it, events.end());
+    EXPECT_EQ(it->sweep_epoch, 1U);
+    EXPECT_EQ(it->sweep_unresolved, 1U) << "capacity-dropped inbound order must keep sweep fail-closed";
+}
+
+TEST_F(SweepTrackerTest, DuplicateInboundDropIsObservedWithoutFalselyFailingSweep) {
+    const auto t0 = hy::test::reconcile_at_ms(1000);
+    ASSERT_TRUE(tracker_.track(InFlightHandle{0, 1}, make_record("HY-ONCE", OrderState::Ambiguous), t0));
+    exchange_.answers["HY-ONCE"] = filled_all();
+
+    ASSERT_TRUE(inbound_.try_push(ReconcileIngress{InFlightHandle{1, 1}, make_record("HY-ONCE", OrderState::Ambiguous)}));
+    ASSERT_TRUE(requests_.try_push(SweepRequest{2}));
+
+    poll_once(tracker_, inbound_, outbound_, port_, policy_, t0, OrderRecord::kClockUnset, &job_);
+    const auto events = pop_all(outbound_);
+
+    EXPECT_EQ(tracker_.ingress_stats().dropped_duplicate_coid, 1U);
+    EXPECT_EQ(tracker_.ingress_stats().last_dropped_status, OrderTrackStatus::DuplicateClientOrderId);
+    ASSERT_EQ(marker_count(events), 1U);
+    const auto it = std::find_if(events.begin(), events.end(), is_marker);
+    ASSERT_NE(it, events.end());
+    EXPECT_EQ(it->sweep_epoch, 2U);
+    EXPECT_EQ(it->sweep_unresolved, 0U) << "duplicate COID is already tracked and answered; sweep stays clean";
 }

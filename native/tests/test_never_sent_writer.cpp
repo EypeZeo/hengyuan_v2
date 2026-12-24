@@ -20,6 +20,8 @@
 // A scenario that reopens a store many times uses a fresh file name each time (see the fixture): deleting a log and creating a
 // file of the same name a moment later races a real-time antivirus scanner on a Windows host.
 
+#include "durable_log_store_test_hooks.hpp"
+
 #include <gtest/gtest.h>
 #include <hengyuan/durable_audit_archive.hpp>
 #include <hengyuan/durable_audit_sink.hpp>
@@ -350,11 +352,11 @@ protected:
         f.log_before = log_bytes();
         f.anchor_before = anchor_bytes();
         f.log_size_before = f.log_before.size();
-        std::error_code ec;
-        // The tip anchor is written to <tip>.tmp and then moved over <tip>: a DIRECTORY with that name makes the write fail, after
-        // the frame itself was appended and fsynced -- exactly the "fsync of the frame happened, the anchor did not" window.
-        EXPECT_TRUE(fs::create_directory(base_path_ + ".tip.tmp", ec)) << ec.message();
+        // The next tip-anchor write fails, after the frame itself was appended and fsynced -- exactly the "fsync of the frame happened, the
+        // anchor did not" window. (AUDIT-TIP-01: the anchor is overwritten in place, so the directory at <tip>.tmp this used to put in its
+        // way no longer stands in it; the seam fails the write itself.)
         {
+            const AnchorWriteFailureSeamGuard fault(1);
             const auto sink = open();
             f.result = sink->append_never_sent(target_of(history), closure(order), 9000);
             f.fenced = sink->fenced();
@@ -364,7 +366,6 @@ protected:
             f.later_closure = sink->append_never_sent(target_of(history), closure(order), 9002);
         }
         f.log_size_after = log_bytes().size();
-        fs::remove(base_path_ + ".tip.tmp", ec);  // the obstacle goes away, like the fault that caused it
         return f;
     }
 };
@@ -1105,9 +1106,8 @@ TEST_F(NeverSentWriterTest, ThePortAnswersWhatTheOrchestratorActsOnForEveryOutco
 
     // failed: the frame is appended, its tip anchor cannot be written
     write_history(history);
-    std::error_code ec;
-    ASSERT_TRUE(fs::create_directory(base_path_ + ".tip.tmp", ec)) << ec.message();
     {
+        const AnchorWriteFailureSeamGuard fault(1);
         const auto sink = open();
         const ClosureAppendResult r = make_durable_order_audit_port(*sink).append_never_sent(target, closure(kA), 9000);
         EXPECT_EQ(r.status, ClosureAppendStatus::Failed);

@@ -8,7 +8,7 @@ What it answers -- three facts the offline operator tool and the store binding a
   3. Do the read endpoints the operator tool uses (order, allOrders, openOrders) answer for this key?
 
 What it does NOT do: place, cancel or change anything. It sends GET requests only, to testnet.binance.vision only (there is no flag for any other
-host). It never prints the API key, the secret or a signature, and it prints the uid only as "present, N digits". It writes no file.
+host, and redirects are rejected). It never prints the API key, the secret or a signature, and it prints the uid only as "present, N digits". It writes no file.
 The read lag L of allOrders (design section 5) cannot be measured without placing orders and is NOT part of this probe.
 
 Credentials: HENGYUAN_OPERATOR_TESTNET_API_KEY / HENGYUAN_OPERATOR_TESTNET_API_SECRET -- the READ-ONLY operator key the offline tool uses, not the
@@ -68,14 +68,23 @@ def credentials(env_file):
     return key, secret
 
 
+class RejectRedirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 def http_get(path_and_query, headers, timeout):
     """Returns (status, body_text); (None, reason) for a transport failure. The URL (which carries the signature) is never printed."""
     request = urllib.request.Request(BASE + path_and_query, headers=headers, method="GET")
+    opener = urllib.request.build_opener(RejectRedirects())
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310 -- the scheme and host are the constants above
+        with opener.open(request, timeout=timeout) as response:
             return response.status, response.read().decode("utf-8", "replace")
     except urllib.error.HTTPError as err:
-        return err.code, err.read().decode("utf-8", "replace")
+        with err:
+            if 300 <= err.code < 400:
+                return err.code, ""
+            return err.code, err.read().decode("utf-8", "replace")
     except (urllib.error.URLError, OSError, TimeoutError) as err:
         # only the class names: the exception text can carry the host and the URL, which carries the signature
         reason = getattr(err, "reason", None)

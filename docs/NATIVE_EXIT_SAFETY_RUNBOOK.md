@@ -23,7 +23,56 @@ When `KillSwitch` state moves out of `Normal` (see `kill_switch.hpp`), `exit_saf
 | `Rearm` | Always forbidden — requires the re-arm ceremony, a separate human action |
 | `AutoResume` | Always forbidden (ADR-015) |
 
-`determine_emergency_policy()` always returns `OperatorManualOnly` in the current implementation — there is no automated cancel-all-open-orders path. This is deliberate: `EmergencyCancelPolicy::CancelAllKnownOpen` exists as an enum value but is not wired to anything, precisely because automated cancellation during a kill event is exactly the kind of action that should require a human decision, not a background process making it for you.
+`PrivateStreamPipeline` can stage a single cancellation request after `Triggered` or `Latched`. Both staging and claim require an active approval bound to the environment, account, store, runtime activation and symbol. `determine_emergency_policy()` returns `OperatorManualOnly` for account-wide cancellation.
+
+### Owner approval for a recovered order
+
+The control owner provisions a trusted P-256 public key as DER SubjectPublicKeyInfo and sets the maximum grant duration. `OwnerCancelAuthority::create()` allocates a new activation ID. `signing_payload()` produces the binary grant for a symbol, increasing serial number and absolute expiry in exchange milliseconds. The grant is specific to spot cancellation. It encodes a NUL-terminated domain string, version and environment bytes, seven little-endian 64-bit fields (key ID, account UID, store UUID low and high words, activation ID, serial and expiry), and a NUL-padded 20-byte symbol.
+
+An enrolled P-256 YubiKey PIV signing key can sign the exact binary file with PIN entry on the Owner's device. The signer returns the DER ECDSA signature. [YubiKey PIV Tool signing](https://docs.yubico.com/software/yubikey/tools/pivtool/piv-tool-command.html#sign-data)
+
+```powershell
+yubico-piv-tool -a verify-pin --sign -s 9c -A ECCP256 -H SHA256 -i owner-cancel.grant -o owner-cancel.sig
+```
+
+`OwnerCancelAuthority::install()` verifies the signature and expiry against the pinned key and a fresh exchange clock. The active grant is replaced only by a valid grant with a higher serial. Local revocation clears affected grants and prevents their reinstallation during this activation. Each new activation requires a new signature.
+
+The native cancellation process retains the Trading lock while handing the log to the executor. Its control thread stops the private stream, joins its producer, drains the final events and transfers ownership of the sink. The executor scans the latest committed state under the same lock, checks the current kill switch revision, store, signed account UID and order identity, and writes the preparation before sending DELETE. An authorization refusal before HTTP write records `OrderCancelNotSent`. A prepared attempt with an uncertain result is queried by numeric order ID on restart. A working observation keeps it pending.
+
+### Register and run native cancellation
+
+Use an existing, healthy, bound order log and its KEK and wrapped-key file. The native entry covers the BTCUSDT store configuration with symbol ID 0. Keep the log directory and its public-key registration writable only by the trusted local operator. On POSIX, use owner-only permissions (`0600` or `0400`) for the KEK file. Enrollment publishes a new `.owner-cancel.pub` file beside that log and refuses an existing registration. The record binds the key to the verified environment, account and log UUID. The grant directory holds only unsigned payloads and signatures.
+
+```powershell
+& $exe --enroll-cancel-owner PRODUCTION $log $auditKeyId $kekFile $wrappedKeyFile $ownerKeyId $ownerPublicDer
+& $exe --cancel-only PRODUCTION $log $auditKeyId $kekFile $wrappedKeyFile $credentialsFile $controlDir 600
+```
+
+For Spot Testnet use `TESTNET` in both commands and its independent account, log and key. The credentials file uses `HENGYUAN_BINANCE_LIVE_API_KEY` and `HENGYUAN_BINANCE_LIVE_SECRET` in Production, or `HENGYUAN_BINANCE_TESTNET_API_KEY` and `HENGYUAN_BINANCE_TESTNET_SECRET` in Testnet. For a working order the process prints the payload and corresponding signature paths. Sign that payload using the registered hardware key and write the signature to the printed path. The process installs the grant in memory and handles one claimed cancellation before exiting. To recover after an interruption, start the same cancellation command against the same log. Existing pending attempts are reconciled without a signature. New attempts require a signature for the current activation.
+
+### Register a production reset key
+
+Use the DER SubjectPublicKeyInfo of the Owner’s P-256 signing key. Run the command with the producer stopped and the existing, bound production order store available for exclusive access.
+
+```powershell
+& $exe --enroll-reset-owner PRODUCTION $log $auditKeyId $kekFile $wrappedKeyFile $ownerKeyId $resetPublicDer
+```
+
+The command publishes `<log>.owner-reset.pub` in the trusted order store directory and refuses an existing registration. `ProductionResetKey::load()` checks the record against the bound environment, account UID, and store UUID before preparing a reset challenge.
+
+### Run the production reset process
+
+Use the same bound order store and a local, operator-controlled control directory. The read-only credentials file supplies `HENGYUAN_OPERATOR_LIVE_API_KEY` and `HENGYUAN_OPERATOR_LIVE_API_SECRET` for the account bound to that store.
+
+```powershell
+& $exe --owner-reset PRODUCTION $log $auditKeyId $kekFile $wrappedKeyFile $operatorCredentials $controlDir
+```
+
+The process holds the store lock. After recovery and reconciliation, it publishes an `owner-reset-*.grant` challenge for the current persistent kill switch revision. Sign the complete challenge using the enrolled key. Publish the complete DER signature by renaming it to the `.sig` path printed by the process. An expired request, a changed revision or a refused signature prompts a new challenge once the account and private stream are ready.
+
+`Owner reset result: Applied` confirms the persistent state update. The process continues to service the private stream and future reset requests until stopped. An optional final argument limits runtime in seconds. A cold restart recovers the persistent restriction and requires a fresh challenge.
+
+On 2026-11-21 the Spot Testnet reset drill verified the exchange account, bound an isolated order store, and reported an authenticated kill-switch record. The temporary software P-256 signature was accepted. The revision advanced from 0 to 1 with result `Applied` and exit code 0.
 
 ## 3. Operator manual takeover — step by step
 
@@ -218,3 +267,23 @@ $orderId = [long](Read-Host 'Numeric orderId for the archived order')
 ```
 
 Record the report's `problem.http_status` and `problem.exchange_code` from stage `order`. The sampler exits with code 4 on these point-query errors. Record `-2013` separately as a no-such-order response. The resolver classifies `-2026` as an archived order and refuses an `ABSENT` resolution. Simulated responses cover both codes. Direct Testnet observation of `-2026` is pending.
+
+## 8. Rebaselining the spot ledger (manual, written from the code, never drilled)
+
+The opt-in spot ledger (`HY_SPOT_LEDGER=1`) keeps its files beside the audit log: every file is named `<audit-log path>.ledger*` (WAL, tip, checkpoint, projection, the opening snapshot `.ledger.opening*`, and one `.ledger.eN.seed` per rotation). The ledger is bound to that audit store, its environment and the exchange account uid. A rebaseline means starting a new ledger beside the same audit log. There is no command for it and nothing does it automatically: `durable_spot_ledger.hpp:recover` starts at epoch 0 with no files, and `record_opening_snapshot` takes a new opening snapshot from the next authoritative account snapshot.
+
+**When.** Only when the reconcile gate keeps blocking on a balance difference that you can explain from outside the ledger: a deposit or withdrawal, a small-asset conversion, a Testnet reset. A rebaseline forgets every posting made so far, so it also erases a real loss or a real bug. If you cannot say where the difference came from, do not rebaseline; stop and investigate (section 5).
+
+**Before.**
+1. Stop the process. The files are locked while it runs.
+2. Save the gate's last `first difference` line and the final `spot_ledger:` summary line, and write down the explanation and the date. These are the only record of why the old ledger was abandoned.
+3. Check the account's open orders on the exchange. An order that has already filled in part, but that the new ledger has never seen, has its next fill refused with `CumulativeGap` (`spot_ledger_feed.hpp`): the fill is not posted and the gate blocks again, so you would need another rebaseline. Wait until such orders are finished, or rebaseline when every open order is still unfilled (its first fill equals its cumulative quantity). The code has no cancel path; cancel on the exchange yourself if you must.
+
+**Do.**
+1. Move every `<audit-log path>.ledger*` file into a new dated folder on the same disk. Move, do not delete: the old ledger and its seeds are the evidence. Leave the audit log and its other sidecars where they are.
+2. Start the process as before with `HY_SPOT_LEDGER=1`.
+3. Expect `Spot ledger: on (wal_sequence=0)`, then `Spot ledger opening: recorded` once the first authoritative account snapshot arrives, then `Spot ledger reconcile gate: verified`. Until the opening is recorded the order gate stays closed.
+
+**After.** Record the new opening snapshot's date, the folder holding the old files and the explanation next to the saved lines from step 2 of "Before". Keep the old folder; nothing reads it again.
+
+**What this does not cover.** The steps follow the code and no drill has been run; the closest evidence is the Testnet runs that started a bound audit store with no ledger files and reached exactly the three lines above. Who may approve a rebaseline on a production account, what the audit trail must contain, and an in-process command that does the move itself are owner decisions and are not made here. Nothing here is a reason to rebaseline a production ledger.

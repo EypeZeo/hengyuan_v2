@@ -75,6 +75,7 @@ constexpr PrivateRestError kAllErrors[] = {
     PrivateRestError::TlsHandshake,  PrivateRestError::Write,             PrivateRestError::Read,              PrivateRestError::HttpStatus,
     PrivateRestError::JsonParse,     PrivateRestError::MalformedResponse, PrivateRestError::CapacityExceeded,  PrivateRestError::ClockNotFresh,
     PrivateRestError::SigningFailed, PrivateRestError::ClockSkewTooLarge, PrivateRestError::RateLimitExhausted,
+    PrivateRestError::CancelNotAuthorized,
 };
 
 }  // namespace
@@ -90,7 +91,17 @@ TEST(AccountFetchOutcomeOf, EveryErrorHasItsAnswer) {
             case PrivateRestError::ClockNotFresh:
             case PrivateRestError::SigningFailed:
             case PrivateRestError::ClockSkewTooLarge:
-            case PrivateRestError::RateLimitExhausted: expected = AccountFetchOutcome::NotSent; break;
+            case PrivateRestError::RateLimitExhausted:
+            case PrivateRestError::CancelNotAuthorized: expected = AccountFetchOutcome::NotSent; break;
+            case PrivateRestError::Resolve:
+            case PrivateRestError::Connect:
+            case PrivateRestError::TlsHandshake:
+            case PrivateRestError::Write:
+            case PrivateRestError::Read:
+            case PrivateRestError::HttpStatus:
+            case PrivateRestError::JsonParse:
+            case PrivateRestError::MalformedResponse:
+            case PrivateRestError::CapacityExceeded:
             default: expected = AccountFetchOutcome::Failed; break;
         }
         EXPECT_EQ(account_fetch_outcome_of(e), expected) << static_cast<int>(e);
@@ -102,7 +113,8 @@ TEST(AccountFetchOutcomeOf, EveryErrorHasItsAnswer) {
 
 TEST(AccountFetchOutcomeOf, ASuccessIsNeverInventedFromAValueNoOneDefined) {
     EXPECT_EQ(account_fetch_outcome_of(static_cast<PrivateRestError>(200)), AccountFetchOutcome::Failed);
-    EXPECT_EQ(account_fetch_outcome_of(static_cast<PrivateRestError>(15)), AccountFetchOutcome::Failed) << "the first value past the last enumerator";
+    constexpr auto after_last = static_cast<PrivateRestError>(static_cast<int>(kAllErrors[std::size(kAllErrors) - 1]) + 1);
+    EXPECT_EQ(account_fetch_outcome_of(after_last), AccountFetchOutcome::Failed);
 }
 
 // --- the adapter, against a scripted client -----------------------------------------------------------------------------------------
@@ -203,6 +215,25 @@ TEST(FetchExchangeAccountUid, AnErrorLeavesTheUidAlone) {
     }
 }
 
+
+namespace {
+
+// A client that answers "no error" but reports no uid at all.
+struct SilentUidClient {
+    PrivateRestError fetch_account(AccountSnapshot& out, std::uint64_t&) {
+        out = make_snapshot(5);
+        return PrivateRestError::None;
+    }
+};
+
+}  // namespace
+
+TEST(FetchExchangeAccountUid, AGoodAnswerThatReportsNoUidHandsOverZeroNotTheCallersOldValue) {
+    SilentUidClient client;
+    std::uint64_t uid = 4242;
+    EXPECT_EQ(fetch_exchange_account_uid(client, uid), PrivateRestError::None);
+    EXPECT_EQ(uid, 0U) << "the helper starts from zero; whatever the caller held is replaced, never kept";
+}
 TEST(FetchExchangeAccountUid, AnExceptionIsAReadFailureAndNeverEscapes) {
     FakeClient client;
     client.throws = true;

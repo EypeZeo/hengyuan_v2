@@ -65,6 +65,14 @@ enum class AuditEventType : std::uint8_t {
     // Named "NeverSent" and not "NotSent" on purpose: QueryOutcome::NotSent (order_tracker.hpp) already means "a reconcile
     // QUERY never left this process", a statement about a query, and the two must never be mistaken for each other.
     OrderNeverSent = 23,
+    OrderCancelPrepared = 24,  // v6: local cancel intent persisted before sending
+    OrderCancelNotSent = 25,   // v6: restores the working order after a proven pre-write refusal
+    TradeScopeInstalled = 26,
+    TradeScopeRevoked = 27,
+    OrderScopedPrepared = 28,
+    AccountRiskPolicyInstalled = 29,
+    OrderAccountScopedPrepared = 30,
+    OrderRestrictedExitPrepared = 31,
 };
 
 inline const char* audit_event_name(AuditEventType t) noexcept {
@@ -93,6 +101,14 @@ inline const char* audit_event_name(AuditEventType t) noexcept {
         case AuditEventType::UserDataStreamEventObserved: return "USER_DATA_STREAM_EVENT_OBSERVED";
         case AuditEventType::OrderOperatorResolved: return "ORDER_OPERATOR_RESOLVED";
         case AuditEventType::OrderNeverSent: return "ORDER_NEVER_SENT";
+        case AuditEventType::OrderCancelPrepared: return "ORDER_CANCEL_PREPARED";
+        case AuditEventType::OrderCancelNotSent: return "ORDER_CANCEL_NOT_SENT";
+        case AuditEventType::TradeScopeInstalled: return "TRADE_SCOPE_INSTALLED";
+        case AuditEventType::TradeScopeRevoked: return "TRADE_SCOPE_REVOKED";
+        case AuditEventType::OrderScopedPrepared: return "ORDER_SCOPED_PREPARED";
+        case AuditEventType::AccountRiskPolicyInstalled: return "ACCOUNT_RISK_POLICY_INSTALLED";
+        case AuditEventType::OrderAccountScopedPrepared: return "ORDER_ACCOUNT_SCOPED_PREPARED";
+        case AuditEventType::OrderRestrictedExitPrepared: return "ORDER_RESTRICTED_EXIT_PREPARED";
     }
     return "UNKNOWN";
 }

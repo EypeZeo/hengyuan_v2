@@ -65,6 +65,12 @@
 
 namespace hy {
 
+using ReconcileTime = std::chrono::time_point<std::chrono::steady_clock, std::chrono::milliseconds>;
+
+[[nodiscard]] inline ReconcileTime reconcile_steady_now() noexcept {
+    return std::chrono::time_point_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now());
+}
+
 // Wall clock in milliseconds since the Unix epoch, for poll_once()'s `wall_now_ms` (R-10).
 // system_clock on purpose: the second clock earns its keep by still counting through a host
 // suspend (which stops the monotonic clock) -- and by being able to step, which can only
@@ -158,8 +164,8 @@ struct ReconcilePollPolicy {
     std::int64_t max_interval_ms{5000};       // saturating cap, see backoff_delay_ms()
     std::uint32_t max_queries_per_tick{16};   // throttle: don't fire all 64 at once
 
-    // Cadence for orders that are LIVE on the exchange (Accepted/PartialFill), as
-    // opposed to Ambiguous ones. Deliberately a flat interval rather than the
+    // Cadence for orders that are working on the exchange (Accepted/PartialFill/
+    // CancelRequested), as opposed to Ambiguous ones. Deliberately flat rather than the
     // exponential backoff above: backoff exists to stop hammering an endpoint over an
     // *uncertainty* that is expected to resolve quickly, while a resting order is a
     // normal steady state that may last hours -- backing off toward max_interval_ms
@@ -211,6 +217,40 @@ inline std::int64_t reconcile_backoff_delay_ms(const ReconcilePollPolicy& policy
 // five performance mandates are scoped to -- a few dozen nanoseconds of
 // scanning, a handful of times per second, is not worth the complexity of a
 // bitmask index kept in sync as a second source of truth.
+
+enum class OrderTrackStatus : std::uint8_t {
+    Tracked = 0,
+    EmptyClientOrderId = 1,
+    DuplicateClientOrderId = 2,
+    CapacityExhausted = 3,
+};
+
+// Reconcile-thread-owned observability counters for inbound ReconcileIngress
+// items that poll_once() could not admit into OrderTracker (Task 1A.5).
+// All counters saturate at UINT32_MAX; zero heap allocation, noexcept.
+struct OrderTrackerIngressStats {
+    std::uint32_t dropped_empty_coid{0};
+    std::uint32_t dropped_duplicate_coid{0};
+    std::uint32_t dropped_capacity_exhausted{0};
+    OrderTrackStatus last_dropped_status{OrderTrackStatus::Tracked};
+    ClientOrderId last_dropped_coid{};
+
+    [[nodiscard]] std::uint64_t dropped_total() const noexcept {
+        return static_cast<std::uint64_t>(dropped_empty_coid) +
+               static_cast<std::uint64_t>(dropped_duplicate_coid) +
+               static_cast<std::uint64_t>(dropped_capacity_exhausted);
+    }
+
+    // Dropped inbound items representing orders that are NOT tracked in the
+    // table (CapacityExhausted and EmptyClientOrderId). DuplicateClientOrderId
+    // is excluded because an active slot for that COID is already tracked and
+    // polled.
+    [[nodiscard]] std::uint64_t dropped_untracked_orders() const noexcept {
+        return static_cast<std::uint64_t>(dropped_empty_coid) +
+               static_cast<std::uint64_t>(dropped_capacity_exhausted);
+    }
+};
+
 class OrderTracker {
 public:
     // Sentinel for "never polled yet" -- distinct from any real timestamp
@@ -219,12 +259,11 @@ public:
     // against its own tracking time.
     static constexpr std::int64_t kNeverPolled = std::numeric_limits<std::int64_t>::min();
 
-    // Begin tracking a record for reconciliation. Returns false (fail-closed)
-    // if the table is full or this coid is already tracked -- mirrors
-    // InFlightRegistry::register_submit_handle()'s own contract deliberately.
+    // Typed tracking API distinguishing empty COID, duplicate COID, and
+    // capacity exhaustion (mirrors InFlightRegistry::register_submit_detailed).
     //
     // R-10: an Ambiguous record is stamped here with the moment the reconcile loop first sees
-    // it, on `now_ms` (the monotonic clock this loop runs its backoff on) and `wall_now_ms` (the
+    // it, on `now` (the monotonic clock this loop runs its backoff on) and `wall_now_ms` (the
     // wall clock; OrderRecord::kClockUnset when the caller has none). This is the single choke
     // point every Ambiguous record passes through, on the reconcile thread and in that thread's
     // own clock domain by construction, so the elapsed time the quarantine criterion compares is
@@ -234,26 +273,34 @@ public:
     // back to draining its ring -- one poll_once() iteration, which can include blocking
     // queries (up to max_queries_per_tick times the REST timeout in the worst case). The lag can
     // only postpone escalation, never advance it. An anchor already set on the record is kept.
-    bool track(InFlightHandle handle, const OrderRecord& record, std::int64_t now_ms,
-               std::int64_t wall_now_ms = OrderRecord::kClockUnset) noexcept {
+    [[nodiscard]] OrderTrackStatus track_detailed(InFlightHandle handle, const OrderRecord& record, ReconcileTime now,
+                                                  std::int64_t wall_now_ms = OrderRecord::kClockUnset) noexcept {
         auto coid = record.client_order_id.view();
-        if (coid.empty()) return false;
-        if (find_index(coid) != kNotFound) return false;
+        if (coid.empty()) return OrderTrackStatus::EmptyClientOrderId;
+        if (find_index(coid) != kNotFound) return OrderTrackStatus::DuplicateClientOrderId;
         for (std::size_t i = 0; i < kMaxInFlight; ++i) {
             if (!slots_[i].active) {
                 slots_[i].active = true;
                 slots_[i].handle = handle;
                 slots_[i].record = record;
                 if (record.state == OrderState::Ambiguous) {
-                    stamp_unknown_since(slots_[i].record, now_ms, wall_now_ms);
+                    stamp_unknown_since(slots_[i].record, now.time_since_epoch().count(), wall_now_ms);
                 }
                 slots_[i].last_poll_ms = kNeverPolled;
                 slots_[i].answered_epoch = 0;
                 ++count_;
-                return true;
+                return OrderTrackStatus::Tracked;
             }
         }
-        return false;  // capacity exhausted -> fail-closed
+        return OrderTrackStatus::CapacityExhausted;  // capacity exhausted -> fail-closed
+    }
+
+    // Begin tracking a record for reconciliation. Returns false (fail-closed)
+    // if the table is full or this coid is already tracked -- mirrors
+    // InFlightRegistry::register_submit_handle()'s own contract deliberately.
+    bool track(InFlightHandle handle, const OrderRecord& record, ReconcileTime now,
+               std::int64_t wall_now_ms = OrderRecord::kClockUnset) noexcept {
+        return track_detailed(handle, record, now, wall_now_ms) == OrderTrackStatus::Tracked;
     }
 
     void untrack(std::string_view coid) noexcept {
@@ -285,11 +332,20 @@ public:
         }
     }
 
+    // Read-only walk over the tracked records, for a caller that only needs to look (LEDGER-01's order-side probe builds its expectations from them).
+    // Same thread rule as the rest of the table: the thread that owns it, which in the preflight harness is the one loop that runs both halves.
+    template <typename Fn>
+    void for_each_active_record(Fn&& fn) const {
+        for (std::size_t i = 0; i < kMaxInFlight; ++i) {
+            if (slots_[i].active) fn(slots_[i].record);
+        }
+    }
+
     // Lets poll_once() record that a query was just attempted for a still-
     // tracked (not untracked) order, without exposing a general-purpose mutator.
-    void note_polled(std::string_view coid, std::int64_t now_ms) noexcept {
+    void note_polled(std::string_view coid, ReconcileTime now) noexcept {
         auto idx = find_index(coid);
-        if (idx != kNotFound) slots_[idx].last_poll_ms = now_ms;
+        if (idx != kNotFound) slots_[idx].last_poll_ms = now.time_since_epoch().count();
     }
 
     // --- the barrier sweep's bookkeeping (M3b, barrier_sweep.hpp) ------------------------------------------------
@@ -308,6 +364,31 @@ public:
         return idx == kNotFound ? std::uint64_t{0} : slots_[idx].answered_epoch;
     }
 
+    // Record an inbound ReconcileIngress item that track_detailed() could not
+    // admit (Task 1A.5). CapacityExhausted and EmptyClientOrderId drops represent
+    // orders whose fate this loop will never poll, so they stay in
+    // count_unknown_fate() for the life of the process (matching note_escalated).
+    void note_inbound_dropped(OrderTrackStatus status, const ClientOrderId& coid) noexcept {
+        constexpr auto kMax32 = std::numeric_limits<std::uint32_t>::max();
+        switch (status) {
+            case OrderTrackStatus::Tracked:
+                return;
+            case OrderTrackStatus::EmptyClientOrderId:
+                if (ingress_stats_.dropped_empty_coid < kMax32) ++ingress_stats_.dropped_empty_coid;
+                break;
+            case OrderTrackStatus::DuplicateClientOrderId:
+                if (ingress_stats_.dropped_duplicate_coid < kMax32) ++ingress_stats_.dropped_duplicate_coid;
+                break;
+            case OrderTrackStatus::CapacityExhausted:
+                if (ingress_stats_.dropped_capacity_exhausted < kMax32) ++ingress_stats_.dropped_capacity_exhausted;
+                break;
+        }
+        ingress_stats_.last_dropped_status = status;
+        ingress_stats_.last_dropped_coid = coid;
+    }
+
+    [[nodiscard]] const OrderTrackerIngressStats& ingress_stats() const noexcept { return ingress_stats_; }
+
     // An order left this table for the operator (R-10 escalation) with its fate unknown. It is no longer polled and nothing in the tree resolves it
     // yet, so a sweep must never forget it: it stays in count_unknown_fate() for the life of the process.
     void note_escalated() noexcept {
@@ -324,10 +405,11 @@ public:
         return n;
     }
 
-    // Orders whose fate is unknown and that this loop will not ask about: the ones escalated to the operator (no longer tracked) plus any tracked,
-    // non-final order in a state poll_once() skips. A sweep reports them as unresolved, whatever else it learned.
+    // Orders whose fate is unknown and that this loop will not ask about: the ones escalated to the operator (no longer tracked),
+    // any inbound order dropped untracked (capacity exhaustion / empty COID), plus any tracked, non-final order in a state poll_once() skips.
+    // A sweep reports them as unresolved, whatever else it learned.
     std::uint32_t count_unknown_fate() const noexcept {
-        std::uint64_t n = escalated_open_;
+        std::uint64_t n = static_cast<std::uint64_t>(escalated_open_) + ingress_stats_.dropped_untracked_orders();
         for (std::size_t i = 0; i < kMaxInFlight; ++i) {
             if (!slots_[i].active || is_exchange_final(slots_[i].record.state)) continue;
             if (!is_pollable(slots_[i].record.state)) ++n;
@@ -337,7 +419,8 @@ public:
 
 private:
     static constexpr bool is_pollable(OrderState s) noexcept {
-        return s == OrderState::Ambiguous || s == OrderState::Accepted || s == OrderState::PartialFill;
+        return s == OrderState::Ambiguous || s == OrderState::Accepted || s == OrderState::PartialFill ||
+               s == OrderState::CancelRequested;
     }
 
     static constexpr std::size_t kNotFound = static_cast<std::size_t>(-1);
@@ -361,6 +444,7 @@ private:
     std::array<Slot, kMaxInFlight> slots_{};
     std::size_t count_{0};
     std::uint32_t escalated_open_{0};  // M3b: escalated to the operator and never resolved; see note_escalated()
+    OrderTrackerIngressStats ingress_stats_{};
 };
 
 // --- Cross-thread messages ---
@@ -405,8 +489,8 @@ struct ReconcileEvent {     // reconcile thread -> hot thread: a discovered resu
     std::int64_t fill_delta_qty_ticks{0};
 
     // SAFE-03 slice 1 (audit P1-002). The state the reconcile thread's record held BEFORE this event --
-    // Ambiguous for a resolution or escalation of an unresolved order, Accepted / PartialFill for the next step
-    // of a live one. ReconcileDurablePublisher uses it to write a frame the durable log can replay (a
+    // Ambiguous for a resolution or escalation of an unresolved order, Accepted / PartialFill / CancelRequested
+    // for the next observation of a working one. ReconcileDurablePublisher uses it to write a frame the durable log can replay (a
     // resolution of an order that was Ambiguous may need an Ambiguous frame in front of it, see there).
     // Appended at the end like the two blocks above. Intent = "not provided": no event poll_once() emits
     // carries it, and a hand-built event that leaves it gets no extra frame.
@@ -457,8 +541,18 @@ inline bool is_legal_ambiguous_target(OrderState s) noexcept {
 //     why Binance's REJECTED is submit-time only).
 inline bool is_legal_query_target(OrderState from, OrderState to) noexcept {
     if (to == from) {
-        return from == OrderState::Accepted || from == OrderState::PartialFill;
+        return from == OrderState::Accepted || from == OrderState::PartialFill ||
+               from == OrderState::CancelRequested;
     }
+// Enum exhaustiveness is off for this one switch on purpose: the default is `false` (an illegal edge), so a new OrderState
+// fails closed, and test_never_sent_guard.cpp pins that this live-path file does not name OrderState::NeverSent.
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4061 4062)
+#elif defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wswitch-enum"
+#endif
     switch (from) {
         case OrderState::Ambiguous:
             return is_legal_ambiguous_target(to);
@@ -474,9 +568,21 @@ inline bool is_legal_query_target(OrderState from, OrderState to) noexcept {
         case OrderState::PartialFill:
             return to == OrderState::Filled || to == OrderState::Cancelled ||
                    to == OrderState::Expired || to == OrderState::CancelRequested;
+        case OrderState::CancelRequested:
+            // L4 §6.6: PENDING_CANCEL can be followed by NEW or
+            // PARTIALLY_FILLED when the cancel did not win. Keep polling until
+            // an exchange-final state; never release resources on the request.
+            return to == OrderState::Accepted || to == OrderState::PartialFill ||
+                   to == OrderState::Filled || to == OrderState::Cancelled ||
+                   to == OrderState::Expired;
         default:
             return false;
     }
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#elif defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 }
 
 // Never trust an injected QueryFn (mock today, network-backed later) to return
@@ -486,6 +592,11 @@ inline bool is_legal_query_target(OrderState from, OrderState to) noexcept {
 // is_legal_query_target()'s job, because it depends on the order's current state.
 inline bool is_valid_query_result(const QueryResult& r, const OrderRecord& rec) noexcept {
     if (r.filled_qty_ticks < 0 || r.filled_qty_ticks > rec.intended_qty_ticks) return false;
+    // Binance's executedQty is cumulative for the order, not a per-message
+    // delta. A decrease is a stale/contradictory snapshot, never negative fill
+    // flow; in particular it must not turn a cancel/fill race into a negative
+    // ReconcileEvent::fill_delta_qty_ticks.
+    if (r.filled_qty_ticks < rec.filled_qty_ticks) return false;
     if (r.avg_fill_price_ticks < 0) return false;
     if (r.filled_qty_ticks == 0 && r.avg_fill_price_ticks != 0) return false;  // inconsistent
     if (r.exchange_order_id < 0) return false;
@@ -566,16 +677,16 @@ inline bool next_memory_only(ReconcileEventRing& events, std::int64_t now_ms, Re
 inline bool poll_gate_closed(std::int64_t now_ms, std::int64_t last_poll_ms, std::int64_t normal_gap_ms, bool sweep_due,
                               std::int64_t sweep_started_ms, std::int64_t sweep_retry_ms) noexcept {
     if (last_poll_ms == OrderTracker::kNeverPolled) return false;
-    if (!sweep_due) return now_ms - last_poll_ms < normal_gap_ms;
-    if (last_poll_ms < sweep_started_ms) return false;
-    return now_ms - last_poll_ms < (normal_gap_ms < sweep_retry_ms ? normal_gap_ms : sweep_retry_ms);
+    if (sweep_due && last_poll_ms < sweep_started_ms) return false;
+    const std::int64_t gap_ms = sweep_due && sweep_retry_ms < normal_gap_ms ? sweep_retry_ms : normal_gap_ms;
+    return elapsed_since_ms(now_ms, last_poll_ms) < gap_ms;
 }
 
 }  // namespace detail
 
 // Runs on the reconcile thread. Drains `inbound` into `tracker`, walks every
-// tracked non-exchange-final order, and for each state change pushes one
-// ReconcileEvent onto `outbound`. NEVER touches InFlightRegistry or AuditRingSink
+// tracked non-exchange-final order, and for each state change OR cumulative-fill
+// increase pushes one ReconcileEvent onto `outbound`. NEVER touches InFlightRegistry or AuditRingSink
 // (see file header).
 //
 // TWO KINDS OF TRACKED ORDER (audit EXEC-INFLIGHT-003):
@@ -584,7 +695,7 @@ inline bool poll_gate_closed(std::int64_t now_ms, std::int64_t last_poll_ms, std
 //     operator by the R-10 quarantine criterion (policy.quarantine: enough SENT
 //     queries AND enough time since it first became Ambiguous, or an absolute
 //     time cap -- see UnknownQuarantinePolicy in order_lifecycle.hpp).
-//   * Accepted / PartialFill -- LIVE and resting on the exchange. Polled at a flat
+//   * Accepted / PartialFill / CancelRequested -- working on the exchange. Polled at a flat
 //     live_poll_interval_ms cadence and NEVER escalated: a resting order is a
 //     normal steady state, not an anomaly, and its query_attempts must not count
 //     toward the Ambiguous escalation cap.
@@ -613,7 +724,7 @@ inline bool poll_gate_closed(std::int64_t now_ms, std::int64_t last_poll_ms, std
 // in time, and the hot thread, having popped the marker, finds it. A step that delivers nothing (a refused or failed fetch) does not hold the marker
 // back: the hot thread finds no update for this epoch and the barrier asks again.
 //
-// CLOCKS (R-10): `now_ms` is the monotonic reading the backoff runs on, as before.
+// CLOCKS (R-10): `now` is the steady-clock reading used for polling and backoff.
 // `wall_now_ms` is the wall clock in milliseconds, or OrderRecord::kClockUnset when the
 // caller has none (every pre-R-10 call site keeps compiling and then decides on the
 // monotonic reading alone). The two anchors stamped at first sight of an Ambiguous
@@ -624,20 +735,22 @@ inline void poll_once(OrderTracker& tracker,
                        ReconcileEventRing& outbound,
                        const QueryPort& query_port,
                        const ReconcilePollPolicy& policy,
-                       std::int64_t now_ms,
+                       ReconcileTime now,
                        std::int64_t wall_now_ms = OrderRecord::kClockUnset,
                        SweepJob* sweep = nullptr) noexcept {
+    const std::int64_t now_ms = now.time_since_epoch().count();
     if (sweep != nullptr) (void)sweep->take_requests(now_ms);
 
     ReconcileIngress in{};
     while (inbound.try_pop(in)) {
-        (void)tracker.track(in.handle, in.record, now_ms, wall_now_ms);
-        // A false return (capacity exhausted / duplicate coid) is silently
-        // dropped here rather than asserted: ToReconcileRing's capacity already
-        // equals kMaxInFlight, matching InFlightRegistry's own cap, so under
-        // correct wiring this cannot happen -- see the ToReconcileRing capacity
-        // note below. Not treated as fatal because this function is noexcept
-        // and has no error-reporting channel back to the hot thread.
+        const OrderTrackStatus track_status = tracker.track_detailed(in.handle, in.record, now, wall_now_ms);
+        if (track_status != OrderTrackStatus::Tracked) {
+            // Task 1A.5: never silently drop an unadmitted inbound order. Record the
+            // exact failure reason and last COID in reconcile-thread-owned stats;
+            // CapacityExhausted and EmptyClientOrderId also increment
+            // count_unknown_fate() so barrier sweeps fail closed.
+            tracker.note_inbound_dropped(track_status, in.record.client_order_id);
+        }
     }
 
     std::uint32_t queries_this_tick = 0;
@@ -652,7 +765,8 @@ inline void poll_once(OrderTracker& tracker,
 
         const bool ambiguous = (record.state == OrderState::Ambiguous);
         const bool live = (record.state == OrderState::Accepted ||
-                            record.state == OrderState::PartialFill);
+                            record.state == OrderState::PartialFill ||
+                            record.state == OrderState::CancelRequested);
         if (!ambiguous && !live) return;  // e.g. EscalatedToOperator: operator owns it now
 
         auto coid = record.client_order_id.view();
@@ -722,10 +836,19 @@ inline void poll_once(OrderTracker& tracker,
             }
         }
 
-        tracker.note_polled(coid, now_ms);
+        tracker.note_polled(coid, now);
         ++queries_this_tick;
 
         QueryResult result = query_port.call(OrderExpectation::from(record));
+        if (record.pending_cancel.present() && result.outcome == QueryOutcome::Found) {
+            if (result.exchange_order_id != record.exchange_order_id) {
+                result = {};
+            } else if (result.confirmed_state == OrderState::Accepted ||
+                       result.confirmed_state == OrderState::PartialFill) {
+                // A working order can still be affected by the recorded cancel.
+                result.confirmed_state = OrderState::CancelRequested;
+            }
+        }
 
         // query_attempts is incremented on every query that was actually SENT (Inconclusive
         // included) -- this must happen whether or not the result turns out usable below,
@@ -749,11 +872,14 @@ inline void poll_once(OrderTracker& tracker,
             return;
         }
 
-        // "Still in the state we already knew about" is the ordinary answer for a
-        // live resting order. Refresh the fill figures (a partial fill can grow
-        // without changing the state) and keep tracking -- no transition, no event,
-        // no slot release.
-        if (result.confirmed_state == attempted.state) {
+        // An unchanged state with an unchanged cumulative fill is the ordinary
+        // answer for a live resting order: no transition, no event, no slot
+        // release. The same state with a LARGER cumulative fill is not a no-op:
+        // PARTIALLY_FILLED can progress without changing status, and so can a
+        // PENDING_CANCEL observation. Fall through to the common event path so
+        // that delta reaches the durable log and PositionTruth exactly once.
+        const bool same_state = result.confirmed_state == attempted.state;
+        if (same_state && result.filled_qty_ticks == attempted.filled_qty_ticks) {
             attempted.exchange_order_id = result.exchange_order_id;
             attempted.filled_qty_ticks = result.filled_qty_ticks;
             attempted.avg_fill_price_ticks = result.avg_fill_price_ticks;
@@ -763,7 +889,7 @@ inline void poll_once(OrderTracker& tracker,
         }
 
         OrderRecord resolved = attempted;
-        if (resolved.transition_to(result.confirmed_state) != TransitionResult::Ok) {
+        if (!same_state && resolved.transition_to(result.confirmed_state) != TransitionResult::Ok) {
             record = attempted;  // should be unreachable given is_legal_query_target(); fail safe
             return;
         }
@@ -795,15 +921,15 @@ inline void poll_once(OrderTracker& tracker,
             if (is_exchange_final(resolved.state)) {
                 tracker.untrack(coid);
             } else {
-                // Still live (Ambiguous -> Accepted/PartialFill, or
-                // Accepted -> PartialFill). Keep tracking so this order still has a
-                // route to a terminal state -- untracking here is precisely what
-                // stranded its InFlightRegistry slot forever (audit
-                // EXEC-INFLIGHT-003). Reset the poll clock so the freshly-adopted
-                // live cadence starts from now rather than inheriting the Ambiguous
-                // backoff position.
+                // Still live (including a same-state cumulative-fill update or
+                // a CancelRequested -> Accepted/PartialFill observation). Keep
+                // tracking so this order still has a route to a terminal state --
+                // untracking here is precisely what stranded its InFlightRegistry
+                // slot forever (audit EXEC-INFLIGHT-003). Reset the poll clock so
+                // the live cadence starts from now rather than inheriting an
+                // Ambiguous backoff position.
                 record = resolved;
-                tracker.note_polled(coid, now_ms);
+                tracker.note_polled(coid, now);
                 if (sweep_epoch != 0) tracker.note_answered(coid, sweep_epoch);  // identified, changed, and handed to the hot thread
             }
         } else {
@@ -963,7 +1089,7 @@ private:
                 shadows.durable_acked(coid, OrderState::Ambiguous, e->shadow.filled_qty_ticks);
             }
             if (!append(record, now_ms)) return false;
-            shadows.durable_acked(coid, pending_.resulting_state, pending_.filled_qty_ticks);
+            shadows.durable_acked(coid, pending_.resulting_state, pending_.filled_qty_ticks, record.exchange_order_id);
         } else if (plan.status == PathStatus::Stale) {
             ++stale_skipped_;
         } else {
@@ -999,7 +1125,7 @@ private:
 // in-memory audit ring (the ONLY place OrderReconciled/OrderEscalated are ever emitted, matching
 // orchestrate_submit()'s own per-transition audit style), applies its fill to PositionTruth, then releases the
 // InFlightRegistry slot via mark_resolved_handle() IF AND ONLY IF is_exchange_final(resulting_state) --
-// EscalatedToOperator and the still-live Accepted/PartialFill are audited but do not release (see
+// EscalatedToOperator and the still-working Accepted/PartialFill/CancelRequested are audited but do not release (see
 // docs/SPEC_INVARIANTS.md's InFlightRegistry entry: an order that may still be live must keep its slot).
 //
 // `durable` (SAFE-03 slice 1, same trailing-default-nullptr extension as the two parameters before it): when

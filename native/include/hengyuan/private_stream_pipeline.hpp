@@ -43,6 +43,7 @@
 #pragma once
 
 #include <hengyuan/account_refresh.hpp>
+#include <hengyuan/automatic_cancel.hpp>
 #include <hengyuan/barrier_sweep.hpp>
 #include <hengyuan/binance_user_data_event.hpp>
 #include <hengyuan/durable_audit_sink.hpp>
@@ -52,6 +53,7 @@
 #include <hengyuan/late_fill_alarm.hpp>
 #include <hengyuan/live_submit_orchestrator.hpp>
 #include <hengyuan/never_sent_runtime_budget.hpp>
+#include <hengyuan/operator_reset.hpp>
 #include <hengyuan/order_fill_context.hpp>
 #include <hengyuan/order_tracker.hpp>
 #include <hengyuan/position_truth.hpp>
@@ -62,9 +64,13 @@
 #include <hengyuan/submit_readiness.hpp>
 #include <hengyuan/sweep_pump.hpp>
 
+#include <array>
 #include <concepts>
 #include <cstdint>
+#include <cstring>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 
 namespace hy {
@@ -95,6 +101,10 @@ struct PipelineConfig {
     ExposureLimits exposure_limits{};          // the account freshness window of StartupRecovery is the one validate_pre_trade() applies
     std::int64_t reconcile_deadline_ms{60'000};  // how long recovered orders may stay unconfirmed before the state machine degrades
     std::shared_ptr<SubmitAuthority> submit_authority{};
+    AutoCancelConfig automatic_cancel{};
+    OperatorResetApprovalPort operator_reset{};
+    TradeScopeExecution* trade_scope{nullptr};
+    bool trade_scope_required{false};
 };
 
 // What the process owns, by reference: every referent outlives the pipeline. The function-pointer ports are values.
@@ -114,6 +124,7 @@ struct PipelineParts {
     QueryPort query_port{};
     AccountFetchPort account_port{};
     PipelineRulesLookup rules{};
+    const UserDataFillTap* user_data_tap{nullptr};  // LEDGER-01: optional per-report observer, forwarded into the hot context; must outlive the pipeline
 };
 
 // The hot thread's counters; read them on that thread. (The reconcile half has its own single counter, reconcile_ticks(), on its own cache line: two threads never
@@ -153,6 +164,7 @@ public:
         advance_recovery(now_ms, wall_now_ms);
         context_.now_ms = now_ms;
         drain_hot_inputs(context_);
+        if (config_.automatic_cancel.approvals.fn) stage_automatic_cancel();
     }
 
     // The startup binding of the store to the exchange account this process trades as. `exchange_uid` is what the exchange reported for the key in use. The
@@ -161,6 +173,15 @@ public:
     EnsureBindingStatus bind_store(StoreEnvironment environment, std::uint64_t exchange_uid, std::int64_t now_ms) noexcept {
         ++hot_.stats.binding_attempts;
         binding_status_ = ensure_store_binding(parts_.sink, parts_.log_path, parts_.key_ring, environment, exchange_uid, now_ms);
+        cancel_subject_ = store_may_be_used(binding_status_)
+            ? CancelSubject{environment, exchange_uid, parts_.sink.store_uuid_lo(), parts_.sink.store_uuid_hi(),
+                            config_.automatic_cancel.activation_id}
+            : CancelSubject{};
+        if (config_.operator_reset.verify && store_may_be_used(binding_status_)) {
+            reset_scope_ = {environment, exchange_uid, parts_.sink.store_uuid_lo(), parts_.sink.store_uuid_hi()};
+        } else {
+            reset_scope_ = {};
+        }
         return binding_status_;
     }
 
@@ -171,12 +192,76 @@ public:
     // Equal in every wiring field to the context the hot tick drains with.
     [[nodiscard]] auto make_context() const noexcept { return context_; }  // an OrchestratorContext, by value (`auto`: the guards count the type's constructions)
 
+    // Called by the same owner as hot_tick, between ticks. File and signature
+    // checks stay out of the submit path.
+    [[nodiscard]] std::optional<OperatorResetTarget> operator_reset_target() noexcept {
+        if (!config_.operator_reset.verify || !reset_readiness()) return std::nullopt;
+        const auto revision = parts_.kill_switch.persistent_reset_revision();
+        if (!revision || !reset_scope_matches_store()) return std::nullopt;
+        return OperatorResetTarget{reset_scope_, *revision};
+    }
+
+    [[nodiscard]] OperatorResetResult apply_operator_reset(std::span<const unsigned char> signature) noexcept {
+        using Result = OperatorResetResult;
+        const auto port = config_.operator_reset;
+        if (!port.verify) return Result::Unavailable;
+        const auto approval = port.verify(port.context, signature);
+        if (!approval) return Result::InvalidSignature;
+        if (approval->target.scope != reset_scope_ || !reset_scope_matches_store()) return Result::WrongStore;
+
+        Result refusal = Result::NotReady;
+        const auto reset = parts_.kill_switch.reset_persistent(approval->target.revision, [&]() noexcept {
+            const auto upper = approval_server_time_upper_bound(parts_.clock, fetch_clock_pair());
+            if (!upper) {
+                refusal = Result::ClockUnavailable;
+                return false;
+            }
+            if (approval->not_after_ms <= *upper) {
+                refusal = Result::Expired;
+                return false;
+            }
+            return reset_readiness();
+        });
+        switch (reset) {
+            case PersistentResetResult::Applied: return Result::Applied;
+            case PersistentResetResult::Unavailable: return Result::Unavailable;
+            case PersistentResetResult::StateChanged: return Result::StateChanged;
+            case PersistentResetResult::Refused: return refusal;
+            case PersistentResetResult::WriteFailed: return Result::WriteFailed;
+        }
+        return Result::Unavailable;
+    }
+
+    // The process owner claims an intent for its cancellation executor. No transport runs on this tick.
+    [[nodiscard]] std::optional<AutomaticCancelRequest> take_automatic_cancel() noexcept {
+        auto request = std::exchange(hot_.pending_cancel, std::nullopt);
+        const auto kill = parts_.kill_switch.cancel_snapshot();
+        if (!request || !kill || !can_stage_cancel(kill->state) || request->subject != cancel_subject_ ||
+            request->kill_revision != kill->revision ||
+            !parts_.in_flight.owns(request->handle, request->client_order_id.view())) return std::nullopt;
+
+        const auto* order = parts_.fill_context.find(request->client_order_id.view());
+        if (!order || !is_confirmed_cancel_target(*order) || order->symbol_id != request->symbol_id ||
+            order->exchange_order_id != request->exchange_order_id ||
+            std::string_view(order->cancel_symbol) != std::string_view(request->symbol)) return std::nullopt;
+
+        const auto upper = cancel_server_time_upper_bound(parts_.clock, fetch_clock_pair());
+        if (!upper) return std::nullopt;
+        const auto approval = config_.automatic_cancel.approvals.read(request->symbol);
+        if (!approval || !permits_automatic_cancel(*approval, cancel_subject_, request->symbol, *upper) ||
+            approval->serial != request->approval_serial ||
+            approval->not_after_ms != request->approval_not_after_ms) return std::nullopt;
+
+        hot_.cancel_claimed_generation[request->handle.slot_index] = request->handle.generation;
+        return request;
+    }
+
     // ---- the reconcile thread (or the same loop) ---------------------------------------------------------------------------------------------
 
-    void reconcile_tick(std::int64_t now_ms, std::int64_t wall_now_ms = OrderRecord::kClockUnset) noexcept {
+    void reconcile_tick(ReconcileTime now, std::int64_t wall_now_ms = OrderRecord::kClockUnset) noexcept {
         ++reconcile_.ticks;
-        reconcile_.refresher.tick(now_ms);
-        poll_once(reconcile_.tracker, to_reconcile_, reconcile_events_, parts_.query_port, config_.poll, now_ms, wall_now_ms, &reconcile_.job);
+        reconcile_.refresher.tick(now.time_since_epoch().count());
+        poll_once(reconcile_.tracker, to_reconcile_, reconcile_events_, parts_.query_port, config_.poll, now, wall_now_ms, &reconcile_.job);
     }
 
     // ---- what the process and the tests look at ------------------------------------------------------------------------------------------------
@@ -243,6 +328,8 @@ private:
         LateFillAlarm late_fill;
         never_sent::IntentOrphanBudget intent_orphan_budget;
         PipelineStats stats{};
+        std::optional<AutomaticCancelRequest> pending_cancel;
+        std::array<std::uint32_t, kMaxInFlight> cancel_claimed_generation{};
     };
 
     // The reconcile thread's objects.
@@ -279,6 +366,7 @@ private:
         context_.reconcile_durable = &hot_.reconcile_publisher;
         context_.user_data_events = &parts_.user_data_events;
         context_.user_data_durable = &hot_.user_data_publisher;
+        context_.user_data_tap = parts_.user_data_tap;
         context_.late_fill = &hot_.late_fill;
         context_.intent_orphan_budget = &hot_.intent_orphan_budget;
         context_.readiness = &hot_.readiness;
@@ -287,6 +375,60 @@ private:
         context_.fill_context = &parts_.fill_context;
         context_.account = &hot_.holder.view();
         context_.exposure_limits = config_.exposure_limits;
+        context_.trade_scope = config_.trade_scope;
+        context_.trade_scope_required = config_.trade_scope_required;
+    }
+
+    bool reset_readiness() noexcept {
+        const auto feed = read_feed(this);
+        auto& barrier = hot_.readiness.barrier();
+        barrier.observe(feed);
+        return exchange_info_loaded_ && feed.connected && feed.generation != 0 &&
+               barrier.state() == BarrierState::Reconciled && barrier.reconciled_generation() == feed.generation &&
+               hot_.recovery.submit_enabled(observe_recovery(feed, feed.sampled_at_ms));
+    }
+
+    bool reset_scope_matches_store() const noexcept {
+        if (!store_bound() || !reset_scope_.valid()) return false;
+        const auto binding = parts_.sink.read_binding();
+        return binding.status == StoreBindingStatus::Bound &&
+               OperatorResetScope{binding.binding.environment, binding.binding.account_uid,
+                                  parts_.sink.store_uuid_lo(), parts_.sink.store_uuid_hi()} == reset_scope_;
+    }
+
+    bool can_stage_cancel(KillState kill_state) const noexcept {
+        return config_.automatic_cancel.approvals.fn && cancel_subject_.valid() &&
+               recovery_applied_ && apply_result_.ok() && parts_.sink.is_open() && !parts_.sink.fenced() &&
+               emergency_cancel_requested(kill_state);
+    }
+
+    void stage_automatic_cancel() noexcept {
+        hot_.pending_cancel.reset();
+        const auto kill = parts_.kill_switch.cancel_snapshot();
+        if (!kill || !can_stage_cancel(kill->state) || parts_.in_flight.count() == 0) return;
+        const auto upper = cancel_server_time_upper_bound(parts_.clock, fetch_clock_pair());
+        if (!upper) return;
+
+        parts_.in_flight.visit_active([&](InFlightHandle handle, std::string_view coid) noexcept {
+            if (hot_.cancel_claimed_generation[handle.slot_index] == handle.generation) return true;
+            const auto* order = parts_.fill_context.find(coid);
+            if (!order || !is_confirmed_cancel_target(*order)) return true;
+            const auto approval = config_.automatic_cancel.approvals.read(order->cancel_symbol);
+            if (!approval || !permits_automatic_cancel(*approval, cancel_subject_, order->cancel_symbol, *upper)) return true;
+
+            AutomaticCancelRequest request{};
+            request.handle = handle;
+            std::memcpy(request.client_order_id.id, coid.data(), coid.size());
+            request.exchange_order_id = order->exchange_order_id;
+            request.symbol_id = order->symbol_id;
+            request.kill_revision = kill->revision;
+            request.approval_serial = approval->serial;
+            request.subject = cancel_subject_;
+            std::memcpy(request.symbol, order->cancel_symbol, sizeof(request.symbol));
+            request.approval_not_after_ms = approval->not_after_ms;
+            hot_.pending_cancel = request;
+            return false;
+        });
     }
 
     void advance_recovery(std::int64_t now_ms, std::int64_t wall_now_ms) noexcept {
@@ -320,6 +462,8 @@ private:
     OrchestratorContext context_{};
     RecoveryApplyResult apply_result_{};
     EnsureBindingStatus binding_status_{EnsureBindingStatus::NotRun};
+    CancelSubject cancel_subject_{};
+    OperatorResetScope reset_scope_{};
     bool recovery_applied_{false};
     bool exchange_info_loaded_{false};
 };

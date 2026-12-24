@@ -19,7 +19,7 @@ import re
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from py_core.manual_ohlcv import CanonicalMarketSymbol, ManualMarket, OhlcvTimeframe
 from py_core.strategies.base import LookaheadBiasError
@@ -146,7 +146,7 @@ def _require(condition: bool, message: str) -> None:
 def _require_table(doc: dict[str, Any], key: str) -> dict[str, Any]:
     value = doc.get(key)
     _require(isinstance(value, dict), f"[{key}] 是必填表格")
-    return value
+    return cast(dict[str, Any], value)  # _require() has just checked it; the cast only informs the type checker
 
 
 def _parse_market(doc: dict[str, Any]) -> MarketBinding:
@@ -186,7 +186,7 @@ def _parse_indicators(doc: dict[str, Any]) -> tuple[IndicatorNode, ...]:
 
     seen_ids: set[str] = set()
     nodes: list[IndicatorNode] = []
-    for i, raw_node in enumerate(raw_indicators):
+    for i, raw_node in enumerate(cast(list[Any], raw_indicators)):  # list-ness was checked by _require() above
         _require(isinstance(raw_node, dict), f"indicators[{i}] 必须是表格")
         node_id = raw_node.get("id")
         _require(isinstance(node_id, str) and bool(_ID_PATTERN.fullmatch(node_id)), f"indicators[{i}].id 不合法（必须匹配 ^[a-z0-9_]{{1,32}}$）: {node_id!r}")
@@ -241,7 +241,7 @@ def _parse_signal(doc: dict[str, Any], known_ids: frozenset[str]) -> SignalConfi
     _require(isinstance(node, str) and node in known_ids, f"[signal].node 必须引用一个已声明的 indicator id，收到 {node!r}")
     mode = table.get("mode")
     _require(mode in ("boolean", "scaled"), f"[signal].mode 必须是 'boolean' 或 'scaled'，收到 {mode!r}")
-    return SignalConfig(node=node, mode=mode)
+    return SignalConfig(node=cast(str, node), mode=cast(str, mode))  # both checked by _require() above
 
 
 def _parse_validation(doc: dict[str, Any]) -> ValidationRecord | None:
@@ -299,8 +299,8 @@ def parse_spec(toml_text: str) -> StrategySpecDoc:
     validation = _parse_validation(doc)
 
     return StrategySpecDoc(
-        spec_version=spec_version,
-        name=name,
+        spec_version=cast(int, spec_version),  # == 1 checked by _require() above
+        name=cast(str, name),  # str + pattern checked by _require() above
         description=description,
         market=market,
         indicators=indicators,

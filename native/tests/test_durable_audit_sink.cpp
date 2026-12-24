@@ -15,14 +15,22 @@
 
 #include <gtest/gtest.h>
 #include <hengyuan/durable_audit_sink.hpp>
+#include <hengyuan/never_sent_rules.hpp>
+#include <hengyuan/store_binding_writer.hpp>
+#include <hengyuan/trade_scope_audit.hpp>
 
+#include <algorithm>
+#include <array>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -113,6 +121,82 @@ AuditRecord make_filled(const char* coid, std::uint32_t symbol_id, std::int64_t 
     rec.resulting_state = OrderState::Filled;
     rec.filled_qty_ticks = filled_qty;
     rec.avg_fill_price_ticks = avg_price;
+    return rec;
+}
+
+ClientOrderId make_cancel_alias(const char* alias) {
+    ClientOrderId result{};
+    std::snprintf(result.id, sizeof(result.id), "%s", alias);
+    return result;
+}
+
+SymbolRules make_cancel_rules(const char* symbol, std::uint8_t price_scale, std::uint8_t qty_scale,
+                              std::uint8_t quote_scale) {
+    SymbolRules rules{};
+    std::snprintf(rules.symbol, sizeof(rules.symbol), "%s", symbol);
+    rules.price_scale = price_scale;
+    rules.qty_scale = qty_scale;
+    rules.quote_scale = quote_scale;
+    return rules;
+}
+
+AuditRecord make_cancelled(const char* coid, std::uint32_t symbol_id, std::int64_t exch_id,
+                           std::int64_t filled_qty = 0, std::int64_t avg_price = 0) {
+    AuditRecord rec{};
+    rec.timestamp_ms = 1003;
+    rec.event_type = AuditEventType::OrderCancelled;
+    rec.mode = ExecutionMode::Live;
+    rec.symbol_id = symbol_id;
+    rec.set_client_order_id(coid);
+    rec.exchange_order_id = exch_id;
+    rec.resulting_state = OrderState::Cancelled;
+    rec.filled_qty_ticks = filled_qty;
+    rec.avg_fill_price_ticks = avg_price;
+    return rec;
+}
+
+AuditRecord make_cancel_not_sent(const char* coid, std::uint32_t symbol_id, std::int64_t exch_id,
+                                 const char* alias = "CANCEL-ALIAS", const char* symbol = "BTCUSDT",
+                                 OrderState restored_state = OrderState::Accepted) {
+    AuditRecord rec = make_accepted(coid, symbol_id, exch_id);
+    rec.event_type = AuditEventType::OrderCancelNotSent;
+    rec.price_ticks = 100;
+    rec.qty_ticks = 10;
+    rec.resulting_state = restored_state;
+    rec.detail_code = (static_cast<std::int64_t>(8) << 16) | (static_cast<std::int64_t>(6) << 8) | 4;
+    std::snprintf(rec.detail_msg, sizeof(rec.detail_msg), "%s|%s", alias, symbol);
+    return rec;
+}
+
+constexpr std::uint64_t kTradeScopeTestAccountUid = 71;
+constexpr std::uint32_t kTradeScopeTestSymbolId = 7;
+constexpr std::int64_t kTradeScopeTestMaxOrderNotional = 1'000'000'000;
+constexpr std::int64_t kTradeScopeTestBudgetNotional = 2'000'000'000;
+
+TradeScopeGrant make_trade_scope_grant(const DurableAuditSink& sink, std::uint64_t serial) {
+    TradeScopeGrant grant{};
+    grant.binding.store = {StoreEnvironment::Testnet, kTradeScopeTestAccountUid,
+                           sink.store_uuid_lo(), sink.store_uuid_hi()};
+    grant.binding.activation[0] = std::byte{1};
+    grant.binding.scope_epoch.value = 9;
+    grant.binding.policy_version = 3;
+    grant.binding.strategy_version[0] = std::byte{2};
+    grant.binding.key_id = 1;
+    grant.serial = serial;
+    grant.issued_at_ms = 500;
+    grant.not_after_ms = 50'000;
+    constexpr char kSymbol[] = "BTCUSDT";
+    std::copy(std::begin(kSymbol), std::end(kSymbol) - 1, grant.symbol.begin());
+    grant.sides = TradeScopeSides::Both;
+    grant.limits = {kTradeScopeTestMaxOrderNotional, kTradeScopeTestBudgetNotional,
+                    kTradeScopeTestBudgetNotional, 100};
+    return grant;
+}
+
+AuditRecord make_scoped_prepared(const char* coid, std::int64_t price, std::int64_t qty,
+                                 std::uint32_t symbol_id, std::uint64_t serial, int native_scale) {
+    auto rec = make_submitted(coid, price, qty, symbol_id);
+    trade_scope_audit::tag_prepared(rec, serial, native_scale);
     return rec;
 }
 
@@ -215,20 +299,81 @@ protected:
     // readable, indistinguishable from a deliberate tail-deletion attack,
     // correctly Corrupt (see AnchorAheadOfTruncatedLogIsCorruptTailDeletion).
     void append_prefix_of_a_real_frame(const AuditRecord& rec, std::uint64_t sequence_number,
-                                        std::array<std::byte, kMacLen> prev_mac, std::size_t prefix_len) {
+                                        std::array<std::byte, kMacLen> prev_mac, std::size_t prefix_len,
+                                        std::uint8_t format_version = kFrameFormatVersion) {
         std::array<std::byte, kOrderEventFrameSize> full_frame{};
         std::array<std::byte, kKeyBlockSize> key_block{};
         ASSERT_TRUE(key_ring_->active_key(1, key_block));
         std::span<const std::byte> key(key_block.data(), key_block.size());
         auto n = encode_order_event_frame(full_frame, /*key_id=*/1u, sequence_number,
                                            FrameTimeKind::ServerCorrectedUtc,
-                                           2000, rec, prev_mac, key);
+                                           2000, rec, prev_mac, key, format_version);
         ASSERT_EQ(n, kOrderEventFrameSize);
         ASSERT_LE(prefix_len, kOrderEventFrameSize);
 
         std::ofstream f(base_path_, std::ios::binary | std::ios::app);
         ASSERT_TRUE(f.is_open());
         f.write(reinterpret_cast<const char*>(full_frame.data()), static_cast<std::streamsize>(prefix_len));
+    }
+
+    std::array<std::byte, kMacLen> frame_mac(std::uint64_t sequence_number) const {
+        std::array<std::byte, kMacLen> result{};
+        std::ifstream f(base_path_, std::ios::binary);
+        if (!f.is_open()) {
+            ADD_FAILURE() << "failed to open the durable log while reading a fixture MAC";
+            return result;
+        }
+        const auto offset = static_cast<std::streamoff>((sequence_number + 1) * kOrderEventFrameSize - kMacLen);
+        f.seekg(offset);
+        f.read(reinterpret_cast<char*>(result.data()), static_cast<std::streamsize>(result.size()));
+        if (f.gcount() != static_cast<std::streamsize>(result.size())) {
+            ADD_FAILURE() << "fixture log did not contain the requested frame MAC";
+            result.fill(std::byte{});
+        }
+        return result;
+    }
+
+    std::array<std::byte, kMacLen> append_authenticated_frame(
+        const AuditRecord& rec, std::uint64_t sequence_number,
+        const std::array<std::byte, kMacLen>& prev_mac, std::uint8_t format_version) {
+        std::array<std::byte, kOrderEventFrameSize> frame{};
+        std::array<std::byte, kKeyBlockSize> key_block{};
+        std::array<std::byte, kMacLen> mac{};
+        if (!key_ring_->active_key(1, key_block)) {
+            ADD_FAILURE() << "failed to load the fixture key for an authenticated frame";
+            return mac;
+        }
+        const auto encoded = encode_order_event_frame(
+            frame, 1u, sequence_number, FrameTimeKind::ServerCorrectedUtc, 2000, rec, prev_mac,
+            std::span<const std::byte>(key_block.data(), key_block.size()), format_version);
+        if (encoded != kOrderEventFrameSize) {
+            ADD_FAILURE() << "failed to encode the fixture frame";
+            return mac;
+        }
+        std::ofstream f(base_path_, std::ios::binary | std::ios::app);
+        if (!f.is_open()) {
+            ADD_FAILURE() << "failed to open the durable log for an authenticated frame";
+            return mac;
+        }
+        f.write(reinterpret_cast<const char*>(frame.data()), static_cast<std::streamsize>(frame.size()));
+        if (!f.good()) {
+            ADD_FAILURE() << "failed to write the authenticated fixture frame";
+            return mac;
+        }
+        std::copy_n(frame.end() - static_cast<std::ptrdiff_t>(kMacLen), kMacLen, mac.begin());
+        return mac;
+    }
+
+    void write_authenticated_tip(std::uint64_t sequence_number, const std::array<std::byte, kMacLen>& mac) {
+        std::array<std::byte, kKeyBlockSize> key_block{};
+        ASSERT_TRUE(key_ring_->active_key(1, key_block));
+        std::array<std::byte, kTipAnchorSize> anchor{};
+        detail::encode_tip_anchor(anchor, sequence_number, mac, 1u,
+                                  std::span<const std::byte>(key_block.data(), key_block.size()));
+        std::ofstream f(base_path_ + ".tip", std::ios::binary | std::ios::trunc);
+        ASSERT_TRUE(f.is_open());
+        f.write(reinterpret_cast<const char*>(anchor.data()), static_cast<std::streamsize>(anchor.size()));
+        ASSERT_TRUE(f.good());
     }
 
     void truncate_log_to(std::size_t new_size) {
@@ -328,6 +473,208 @@ TEST_F(DurableAuditSinkTest, AcceptedButUnresolvedRecoversAsAccepted) {
     ASSERT_EQ(cps.size(), 1u);
     EXPECT_EQ(cps[0].resulting_state, OrderState::Accepted);
     EXPECT_EQ(cps[0].exchange_order_id, 555);
+}
+
+TEST_F(DurableAuditSinkTest, CancelPreparedPersistsMetadataAcrossRestartAndClosesDurably) {
+    const ClientOrderId alias = make_cancel_alias("CANCEL-ALIAS");
+    const SymbolRules rules = make_cancel_rules("BTCUSDT", 8, 6, 4);
+
+    {
+        DurableAuditSink sink(base_path_, *key_ring_, 1);
+        ASSERT_TRUE(sink.append_durable(make_intent("HY-A", 100, 10, 1), 1000).acked());
+        ASSERT_TRUE(sink.append_durable(make_submitted("HY-A", 100, 10, 1), 1001).acked());
+        ASSERT_TRUE(sink.append_durable(make_accepted("HY-A", 1, 555), 1002).acked());
+    }
+
+    {
+        DurableAuditSink sink(base_path_, *key_ring_, 1);
+        ASSERT_EQ(sink.recovery_status(), RecoveryScanStatus::Recovered);
+
+        const auto prepared = sink.append_cancel_prepared("HY-A", alias, rules, 2000);
+        ASSERT_TRUE(prepared.acked());
+        EXPECT_EQ(prepared.sequence, 3u);
+        EXPECT_EQ(sink.write_format_version(), kFrameFormatVersionV6);
+
+        const auto checkpoint = sink.recovered_checkpoints();
+        ASSERT_EQ(checkpoint.size(), 1u);
+        EXPECT_EQ(checkpoint[0].resulting_state, OrderState::CancelRequested);
+        EXPECT_EQ(checkpoint[0].exchange_order_id, 555);
+        ASSERT_TRUE(checkpoint[0].pending_cancel.present());
+        EXPECT_EQ(checkpoint[0].pending_cancel.alias.view(), alias.view());
+        EXPECT_STREQ(checkpoint[0].pending_cancel.symbol, "BTCUSDT");
+        EXPECT_EQ(checkpoint[0].pending_cancel.price_scale, 8);
+        EXPECT_EQ(checkpoint[0].pending_cancel.qty_scale, 6);
+        EXPECT_EQ(checkpoint[0].pending_cancel.quote_scale, 4);
+
+        EXPECT_FALSE(sink.append_cancel_prepared("HY-A", alias, rules, 2001).acked())
+            << "a second preparation cannot reuse the recovered checkpoint in one session";
+    }
+
+    {
+        DurableAuditSink restarted(base_path_, *key_ring_, 1);
+        ASSERT_TRUE(restarted.is_open());
+        ASSERT_EQ(restarted.recovery_status(), RecoveryScanStatus::Recovered);
+        ASSERT_EQ(restarted.write_format_version(), kFrameFormatVersionV6);
+        const auto checkpoint = restarted.recovered_checkpoints();
+        ASSERT_EQ(checkpoint.size(), 1u);
+        EXPECT_EQ(checkpoint[0].resulting_state, OrderState::CancelRequested);
+        EXPECT_EQ(checkpoint[0].exchange_order_id, 555);
+        ASSERT_TRUE(checkpoint[0].pending_cancel.present());
+        EXPECT_EQ(checkpoint[0].pending_cancel.alias.view(), alias.view());
+        EXPECT_STREQ(checkpoint[0].pending_cancel.symbol, "BTCUSDT");
+        EXPECT_EQ(checkpoint[0].pending_cancel.price_scale, 8);
+        EXPECT_EQ(checkpoint[0].pending_cancel.qty_scale, 6);
+        EXPECT_EQ(checkpoint[0].pending_cancel.quote_scale, 4);
+
+        ASSERT_TRUE(restarted.append_durable(make_cancelled("HY-A", 1, 555), 2002).acked());
+    }
+
+    DurableAuditSink final_restart(base_path_, *key_ring_, 1);
+    ASSERT_TRUE(final_restart.is_open());
+    EXPECT_EQ(final_restart.recovery_status(), RecoveryScanStatus::Clean);
+    EXPECT_TRUE(final_restart.recovered_checkpoints().empty());
+    EXPECT_EQ(final_restart.write_format_version(), kFrameFormatVersionV6);
+}
+
+TEST_F(DurableAuditSinkTest, CancelPreparedRejectsInvalidAliasAndRawAppend) {
+    const SymbolRules rules = make_cancel_rules("BTCUSDT", 8, 6, 4);
+    const ClientOrderId valid_alias = make_cancel_alias("CANCEL-ALIAS");
+    const ClientOrderId invalid_alias = make_cancel_alias("CANCEL?ALIAS");
+    const ClientOrderId same_as_coid = make_cancel_alias("HY-A");
+
+    {
+        DurableAuditSink sink(base_path_, *key_ring_, 1);
+        ASSERT_TRUE(sink.append_durable(make_intent("HY-A", 100, 10, 1), 1000).acked());
+        ASSERT_TRUE(sink.append_durable(make_submitted("HY-A", 100, 10, 1), 1001).acked());
+        ASSERT_TRUE(sink.append_durable(make_accepted("HY-A", 1, 555), 1002).acked());
+    }
+
+    DurableAuditSink sink(base_path_, *key_ring_, 1);
+    ASSERT_EQ(sink.recovery_status(), RecoveryScanStatus::Recovered);
+
+    AuditRecord raw{};
+    raw.mode = ExecutionMode::Live;
+    raw.set_client_order_id("HY-A");
+    raw.event_type = AuditEventType::OrderCancelPrepared;
+    raw.resulting_state = OrderState::CancelRequested;
+    EXPECT_FALSE(sink.append_durable(raw, 2000).acked()) << "raw append_durable cannot create a cancel preparation";
+    EXPECT_FALSE(sink.fenced());
+
+    EXPECT_FALSE(sink.append_cancel_prepared("HY-A", invalid_alias, rules, 2001).acked());
+    EXPECT_FALSE(sink.append_cancel_prepared("HY-A", same_as_coid, rules, 2001).acked());
+    EXPECT_FALSE(sink.append_cancel_prepared("HY-MISSING", valid_alias, rules, 2001).acked());
+    EXPECT_EQ(sink.write_format_version(), kFrameFormatVersion);
+    EXPECT_TRUE(sink.append_cancel_prepared("HY-A", valid_alias, rules, 2002).acked());
+}
+
+TEST_F(DurableAuditSinkTest, CancelNotSentV6IsRejectedByGenericAppend) {
+    DurableAuditSink sink(base_path_, *key_ring_, 1);
+    const auto raw = make_cancel_not_sent("HY-A", 1, 555);
+
+    EXPECT_FALSE(sink.append_durable(raw, 2000).acked())
+        << "OrderCancelNotSent is a v6-only typed restoration event";
+    EXPECT_FALSE(sink.fenced());
+    EXPECT_EQ(sink.frame_count(), 0u);
+    EXPECT_EQ(sink.write_format_version(), kFrameFormatVersion);
+}
+
+TEST_F(DurableAuditSinkTest, RecoveryRejectsAuthenticatedCancelNotSentWithoutPrepared) {
+    {
+        DurableAuditSink sink(base_path_, *key_ring_, 1);
+        ASSERT_TRUE(sink.append_durable(make_intent("HY-OTHER", 200, 20, 2), 1000).acked());
+    }
+
+    // The existing fixture encoder creates a fully authenticated v6 frame. The tip remains one frame behind,
+    // which is the durable late-fsync window, so the reader reaches the event-order rule under test.
+    append_prefix_of_a_real_frame(make_cancel_not_sent("HY-A", 1, 555), /*sequence_number=*/1, frame_mac(0),
+                                  kOrderEventFrameSize, kFrameFormatVersionV6);
+
+    DurableAuditSink restarted(base_path_, *key_ring_, 1);
+    EXPECT_EQ(restarted.recovery_status(), RecoveryScanStatus::Corrupt)
+        << "an authenticated no-send event without a preceding preparation is an invalid replay";
+    EXPECT_TRUE(restarted.fenced());
+}
+
+TEST_F(DurableAuditSinkTest, RecoveryRejectsAuthenticatedCancelNotSentAfterASeparateFrame) {
+    const ClientOrderId alias = make_cancel_alias("CANCEL-ALIAS");
+    const SymbolRules rules = make_cancel_rules("BTCUSDT", 8, 6, 4);
+    {
+        DurableAuditSink sink(base_path_, *key_ring_, 1);
+        ASSERT_TRUE(sink.append_durable(make_intent("HY-A", 100, 10, 1), 1000).acked());
+        ASSERT_TRUE(sink.append_durable(make_submitted("HY-A", 100, 10, 1), 1001).acked());
+        ASSERT_TRUE(sink.append_durable(make_accepted("HY-A", 1, 555), 1002).acked());
+    }
+    {
+        DurableAuditSink sink(base_path_, *key_ring_, 1);
+        ASSERT_TRUE(sink.append_cancel_prepared("HY-A", alias, rules, 2000).acked());
+        ASSERT_TRUE(sink.append_durable(make_intent("HY-B", 200, 20, 2), 2001).acked());
+    }
+
+    append_prefix_of_a_real_frame(make_cancel_not_sent("HY-A", 1, 555), /*sequence_number=*/5, frame_mac(4),
+                                  kOrderEventFrameSize, kFrameFormatVersionV6);
+
+    DurableAuditSink restarted(base_path_, *key_ring_, 1);
+    EXPECT_EQ(restarted.recovery_status(), RecoveryScanStatus::Corrupt)
+        << "a no-send restoration must be immediately adjacent to its preparation";
+    EXPECT_TRUE(restarted.fenced());
+}
+
+TEST_F(DurableAuditSinkTest, RecoveryRejectsAuthenticatedCancelNotSentWithWrongAlias) {
+    const ClientOrderId alias = make_cancel_alias("CANCEL-ALIAS");
+    const SymbolRules rules = make_cancel_rules("BTCUSDT", 8, 6, 4);
+    {
+        DurableAuditSink sink(base_path_, *key_ring_, 1);
+        ASSERT_TRUE(sink.append_durable(make_intent("HY-A", 100, 10, 1), 1000).acked());
+        ASSERT_TRUE(sink.append_durable(make_submitted("HY-A", 100, 10, 1), 1001).acked());
+        ASSERT_TRUE(sink.append_durable(make_accepted("HY-A", 1, 555), 1002).acked());
+    }
+    {
+        DurableAuditSink sink(base_path_, *key_ring_, 1);
+        ASSERT_TRUE(sink.append_cancel_prepared("HY-A", alias, rules, 2000).acked());
+    }
+
+    append_prefix_of_a_real_frame(make_cancel_not_sent("HY-A", 1, 555, "OTHER-ALIAS"), /*sequence_number=*/4,
+                                  frame_mac(3), kOrderEventFrameSize, kFrameFormatVersionV6);
+
+    DurableAuditSink restarted(base_path_, *key_ring_, 1);
+    EXPECT_EQ(restarted.recovery_status(), RecoveryScanStatus::Corrupt)
+        << "a no-send restoration must preserve the preparation identity";
+    EXPECT_TRUE(restarted.fenced());
+}
+
+TEST_F(DurableAuditSinkTest, ConflictingExchangeIdsRemainIneligibleForCancelAfterRestart) {
+    {
+        DurableAuditSink sink(base_path_, *key_ring_, 1);
+        ASSERT_TRUE(sink.append_durable(make_intent("HY-A", 100, 10, 1), 1000).acked());
+        ASSERT_TRUE(sink.append_durable(make_submitted("HY-A", 100, 10, 1), 1001).acked());
+        ASSERT_TRUE(sink.append_durable(make_accepted("HY-A", 1, 555), 1002).acked());
+        ASSERT_TRUE(sink.append_durable(make_accepted("HY-A", 1, 777), 1003).acked());
+    }
+
+    DurableAuditSink restarted(base_path_, *key_ring_, 1);
+    ASSERT_EQ(restarted.recovery_status(), RecoveryScanStatus::Recovered);
+    ASSERT_EQ(restarted.recovered_checkpoints().size(), 1u);
+    EXPECT_TRUE(restarted.recovered_checkpoints()[0].exchange_order_id_conflict);
+    EXPECT_FALSE(restarted.append_cancel_prepared("HY-A", make_cancel_alias("CANCEL-ALIAS"),
+                                                    make_cancel_rules("BTCUSDT", 2, 6, 8), 2000).acked());
+    EXPECT_EQ(restarted.frame_count(), 4u);
+}
+
+TEST_F(DurableAuditSinkTest, CancelPreparedRequiresTheFirstAppendAfterRecovery) {
+    const ClientOrderId alias = make_cancel_alias("CANCEL-ALIAS");
+    const SymbolRules rules = make_cancel_rules("BTCUSDT", 8, 6, 4);
+    {
+        DurableAuditSink sink(base_path_, *key_ring_, 1);
+        ASSERT_TRUE(sink.append_durable(make_intent("HY-A", 100, 10, 1), 1000).acked());
+        ASSERT_TRUE(sink.append_durable(make_submitted("HY-A", 100, 10, 1), 1001).acked());
+        ASSERT_TRUE(sink.append_durable(make_accepted("HY-A", 1, 555), 1002).acked());
+    }
+
+    DurableAuditSink restarted(base_path_, *key_ring_, 1);
+    ASSERT_EQ(restarted.recovery_status(), RecoveryScanStatus::Recovered);
+    ASSERT_TRUE(restarted.append_durable(make_cancelled("HY-A", 1, 555), 2000).acked());
+    EXPECT_FALSE(restarted.append_cancel_prepared("HY-A", alias, rules, 2001).acked())
+        << "a regular terminal append consumes the exclusive first-append opportunity";
 }
 
 TEST_F(DurableAuditSinkTest, MultipleOrdersRecoveredIndependently) {
@@ -1046,6 +1393,27 @@ AuditRecord make_partial_fill(const char* coid, std::uint32_t symbol_id, std::in
     rec.filled_qty_ticks = filled_qty;
     rec.avg_fill_price_ticks = avg_price;
     return rec;
+}
+
+TEST_F(DurableAuditSinkTest, CancelPreparedAcceptsARecoveredPartialFill) {
+    const ClientOrderId alias = make_cancel_alias("CANCEL-PARTIAL");
+    const SymbolRules rules = make_cancel_rules("ETHUSDT", 5, 3, 2);
+    {
+        DurableAuditSink sink(base_path_, *key_ring_, 1);
+        ASSERT_TRUE(sink.append_durable(make_intent("HY-PARTIAL", 200, 10, 2), 1000).acked());
+        ASSERT_TRUE(sink.append_durable(make_submitted("HY-PARTIAL", 200, 10, 2), 1001).acked());
+        ASSERT_TRUE(sink.append_durable(make_partial_fill("HY-PARTIAL", 2, 777, 4, 190), 1002).acked());
+    }
+
+    DurableAuditSink restarted(base_path_, *key_ring_, 1);
+    ASSERT_EQ(restarted.recovery_status(), RecoveryScanStatus::Recovered);
+    ASSERT_EQ(restarted.recovered_checkpoints().size(), 1u);
+    EXPECT_EQ(restarted.recovered_checkpoints()[0].resulting_state, OrderState::PartialFill);
+    const auto prepared = restarted.append_cancel_prepared("HY-PARTIAL", alias, rules, 2000);
+    ASSERT_TRUE(prepared.acked());
+    ASSERT_TRUE(restarted.recovered_checkpoints()[0].pending_cancel.present());
+    EXPECT_EQ(restarted.recovered_checkpoints()[0].filled_qty_ticks, 4);
+    EXPECT_EQ(restarted.recovered_checkpoints()[0].avg_fill_price_ticks, 190);
 }
 
 TEST_F(DurableAuditSinkTest, SeedPositionTruthFoldsEachRecoveredCheckpointsFilledAmount) {
@@ -2208,4 +2576,524 @@ TEST_F(DurableAuditSinkTest, ASidecarAnchorAtTheTipWhoseMacIsNotTheSidecarsFence
     DurableAuditSink restarted(base_path_, *key_ring_, 3);
     ASSERT_TRUE(restarted.is_open());
     EXPECT_TRUE(restarted.rotation_fenced()) << "a genuine anchor of another history is not this sidecar's anchor";
+}
+
+TEST_F(DurableAuditSinkTest, MixedLegacyAndScopedPreparedReplayChargesQuoteAndRequiresReactivation) {
+    constexpr std::uint64_t serial = 0xF123456789ABCDEFULL;
+    constexpr std::int64_t expected_quote_charge = 827'115'000;
+    {
+        DurableAuditSink sink(base_path_, *key_ring_, 1, kMaxIntentOrphans, AuditSinkOpenMode::Trading,
+                              NeverSentWrites::Enabled);
+        ASSERT_TRUE(sink.is_open());
+        ASSERT_EQ(ensure_store_binding(sink, base_path_, *key_ring_, StoreEnvironment::Testnet,
+                                       kTradeScopeTestAccountUid, 900), EnsureBindingStatus::BoundNew);
+        ASSERT_TRUE(sink.trade_scope_writes_available());
+
+        const auto grant = make_trade_scope_grant(sink, serial);
+        const auto installed = sink.append_trade_scope_install(grant, kTradeScopeTestSymbolId, 900);
+        ASSERT_TRUE(installed.acked());
+        EXPECT_EQ(installed.sequence, 0u);
+
+        const auto legacy_intent = make_intent("HY-LEGACY", 100, 10, 3);
+        ASSERT_TRUE(sink.append_durable(legacy_intent, 1000).acked());
+        auto legacy_prepared = make_submitted("HY-LEGACY", 100, 10, 3);
+        legacy_prepared.event_type = AuditEventType::OrderSubmitPrepared;
+        ASSERT_TRUE(sink.append_durable(legacy_prepared, 1001).acked());
+
+        const auto scoped_intent = make_intent("HY-SCOPED", 12'345, 67, kTradeScopeTestSymbolId);
+        ASSERT_TRUE(sink.append_durable(scoped_intent, 1002).acked());
+        const auto scoped_prepared =
+            make_scoped_prepared("HY-SCOPED", 12'345, 67, kTradeScopeTestSymbolId, serial, 5);
+        const auto prepared_append = sink.append_durable(scoped_prepared, 1003);
+        ASSERT_TRUE(prepared_append.acked());
+        EXPECT_EQ(prepared_append.sequence, 4u);
+
+        const auto* balance = sink.trade_scope_balance(serial);
+        ASSERT_NE(balance, nullptr);
+        EXPECT_EQ(balance->usage.used_notional, expected_quote_charge);
+        EXPECT_EQ(balance->usage.available(), kTradeScopeTestBudgetNotional - expected_quote_charge);
+    }
+
+    DurableAuditSink restarted(base_path_, *key_ring_, 1, kMaxIntentOrphans, AuditSinkOpenMode::Trading,
+                               NeverSentWrites::Enabled);
+    ASSERT_TRUE(restarted.is_open());
+    ASSERT_EQ(restarted.recovery_status(), RecoveryScanStatus::Recovered);
+    ASSERT_EQ(restarted.recovered_checkpoints().size(), 2u);
+    for (const auto& checkpoint : restarted.recovered_checkpoints()) {
+        EXPECT_EQ(checkpoint.resulting_state, OrderState::Ambiguous);
+    }
+    EXPECT_EQ(restarted.trade_scope_high_water(), serial);
+    EXPECT_EQ(restarted.active_trade_scope_serial(), 0u);
+    EXPECT_EQ(restarted.frame_count(), 5u);
+
+    const auto* recovered_balance = restarted.trade_scope_balance(serial);
+    ASSERT_NE(recovered_balance, nullptr);
+    EXPECT_EQ(recovered_balance->usage.used_notional, expected_quote_charge);
+    EXPECT_EQ(recovered_balance->usage.available(), kTradeScopeTestBudgetNotional - expected_quote_charge);
+
+    const auto unactivated =
+        make_scoped_prepared("HY-NO-ACTIVATION", 12'345, 67, kTradeScopeTestSymbolId, serial, 5);
+    EXPECT_FALSE(restarted.append_durable(unactivated, 1100).acked());
+    EXPECT_EQ(restarted.frame_count(), 5u);
+    EXPECT_EQ(restarted.active_trade_scope_serial(), 0u);
+}
+
+TEST_F(DurableAuditSinkTest, NeverSentReplayRefundsOnlyItsExactScopedCharge) {
+    constexpr std::uint64_t serial = 0x9000000000000041ULL;
+    constexpr std::int64_t kept_quote_charge = 827'115'000;
+    constexpr std::int64_t closed_quote_charge = 222'000;
+    {
+        DurableAuditSink sink(base_path_, *key_ring_, 1, kMaxIntentOrphans, AuditSinkOpenMode::Trading,
+                              NeverSentWrites::Enabled);
+        ASSERT_TRUE(sink.is_open());
+        ASSERT_EQ(ensure_store_binding(sink, base_path_, *key_ring_, StoreEnvironment::Testnet,
+                                       kTradeScopeTestAccountUid, 900), EnsureBindingStatus::BoundNew);
+        const auto grant = make_trade_scope_grant(sink, serial);
+        ASSERT_TRUE(sink.append_trade_scope_install(grant, kTradeScopeTestSymbolId, 900).acked());
+
+        const auto kept_intent = make_intent("HY-SCOPE-KEEP", 12'345, 67, kTradeScopeTestSymbolId);
+        ASSERT_TRUE(sink.append_durable(kept_intent, 1000).acked());
+        ASSERT_TRUE(sink.append_durable(
+            make_scoped_prepared("HY-SCOPE-KEEP", 12'345, 67, kTradeScopeTestSymbolId, serial, 5), 1001).acked());
+
+        const auto closed_intent = make_intent("HY-SCOPE-CLOSE", 111, 2, kTradeScopeTestSymbolId);
+        ASSERT_TRUE(sink.append_durable(closed_intent, 1002).acked());
+        ASSERT_TRUE(sink.append_durable(
+            make_scoped_prepared("HY-SCOPE-CLOSE", 111, 2, kTradeScopeTestSymbolId, serial, 5), 1003).acked());
+        const auto* before_closure = sink.trade_scope_balance(serial);
+        ASSERT_NE(before_closure, nullptr);
+        EXPECT_EQ(before_closure->usage.used_notional, kept_quote_charge + closed_quote_charge);
+
+        auto target = never_sent::class_a_target_of(closed_intent);
+        target.state = OrderState::Submitting;
+        const auto closure = never_sent::class_a_closure_of(
+            closed_intent, never_sent::Reason::TradeScopeRefused, 1004);
+        const auto closed = sink.append_never_sent(target, closure, 1004);
+        ASSERT_EQ(closed.status, NeverSentAppendStatus::Appended);
+        EXPECT_EQ(closed.append.sequence, 5u);
+
+        const auto* balance = sink.trade_scope_balance(serial);
+        ASSERT_NE(balance, nullptr);
+        EXPECT_EQ(balance->usage.used_notional, kept_quote_charge);
+        EXPECT_EQ(balance->usage.available(),
+                  kTradeScopeTestBudgetNotional - kept_quote_charge);
+    }
+
+    DurableAuditSink restarted(base_path_, *key_ring_, 1, kMaxIntentOrphans, AuditSinkOpenMode::Trading,
+                               NeverSentWrites::Enabled);
+    ASSERT_TRUE(restarted.is_open());
+    ASSERT_EQ(restarted.recovery_status(), RecoveryScanStatus::Recovered);
+    ASSERT_EQ(restarted.recovered_checkpoints().size(), 1u);
+    EXPECT_STREQ(restarted.recovered_checkpoints()[0].client_order_id.id, "HY-SCOPE-KEEP");
+    EXPECT_EQ(restarted.recovered_checkpoints()[0].resulting_state, OrderState::Ambiguous);
+    EXPECT_EQ(restarted.recovered_never_sent(), 1u);
+    EXPECT_EQ(restarted.trade_scope_high_water(), serial);
+    EXPECT_EQ(restarted.active_trade_scope_serial(), 0u);
+    const auto* balance = restarted.trade_scope_balance(serial);
+    ASSERT_NE(balance, nullptr);
+    EXPECT_EQ(balance->usage.used_notional, kept_quote_charge);
+    EXPECT_EQ(balance->usage.available(), kTradeScopeTestBudgetNotional - kept_quote_charge);
+}
+
+TEST_F(DurableAuditSinkTest, ScopeReplacementAndRevocationAdvanceSerialAndDurableSequence) {
+    {
+        DurableAuditSink sink(base_path_, *key_ring_, 1, kMaxIntentOrphans, AuditSinkOpenMode::Trading,
+                              NeverSentWrites::Enabled);
+        ASSERT_TRUE(sink.is_open());
+        ASSERT_EQ(ensure_store_binding(sink, base_path_, *key_ring_, StoreEnvironment::Testnet,
+                                       kTradeScopeTestAccountUid, 900), EnsureBindingStatus::BoundNew);
+
+        const auto first = make_trade_scope_grant(sink, 41);
+        const auto second = make_trade_scope_grant(sink, 42);
+        const auto third = make_trade_scope_grant(sink, 43);
+        const auto install_first = sink.append_trade_scope_install(first, kTradeScopeTestSymbolId, 900);
+        ASSERT_TRUE(install_first.acked());
+        EXPECT_EQ(install_first.sequence, 0u);
+        EXPECT_EQ(sink.active_trade_scope_serial(), 41u);
+
+        const auto install_second = sink.append_trade_scope_install(second, kTradeScopeTestSymbolId, 901);
+        ASSERT_TRUE(install_second.acked());
+        EXPECT_EQ(install_second.sequence, 1u);
+        EXPECT_EQ(sink.active_trade_scope_serial(), 42u);
+        EXPECT_EQ(sink.trade_scope_high_water(), 42u);
+
+        const auto revoke_old = sink.append_trade_scope_revocation(41, 902);
+        ASSERT_TRUE(revoke_old.acked());
+        EXPECT_EQ(revoke_old.sequence, 2u);
+        EXPECT_EQ(sink.active_trade_scope_serial(), 42u);
+        EXPECT_EQ(sink.trade_scope_high_water(), 42u);
+
+        const auto revoke_current = sink.append_trade_scope_revocation(42, 903);
+        ASSERT_TRUE(revoke_current.acked());
+        EXPECT_EQ(revoke_current.sequence, 3u);
+        EXPECT_EQ(sink.active_trade_scope_serial(), 0u);
+        EXPECT_EQ(sink.trade_scope_high_water(), 42u);
+
+        EXPECT_FALSE(sink.append_trade_scope_install(second, kTradeScopeTestSymbolId, 904).acked())
+            << "a revoked serial at the high-water mark cannot be installed again";
+        EXPECT_EQ(sink.frame_count(), 4u);
+        const auto install_third = sink.append_trade_scope_install(third, kTradeScopeTestSymbolId, 905);
+        ASSERT_TRUE(install_third.acked());
+        EXPECT_EQ(install_third.sequence, 4u);
+        EXPECT_EQ(sink.active_trade_scope_serial(), 43u);
+        EXPECT_EQ(sink.trade_scope_high_water(), 43u);
+    }
+
+    DurableAuditSink restarted(base_path_, *key_ring_, 1, kMaxIntentOrphans, AuditSinkOpenMode::Trading,
+                               NeverSentWrites::Enabled);
+    ASSERT_TRUE(restarted.is_open());
+    EXPECT_EQ(restarted.recovery_status(), RecoveryScanStatus::Clean);
+    EXPECT_EQ(restarted.frame_count(), 5u);
+    EXPECT_EQ(restarted.trade_scope_high_water(), 43u);
+    EXPECT_EQ(restarted.active_trade_scope_serial(), 0u);
+}
+
+TEST_F(DurableAuditSinkTest, AuthenticatedWrongScopePreparedIsRejectedDuringReplay) {
+    TradeScopeGrant grant{};
+    {
+        DurableAuditSink seed(base_path_, *key_ring_, 1);
+        ASSERT_TRUE(seed.is_open());
+        grant = make_trade_scope_grant(seed, 41);
+    }
+
+    const auto installed = trade_scope_audit::install_record(grant, kTradeScopeTestSymbolId, 900);
+    const auto intent = make_intent("HY-BAD-SCOPE", 12'345, 67, kTradeScopeTestSymbolId);
+    const auto wrong_scope_prepared =
+        make_scoped_prepared("HY-BAD-SCOPE", 12'345, 67, kTradeScopeTestSymbolId, 42, 5);
+    auto mac = append_authenticated_frame(installed, 0, kZeroMac, kFrameFormatVersionV6);
+    ASSERT_NE(mac, kZeroMac);
+    mac = append_authenticated_frame(intent, 1, mac, kFrameFormatVersionV6);
+    ASSERT_NE(mac, kZeroMac);
+    mac = append_authenticated_frame(wrong_scope_prepared, 2, mac, kFrameFormatVersionV6);
+    ASSERT_NE(mac, kZeroMac);
+    write_authenticated_tip(2, mac);
+
+    DurableAuditSink reopened(base_path_, *key_ring_, 1);
+    ASSERT_TRUE(reopened.is_open());
+    EXPECT_EQ(reopened.recovery_status(), RecoveryScanStatus::Corrupt);
+    EXPECT_TRUE(reopened.fenced());
+}
+
+TEST_F(DurableAuditSinkTest, AuthenticatedScopedPreparedWithMismatchedIntentMetadataIsRejectedDuringReplay) {
+    TradeScopeGrant grant{};
+    {
+        DurableAuditSink seed(base_path_, *key_ring_, 1);
+        ASSERT_TRUE(seed.is_open());
+        grant = make_trade_scope_grant(seed, 41);
+    }
+
+    const auto installed = trade_scope_audit::install_record(grant, kTradeScopeTestSymbolId, 900);
+    const auto intent = make_intent("HY-BAD-METADATA", 12'345, 67, kTradeScopeTestSymbolId);
+    auto mismatched_prepared =
+        make_scoped_prepared("HY-BAD-METADATA", 12'345, 67, kTradeScopeTestSymbolId, 41, 5);
+    ++mismatched_prepared.price_ticks;
+    auto mac = append_authenticated_frame(installed, 0, kZeroMac, kFrameFormatVersionV6);
+    ASSERT_NE(mac, kZeroMac);
+    mac = append_authenticated_frame(intent, 1, mac, kFrameFormatVersionV6);
+    ASSERT_NE(mac, kZeroMac);
+    mac = append_authenticated_frame(mismatched_prepared, 2, mac, kFrameFormatVersionV6);
+    ASSERT_NE(mac, kZeroMac);
+    write_authenticated_tip(2, mac);
+
+    DurableAuditSink reopened(base_path_, *key_ring_, 1);
+    ASSERT_TRUE(reopened.is_open());
+    EXPECT_EQ(reopened.recovery_status(), RecoveryScanStatus::Corrupt);
+    EXPECT_TRUE(reopened.fenced());
+}
+
+// --- AUDIT-TIP-01: the main tip is a two-slot file overwritten in place ---------------------------------------------------------------------------
+//
+// <log>.tip used to be 77 bytes replaced whole (tmp file, flush, rename) on every append. It is now two 512-byte slots, each holding one 77-byte record,
+// overwritten in place: one slot per append, never the slot that holds the newest authenticated record. These tests read the file as bytes, which is the
+// only way to see which slot a write reached.
+
+namespace {
+
+constexpr std::size_t kTipSlotBytes = DurableAnchorFile::kSlotSize;
+constexpr std::size_t kTipImageBytes = DurableAnchorFile::kFileSize;
+
+// The record in slot `slot` of a two-slot tip image, when it authenticates under key `key_id` of `ring`.
+std::optional<detail::DecodedTipAnchor> tip_slot_record(const std::string& image, std::size_t slot, KeyRing& ring,
+                                                        std::uint32_t key_id = 1) {
+    if (image.size() != kTipImageBytes) return std::nullopt;
+    std::array<std::byte, kKeyBlockSize> key_block{};
+    if (!ring.active_key(key_id, key_block)) return std::nullopt;
+    detail::DecodedTipAnchor decoded{};
+    const auto* first = reinterpret_cast<const std::byte*>(image.data()) + slot * kTipSlotBytes;
+    if (!detail::decode_tip_anchor(std::span<const std::byte>(first, kTipAnchorSize),
+                                   std::span<const std::byte>(key_block.data(), key_block.size()), decoded)) {
+        return std::nullopt;
+    }
+    return decoded;
+}
+
+void flip_tip_byte(std::string& image, std::size_t offset) { image[offset] = static_cast<char>(image[offset] ^ 0x01); }
+
+std::string intent_name(unsigned n) { return "HY-P" + std::to_string(n); }
+
+// Opened, not fenced, and recovery came back Clean or Recovered: what a store with only Intent frames, or one that finished an interrupted rotation,
+// reports -- which of the two is not what these tests are about.
+bool restarted_ok(const DurableAuditSink& sink) {
+    return sink.is_open() && !sink.fenced() &&
+           (sink.recovery_status() == RecoveryScanStatus::Clean || sink.recovery_status() == RecoveryScanStatus::Recovered);
+}
+
+}  // namespace
+
+TEST_F(DurableAuditSinkTest, EveryAppendOverwritesTheOtherSlotOfTheTipAndNeverTheNewestOne) {
+    std::string previous;
+    {
+        DurableAuditSink sink(base_path_, *key_ring_, 1);
+        ASSERT_TRUE(sink.is_open());
+        for (unsigned n = 0; n < 7; ++n) {
+            const auto name = intent_name(n);
+            ASSERT_TRUE(sink.append_durable(make_intent(name.c_str(), 100, 10, 1), 1000).acked());
+            const std::string image = slurp_file(base_path_ + ".tip");
+            ASSERT_EQ(image.size(), kTipImageBytes) << "after append " << n;
+            const std::size_t newest = n % 2;
+            const auto newest_record = tip_slot_record(image, newest, *key_ring_);
+            ASSERT_TRUE(newest_record.has_value()) << "after append " << n;
+            EXPECT_EQ(newest_record->sequence_number, n);
+            if (n >= 1) {
+                // The slot that held the newest record before this append is byte-for-byte what it was.
+                const std::size_t other = 1 - newest;
+                EXPECT_EQ(image.substr(other * kTipSlotBytes, kTipSlotBytes), previous.substr(other * kTipSlotBytes, kTipSlotBytes))
+                    << "append " << n << " touched the slot that held the newest record";
+                const auto other_record = tip_slot_record(image, other, *key_ring_);
+                ASSERT_TRUE(other_record.has_value());
+                EXPECT_EQ(other_record->sequence_number, n - 1);
+            }
+            previous = image;
+        }
+    }
+    EXPECT_FALSE(std::ifstream(base_path_ + ".tip.tmp").good()) << "the temporary of the one-time publish must not outlive it";
+    {
+        // The log is only readable once the writer has let go of it: the newest record names the last frame of the log.
+        const auto last = tip_slot_record(slurp_file(base_path_ + ".tip"), 6 % 2, *key_ring_);
+        ASSERT_TRUE(last.has_value());
+        EXPECT_EQ(last->mac, frame_mac(6));
+    }
+    DurableAuditSink restarted(base_path_, *key_ring_, 1);
+    EXPECT_TRUE(restarted_ok(restarted));
+    EXPECT_EQ(restarted.frame_count(), 7u);
+    EXPECT_FALSE(restarted.fenced());
+}
+
+TEST_F(DurableAuditSinkTest, ATornNewestTipSlotFallsBackToTheOlderOneAndTheNextAppendReplacesIt) {
+    {
+        DurableAuditSink sink(base_path_, *key_ring_, 1);
+        for (unsigned n = 0; n < 3; ++n) {
+            const auto name = intent_name(n);
+            ASSERT_TRUE(sink.append_durable(make_intent(name.c_str(), 100, 10, 1), 1000).acked());
+        }
+    }
+    // Sequence 2 is in slot 0. A crash in the middle of its write leaves that slot unreadable and slot 1 (sequence 1) as it was.
+    std::string image = slurp_file(base_path_ + ".tip");
+    ASSERT_TRUE(tip_slot_record(image, 0, *key_ring_).has_value());
+    flip_tip_byte(image, 10);
+    spit_file(base_path_ + ".tip", image);
+
+    {
+        DurableAuditSink restarted(base_path_, *key_ring_, 1);
+        ASSERT_TRUE(restarted.is_open());
+        EXPECT_FALSE(restarted.fenced());
+        EXPECT_TRUE(restarted_ok(restarted)) << "the anchor lags the log by one frame more than usual; the late-fsync rule already accepts that";
+        EXPECT_EQ(restarted.frame_count(), 3u);
+        ASSERT_TRUE(restarted.append_durable(make_intent("HY-P3", 100, 10, 1), 1000).acked());
+    }
+    image = slurp_file(base_path_ + ".tip");
+    const auto repaired = tip_slot_record(image, 0, *key_ring_);
+    ASSERT_TRUE(repaired.has_value()) << "the next append went to the slot that was not the newest valid one: the torn one";
+    EXPECT_EQ(repaired->sequence_number, 3u);
+    const auto kept = tip_slot_record(image, 1, *key_ring_);
+    ASSERT_TRUE(kept.has_value());
+    EXPECT_EQ(kept->sequence_number, 1u) << "the older valid slot was not touched";
+
+    DurableAuditSink again(base_path_, *key_ring_, 1);
+    EXPECT_FALSE(again.fenced());
+    EXPECT_EQ(again.frame_count(), 4u);
+}
+
+TEST_F(DurableAuditSinkTest, ATornOlderTipSlotIsHarmlessAndTheNextAppendReplacesIt) {
+    {
+        DurableAuditSink sink(base_path_, *key_ring_, 1);
+        for (unsigned n = 0; n < 3; ++n) {
+            const auto name = intent_name(n);
+            ASSERT_TRUE(sink.append_durable(make_intent(name.c_str(), 100, 10, 1), 1000).acked());
+        }
+    }
+    std::string image = slurp_file(base_path_ + ".tip");
+    flip_tip_byte(image, kTipSlotBytes + 20);  // slot 1, which holds sequence 1: older than the newest (sequence 2, slot 0)
+    spit_file(base_path_ + ".tip", image);
+
+    {
+        DurableAuditSink restarted(base_path_, *key_ring_, 1);
+        EXPECT_TRUE(restarted_ok(restarted));
+        ASSERT_TRUE(restarted.append_durable(make_intent("HY-P3", 100, 10, 1), 1000).acked());
+    }
+    image = slurp_file(base_path_ + ".tip");
+    const auto slot1 = tip_slot_record(image, 1, *key_ring_);
+    ASSERT_TRUE(slot1.has_value());
+    EXPECT_EQ(slot1->sequence_number, 3u);
+    const auto slot0 = tip_slot_record(image, 0, *key_ring_);
+    ASSERT_TRUE(slot0.has_value());
+    EXPECT_EQ(slot0->sequence_number, 2u) << "the newest valid slot was not the one overwritten";
+}
+
+TEST_F(DurableAuditSinkTest, ATipWithNoAuthenticSlotFailsClosedAndIsLeftAsFound) {
+    {
+        DurableAuditSink sink(base_path_, *key_ring_, 1);
+        for (unsigned n = 0; n < 2; ++n) {
+            const auto name = intent_name(n);
+            ASSERT_TRUE(sink.append_durable(make_intent(name.c_str(), 100, 10, 1), 1000).acked());
+        }
+    }
+    std::string image = slurp_file(base_path_ + ".tip");
+    flip_tip_byte(image, 5);
+    flip_tip_byte(image, kTipSlotBytes + 5);
+    spit_file(base_path_ + ".tip", image);
+    const std::string log_before = slurp_file(base_path_);
+
+    {
+        DurableAuditSink restarted(base_path_, *key_ring_, 1);
+        EXPECT_EQ(restarted.recovery_status(), RecoveryScanStatus::Corrupt);
+        EXPECT_TRUE(restarted.fenced());
+        EXPECT_FALSE(restarted.append_durable(make_intent("HY-P2", 100, 10, 1), 1000).acked());
+    }
+    EXPECT_EQ(slurp_file(base_path_ + ".tip"), image) << "a tip that fails the check is evidence: not one byte is rewritten";
+    EXPECT_EQ(slurp_file(base_path_), log_before);
+}
+
+TEST_F(DurableAuditSinkTest, ATipOfAnyOtherSizeFailsClosedAndIsLeftAsFound) {
+    {
+        DurableAuditSink sink(base_path_, *key_ring_, 1);
+        ASSERT_TRUE(sink.append_durable(make_intent("HY-P0", 100, 10, 1), 1000).acked());
+    }
+    const std::string good = slurp_file(base_path_ + ".tip");
+    ASSERT_EQ(good.size(), kTipImageBytes);
+    const std::vector<std::string> variants = {good.substr(0, kTipImageBytes - 1), good + std::string(1, '\0'),
+                                               good.substr(0, kTipSlotBytes), good.substr(0, kTipAnchorSize + 1),
+                                               std::string(kTipAnchorSize - 1, '\0')};
+    for (const auto& bad : variants) {
+        spit_file(base_path_ + ".tip", bad);
+        {
+            DurableAuditSink restarted(base_path_, *key_ring_, 1);
+            EXPECT_EQ(restarted.recovery_status(), RecoveryScanStatus::Corrupt) << "size " << bad.size();
+            EXPECT_TRUE(restarted.fenced()) << "size " << bad.size();
+        }
+        EXPECT_EQ(slurp_file(base_path_ + ".tip"), bad) << "size " << bad.size() << ": left as found";
+    }
+}
+
+TEST_F(DurableAuditSinkTest, ALegacySingleRecordTipIsReadAndTheFirstAppendTurnsItIntoTheTwoSlotFile) {
+    {
+        DurableAuditSink sink(base_path_, *key_ring_, 1);
+        for (unsigned n = 0; n < 2; ++n) {
+            const auto name = intent_name(n);
+            ASSERT_TRUE(sink.append_durable(make_intent(name.c_str(), 100, 10, 1), 1000).acked());
+        }
+    }
+    // The file every store written before this change has: the newest record (sequence 1, slot 1), alone, 77 bytes.
+    const std::string image = slurp_file(base_path_ + ".tip");
+    ASSERT_TRUE(tip_slot_record(image, 1, *key_ring_).has_value());
+    const std::string legacy = image.substr(kTipSlotBytes, kTipAnchorSize);
+    spit_file(base_path_ + ".tip", legacy);
+
+    {
+        DurableAuditSink restarted(base_path_, *key_ring_, 1);
+        EXPECT_TRUE(restarted_ok(restarted));
+        EXPECT_EQ(restarted.frame_count(), 2u);
+    }
+    EXPECT_EQ(slurp_file(base_path_ + ".tip"), legacy) << "opening alone does not rewrite a legacy tip";
+    {
+        DurableAuditSink restarted(base_path_, *key_ring_, 1);
+        ASSERT_TRUE(restarted.append_durable(make_intent("HY-P2", 100, 10, 1), 1000).acked());
+    }
+    const std::string converted = slurp_file(base_path_ + ".tip");
+    ASSERT_EQ(converted.size(), kTipImageBytes);
+    const auto slot0 = tip_slot_record(converted, 0, *key_ring_);
+    ASSERT_TRUE(slot0.has_value());
+    EXPECT_EQ(slot0->sequence_number, 2u);
+    EXPECT_FALSE(tip_slot_record(converted, 1, *key_ring_).has_value()) << "the second slot starts empty";
+    EXPECT_FALSE(std::ifstream(base_path_ + ".tip.tmp").good());
+
+    DurableAuditSink again(base_path_, *key_ring_, 1);
+    EXPECT_FALSE(again.fenced());
+    EXPECT_EQ(again.frame_count(), 3u);
+}
+
+TEST_F(DurableAuditSinkTest, AStaleTipTemporaryDoesNotStopTheTwoSlotFileFromBeingPublished) {
+    // What a crash in the middle of the one-time publish leaves: a half-written <tip>.tmp. The next start must still be able to publish.
+    spit_file(base_path_ + ".tip.tmp", std::string(37, 'x'));
+    DurableAuditSink sink(base_path_, *key_ring_, 1);
+    ASSERT_TRUE(sink.append_durable(make_intent("HY-P0", 100, 10, 1), 1000).acked());
+    EXPECT_FALSE(sink.fenced());
+    const std::string image = slurp_file(base_path_ + ".tip");
+    ASSERT_EQ(image.size(), kTipImageBytes);
+    EXPECT_TRUE(tip_slot_record(image, 0, *key_ring_).has_value());
+}
+
+TEST_F(DurableAuditSinkTest, ARotationReAnchorGoesToTheOtherSlotAndATornOneIsAnInterruptedRotation) {
+    WrappedKeyRecord rec2{};
+    ASSERT_EQ(key_ring_->add_key(2, distinct_key(0xFF), rec2), KeyRingAddStatus::Ok);
+    {
+        DurableAuditSink sink(base_path_, *key_ring_, 1);
+        ASSERT_TRUE(sink.append_durable(make_intent("HY-P0", 100, 10, 1), 1000).acked());
+        ASSERT_TRUE(sink.append_durable(make_intent("HY-P1", 100, 10, 1), 1000).acked());
+        ASSERT_TRUE(sink.rotate_active_key(2, 1500));
+    }
+    // Sequence 1 was in slot 1 under key 1; step 2 re-anchored it under key 2 into slot 0, and slot 1 is as it was.
+    std::string image = slurp_file(base_path_ + ".tip");
+    const auto old_key_slot = tip_slot_record(image, 1, *key_ring_, 1);
+    const auto new_key_slot = tip_slot_record(image, 0, *key_ring_, 2);
+    ASSERT_TRUE(old_key_slot.has_value());
+    ASSERT_TRUE(new_key_slot.has_value());
+    EXPECT_EQ(old_key_slot->sequence_number, 1u);
+    EXPECT_EQ(new_key_slot->sequence_number, 1u);
+    EXPECT_EQ(new_key_slot->mac, old_key_slot->mac);
+
+    {
+        // Two records of the same sequence: the one under the configured key is the anchor, and nothing was interrupted.
+        DurableAuditSink restarted(base_path_, *key_ring_, 2);
+        EXPECT_TRUE(restarted_ok(restarted));
+        EXPECT_FALSE(restarted.completed_interrupted_rotation());
+    }
+
+    // A crash in the middle of step 2's write: the new-key slot is torn, the old-key slot is the newest record.
+    flip_tip_byte(image, 9);
+    spit_file(base_path_ + ".tip", image);
+    {
+        DurableAuditSink restarted(base_path_, *key_ring_, 2);
+        EXPECT_TRUE(restarted_ok(restarted));
+        EXPECT_TRUE(restarted.completed_interrupted_rotation());
+        ASSERT_TRUE(restarted.append_durable(make_intent("HY-P2", 100, 10, 1), 2000).acked());
+    }
+    DurableAuditSink again(base_path_, *key_ring_, 2);
+    EXPECT_FALSE(again.fenced());
+    EXPECT_EQ(again.frame_count(), 3u);
+}
+
+TEST_F(DurableAuditSinkTest, ARetriedSameSequenceAnchorKeepsAValidSlotAndTheNextAppendsStillRecover) {
+    // Recovery's own re-anchor (an interrupted rotation) writes the frame the newest slot already holds, under the new key. Done twice in a row (a crash
+    // right after the first), the slot that holds the newest record must still be one the next start accepts.
+    WrappedKeyRecord rec2{};
+    ASSERT_EQ(key_ring_->add_key(2, distinct_key(0xFF), rec2), KeyRingAddStatus::Ok);
+    {
+        DurableAuditSink sink(base_path_, *key_ring_, 1);
+        ASSERT_TRUE(sink.append_durable(make_intent("HY-P0", 100, 10, 1), 1000).acked());
+    }
+    const std::string under_old_key = slurp_file(base_path_ + ".tip");
+    {
+        DurableAuditSink sink(base_path_, *key_ring_, 1);
+        ASSERT_TRUE(sink.rotate_active_key(2, 1500));
+    }
+    for (int round = 0; round < 3; ++round) {
+        spit_file(base_path_ + ".tip", under_old_key);  // undo step 2 again
+        DurableAuditSink restarted(base_path_, *key_ring_, 2);
+        ASSERT_FALSE(restarted.fenced()) << "round " << round;
+        EXPECT_TRUE(restarted.completed_interrupted_rotation()) << "round " << round;
+    }
+    DurableAuditSink again(base_path_, *key_ring_, 2);
+    EXPECT_FALSE(again.fenced());
+    EXPECT_EQ(again.frame_count(), 1u);
 }

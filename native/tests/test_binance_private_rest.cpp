@@ -28,26 +28,44 @@
 
 #include <gtest/gtest.h>
 #include <hengyuan/binance_private_rest.hpp>
+#include <hengyuan/durable_audit_sink.hpp>
+#include <hengyuan/owner_cancel_approval.hpp>
+#include <hengyuan/spot_ledger_projection.hpp>
+#include <hengyuan/spot_ledger_reconciler.hpp>
+#include <hengyuan/startup_recovery.hpp>
+#include <hengyuan/store_binding_writer.hpp>
 
 #include "binance_environment_test_hooks.hpp"
 #include "binance_private_rest_test_hooks.hpp"
+#include "reconcile_test_clock.hpp"
 #include "test_helpers/blackhole_acceptor.hpp"
 #include "test_helpers/server_time_body.hpp"
+#include "test_helpers/tls_routing_acceptor.hpp"
 #include "test_helpers/tls_response_acceptor.hpp"
 
+#include <algorithm>
+#include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <initializer_list>
 #include <limits>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
+
+#include <openssl/err.h>
+#include <openssl/evp.h>
+#include <openssl/ssl.h>
+#include <openssl/x509.h>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -58,12 +76,27 @@
 
 using hy::AccountSnapshot;
 using hy::AssetBalance;
+using hy::AutomaticCancelRequest;
+using hy::ClockOffsetPublisher;
+using hy::InFlightHandle;
+using hy::KillSwitch;
+using hy::OwnerCancelInstallResult;
+using hy::StoreBindingStatus;
+using hy::AuditEventType;
+using hy::AuditRecord;
 using hy::BinancePrivateRestClient;
 using hy::BoundHmacCredentials;
 using hy::ClientOrderId;
 using hy::ClockOffsetSnapshot;
+using hy::DurableAuditSink;
 using hy::EnvAllowlist;
 using hy::EnvironmentBinding;
+using hy::ExecutionMode;
+using hy::AuditSinkOpenMode;
+using hy::EnsureBindingStatus;
+using hy::KeyRing;
+using hy::KeyRingAddStatus;
+using hy::NeverSentWrites;
 using hy::OrderExpectation;
 using hy::OrderSide;
 using hy::OrderState;
@@ -74,7 +107,16 @@ using hy::QueryOutcome;
 using hy::QueryResult;
 using hy::QuerySigningError;
 using hy::SecureEnvLoader;
+using hy::SpotCancelIdentity;
+using hy::SpotCancelResult;
+using hy::StoreEnvironment;
+using hy::WrappedKeyRecord;
+using hy::RecoveryScanStatus;
 using hy::SymbolRules;
+using hy::build_spot_cancel_query;
+using hy::classify_submit_http_failure;
+using hy::is_pre_engine_rejection_code;
+using hy::leading_error_code;
 using hy::build_exchange_info_target;
 using hy::fetch_clock_pair;
 using hy::is_snapshot_fresh;
@@ -84,7 +126,14 @@ using hy::parse_account_response;
 using hy::parse_balance_decimal_to_ticks;
 using hy::parse_exchange_info_response;
 using hy::format_ticks_to_decimal;
+using hy::kKeyBlockSize;
+using hy::kKekSize;
+using hy::kMaxDurableLogBytes;
+using hy::kMaxIntentOrphans;
+using hy::kOrderEventFrameSize;
+using hy::ensure_store_binding;
 using hy::parse_order_query_response;
+using hy::parse_spot_cancel_response;
 using hy::parse_server_time_response;
 using hy::parse_submit_order_response;
 using hy::query_order_adapter;
@@ -135,8 +184,10 @@ OrderExpectation make_btcusdt_expectation(std::string_view coid) {
     rules.quote_scale = 8;
 
     OrderExpectation exp{};
-    std::strncpy(exp.client_order_id.id, coid.data(),
-                 std::min(coid.size(), sizeof(exp.client_order_id.id) - 1));
+    if (!coid.empty()) {
+        std::memcpy(exp.client_order_id.id, coid.data(),
+                    std::min(coid.size(), sizeof(exp.client_order_id.id) - 1));
+    }
     exp.symbol_id = 1;
     exp.side = OrderSide::Buy;
     exp.order_type = OrderType::Limit;
@@ -144,6 +195,44 @@ OrderExpectation make_btcusdt_expectation(std::string_view coid) {
     exp.intended_qty_ticks = 100'000;      // "0.100000" at qty_scale=6
     exp.rules_snapshot_at_submit = rules;
     return exp;
+}
+
+constexpr std::string_view kSpotCancelOriginalClientId = "spot-cancel-original";
+constexpr std::string_view kSpotCancelAliasClientId = "spot-cancel-alias";
+constexpr std::int64_t kSpotCancelExchangeOrderId = 12345;
+
+SpotCancelIdentity make_spot_cancel_identity(std::string_view alias = kSpotCancelAliasClientId,
+                                             std::int64_t order_id = kSpotCancelExchangeOrderId) {
+    SpotCancelIdentity cancel{};
+    cancel.exchange_order_id = order_id;
+    if (!alias.empty()) {
+        std::memcpy(cancel.cancel_client_order_id.id, alias.data(),
+                    std::min(alias.size(), sizeof(cancel.cancel_client_order_id.id) - 1));
+    }
+    return cancel;
+}
+
+std::string make_spot_cancel_response(std::string_view executed_qty = "0.000000",
+                                     std::string_view cumulative_quote_qty = "0.00000000",
+                                     std::string_view status = "CANCELED",
+                                     std::string_view symbol = "BTCUSDT",
+                                     std::int64_t order_id = kSpotCancelExchangeOrderId,
+                                     std::string_view client_order_id = kSpotCancelAliasClientId,
+                                     std::string_view orig_client_order_id = kSpotCancelOriginalClientId,
+                                     std::int64_t order_list_id = -1) {
+    return std::string(R"({"symbol":")") + std::string(symbol) + R"(","orderId":)" +
+           std::to_string(order_id) + R"(,"clientOrderId":")" + std::string(client_order_id) +
+           R"(","price":"50000.12","origQty":"0.100000","executedQty":")" +
+           std::string(executed_qty) + R"(","cummulativeQuoteQty":")" +
+           std::string(cumulative_quote_qty) + R"(","status":")" + std::string(status) +
+           R"(","side":"BUY","type":"LIMIT","timeInForce":"GTC","origClientOrderId":")" +
+           std::string(orig_client_order_id) + R"(","orderListId":)" + std::to_string(order_list_id) + "}";
+}
+
+std::string replace_once(std::string body, std::string_view before, std::string_view after) {
+    const auto position = body.find(before);
+    if (position != std::string::npos) body.replace(position, before.size(), after);
+    return body;
 }
 
 // Same price_scale=2/qty_scale=6/quote_scale=8 triple as make_btcusdt_expectation() above,
@@ -813,6 +902,18 @@ TEST(AccountSnapshotFuzz, FI033MalformedAccountDataNeverBecomesAMalformedSnapsho
                 ++capacity;
                 expect_sentinel_untouched(out, 2);
                 break;
+            case PrivateRestError::Resolve:
+            case PrivateRestError::Connect:
+            case PrivateRestError::TlsHandshake:
+            case PrivateRestError::Write:
+            case PrivateRestError::Read:
+            case PrivateRestError::HttpStatus:
+            case PrivateRestError::ClockSkewTooLarge:
+            case PrivateRestError::RateLimitExhausted:
+            case PrivateRestError::CancelNotAuthorized:
+            case PrivateRestError::InvalidConfig:
+            case PrivateRestError::ClockNotFresh:
+            case PrivateRestError::SigningFailed:
             default:
                 FAIL() << "unexpected error " << static_cast<int>(err) << " for: " << body;
         }
@@ -1368,6 +1469,107 @@ TEST(ParseOrderQueryResponse, UnrecognizedStatusIsInconclusive) {
     EXPECT_EQ(result.outcome, QueryOutcome::Inconclusive);
 }
 
+// --- Spot cancel identity and DELETE /api/v3/order response validation ---
+
+TEST(BuildSpotCancelQuery, CanonicalizesBothOrderIdsAliasWindowAndSymbol) {
+    const auto expected = make_btcusdt_expectation(kSpotCancelOriginalClientId);
+    const auto cancel = make_spot_cancel_identity();
+    const auto query = build_spot_cancel_query(expected, cancel, 5000);
+
+    ASSERT_TRUE(query.has_value());
+    EXPECT_EQ(query->bytes(),
+              "newClientOrderId=spot-cancel-alias&orderId=12345&origClientOrderId=spot-cancel-original&"
+              "recvWindow=5000&symbol=BTCUSDT");
+}
+
+TEST(BuildSpotCancelQuery, RejectsInvalidOrderIdentityAliasAndReceiveWindow) {
+    const auto expected = make_btcusdt_expectation(kSpotCancelOriginalClientId);
+    const auto valid_cancel = make_spot_cancel_identity();
+
+    EXPECT_FALSE(build_spot_cancel_query(expected, make_spot_cancel_identity(kSpotCancelAliasClientId, 0), 5000));
+    EXPECT_FALSE(build_spot_cancel_query(expected, make_spot_cancel_identity(kSpotCancelAliasClientId, -1), 5000));
+    EXPECT_FALSE(build_spot_cancel_query(expected, make_spot_cancel_identity(""), 5000));
+    EXPECT_FALSE(build_spot_cancel_query(expected, make_spot_cancel_identity(kSpotCancelOriginalClientId), 5000));
+    EXPECT_FALSE(build_spot_cancel_query(expected, valid_cancel, 0));
+    EXPECT_FALSE(build_spot_cancel_query(expected, valid_cancel, -1));
+    EXPECT_FALSE(build_spot_cancel_query(expected, valid_cancel, 60'001));
+}
+
+TEST(ParseSpotCancelResponse, AcceptsDocumentedCanceledResponseWithZeroFill) {
+    const auto expected = make_btcusdt_expectation(kSpotCancelOriginalClientId);
+    const auto cancel = make_spot_cancel_identity();
+
+    // The body is the documented HTTP 200 DELETE response for an order canceled before any fill.
+    const auto result = parse_spot_cancel_response(make_spot_cancel_response(), expected, cancel);
+
+    ASSERT_EQ(result.outcome, QueryOutcome::Found);
+    EXPECT_EQ(result.confirmed_state, OrderState::Cancelled);
+    EXPECT_EQ(result.exchange_order_id, kSpotCancelExchangeOrderId);
+    EXPECT_EQ(result.filled_qty_ticks, 0);
+    EXPECT_EQ(result.avg_fill_price_ticks, 0);
+}
+
+TEST(ParseSpotCancelResponse, AcceptsDocumentedCanceledResponseWithPartialFill) {
+    const auto expected = make_btcusdt_expectation(kSpotCancelOriginalClientId);
+    const auto cancel = make_spot_cancel_identity();
+
+    // A 200 CANCELED reply can report fills completed before cancellation took effect.
+    const auto result = parse_spot_cancel_response(
+        make_spot_cancel_response("0.050000", "2500.00600000"), expected, cancel);
+
+    ASSERT_EQ(result.outcome, QueryOutcome::Found);
+    EXPECT_EQ(result.confirmed_state, OrderState::Cancelled);
+    EXPECT_EQ(result.exchange_order_id, kSpotCancelExchangeOrderId);
+    EXPECT_EQ(result.filled_qty_ticks, 50'000);
+    EXPECT_EQ(result.avg_fill_price_ticks, 5'000'012);
+}
+
+TEST(ParseSpotCancelResponse, RejectsSymbolOrderIdentityAliasListAndStatusMismatches) {
+    const auto expected = make_btcusdt_expectation(kSpotCancelOriginalClientId);
+    const auto cancel = make_spot_cancel_identity();
+    const std::string valid = make_spot_cancel_response();
+    const std::pair<std::string_view, std::string> mismatches[] = {
+        {"symbol", replace_once(valid, "BTCUSDT", "ETHUSDT")},
+        {"original client order id", replace_once(valid, "spot-cancel-original", "other-original")},
+        {"cancel alias", replace_once(valid, "spot-cancel-alias", "other-alias")},
+        {"numeric order id", replace_once(valid, "\"orderId\":12345", "\"orderId\":12346")},
+        {"order list id", replace_once(valid, "\"orderListId\":-1", "\"orderListId\":7")},
+        {"status", replace_once(valid, "\"status\":\"CANCELED\"", "\"status\":\"PARTIALLY_FILLED\"")},
+    };
+
+    for (const auto& [field, body] : mismatches) {
+        EXPECT_EQ(parse_spot_cancel_response(body, expected, cancel).outcome, QueryOutcome::Inconclusive) << field;
+    }
+}
+
+TEST(ParseSpotCancelResponse, RejectsFullInvalidAndUnpricedFills) {
+    const auto expected = make_btcusdt_expectation(kSpotCancelOriginalClientId);
+    const auto cancel = make_spot_cancel_identity();
+    const std::pair<std::string_view, std::string_view> invalid_fills[] = {
+        {"0.100000", "5000.01200000"},      // fully filled, so CANCELED cannot describe this order
+        {"0.101000", "5050.01212000"},      // execution exceeds the submitted quantity
+        {"-0.010000", "-500.00120000"},     // negative execution and quote amounts
+        {"0.050000", "0.00000000"},         // positive execution without a positive average price
+    };
+
+    for (const auto& [executed_qty, cumulative_quote_qty] : invalid_fills) {
+        EXPECT_EQ(parse_spot_cancel_response(
+                      make_spot_cancel_response(executed_qty, cumulative_quote_qty), expected, cancel)
+                      .outcome,
+                  QueryOutcome::Inconclusive)
+            << "executedQty=" << executed_qty;
+    }
+}
+
+TEST(ParseSpotCancelResponse, ErrorBodyNeverBecomesSuccessfulCancellation) {
+    const auto expected = make_btcusdt_expectation(kSpotCancelOriginalClientId);
+    const auto cancel = make_spot_cancel_identity();
+
+    EXPECT_EQ(parse_spot_cancel_response(R"({"code":-2011,"msg":"Unknown order sent."})", expected, cancel).outcome,
+              QueryOutcome::Inconclusive);
+    EXPECT_EQ(parse_spot_cancel_response("", expected, cancel).outcome, QueryOutcome::Inconclusive);
+}
+
 // --- parse_submit_order_response() -- TODO 1A.3 / SUBMITPORT spec §4.2 ---
 
 TEST(ParseSubmitOrderResponse, FullSuccessPathAcceptedNoFill) {
@@ -1383,6 +1585,25 @@ TEST(ParseSubmitOrderResponse, FullSuccessPathAcceptedNoFill) {
     EXPECT_EQ(resp.exchange_order_id, 777);
     EXPECT_EQ(resp.filled_qty_ticks, 0);
     EXPECT_EQ(resp.avg_fill_price_ticks, 0);
+}
+
+TEST(ParseSubmitOrderResponse, NonPositiveExchangeOrderIdIsNetworkError) {
+    const auto rules = make_btcusdt_rules();
+    for (const std::int64_t order_id : {0, -1}) {
+        const std::string body =
+            std::string(R"({"symbol":"BTCUSDT","orderId":)") + std::to_string(order_id) +
+            R"(,"clientOrderId":"submit-coid-invalid-id","transactTime":1700000000000,)"
+            R"("price":"50000.12","origQty":"0.100000","executedQty":"0.000000",)"
+            R"("cummulativeQuoteQty":"0.00000000","status":"NEW","side":"BUY",)"
+            R"("type":"LIMIT","timeInForce":"GTC"})";
+        const auto resp = parse_submit_order_response(body, "submit-coid-invalid-id", rules,
+                                                       OrderSide::Buy, OrderType::Limit,
+                                                       5'000'012, 100'000);
+        EXPECT_EQ(resp.outcome, SubmitOutcome::NetworkError) << "orderId=" << order_id;
+        EXPECT_EQ(resp.exchange_order_id, 0) << "orderId=" << order_id;
+        EXPECT_EQ(resp.exchange_status, OrderState::Ambiguous) << "orderId=" << order_id;
+        EXPECT_EQ(resp.filled_qty_ticks, 0) << "orderId=" << order_id;
+    }
 }
 
 TEST(ParseSubmitOrderResponse, FullSuccessPathImmediatePartialFillDerivesAvgPrice) {
@@ -2209,6 +2430,1151 @@ TEST_F(BoundCredentialsFixture, QueryOrderRealSuccessPathSignsAndParses) {
     EXPECT_LT(pos_ts, pos_sig);
 }
 
+// --- Single-order cancel path: task 1A.7 C1 ---
+
+TEST_F(BoundCredentialsFixture, CancelTestnetSpotOrderUsesEmergencyDeleteWithBothIdentities) {
+    hy::SpotRateLimitTracker limiter;
+    ASSERT_TRUE(limiter.configure(1000, 0, 1000, 0, 1000, 0));
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), &limiter);
+    use_fixtures(client);
+    hy::BinancePrivateRestClientTestHooks::publish_fresh_clock(client);
+
+    const auto expected = make_btcusdt_expectation(kSpotCancelOriginalClientId);
+    const auto cancel = make_spot_cancel_identity();
+    hy::test_helpers::TlsResponseAcceptor server(
+        fixture_path("test_leaf_cert_testnet_host.pem"), fixture_path("test_leaf_key_testnet_host.pem"), 200,
+        make_spot_cancel_response("0.000000", "0.00000000"));
+    PrivateRestConfig cfg;
+    cfg.port = std::to_string(server.port());
+
+    const auto result = client.cancel_testnet_spot_order(expected, cancel, cfg);
+    ASSERT_EQ(result.error, PrivateRestError::None);
+    ASSERT_EQ(result.observation.outcome, QueryOutcome::Found);
+    EXPECT_EQ(result.observation.confirmed_state, OrderState::Cancelled);
+    const auto requests = server.requests();
+    ASSERT_EQ(requests.size(), 1u);
+    EXPECT_EQ(requests[0].method, "DELETE");
+    EXPECT_EQ(requests[0].api_key_header, kSyntheticApiKey);
+    EXPECT_EQ(requests[0].target.substr(0, 14), "/api/v3/order?");
+    const auto& target = requests[0].target;
+    const auto p_order = target.find("orderId=12345");
+    const auto p_original = target.find("origClientOrderId=spot-cancel-original");
+    const auto p_alias = target.find("newClientOrderId=spot-cancel-alias");
+    const auto p_window = target.find("recvWindow=");
+    const auto p_timestamp = target.find("timestamp=");
+    const auto p_signature = target.find("signature=");
+    ASSERT_NE(p_order, std::string::npos);
+    ASSERT_NE(p_original, std::string::npos);
+    ASSERT_NE(p_alias, std::string::npos);
+    ASSERT_NE(p_window, std::string::npos);
+    ASSERT_NE(p_timestamp, std::string::npos);
+    ASSERT_NE(p_signature, std::string::npos);
+    EXPECT_LT(p_alias, p_order);
+    EXPECT_LT(p_order, p_original);
+    EXPECT_LT(p_original, p_window);
+    EXPECT_LT(p_window, p_timestamp);
+    EXPECT_LT(p_timestamp, p_signature);
+}
+
+TEST_F(BoundCredentialsFixture, CancelTestnetSpotOrderPreservesInconclusiveAfterHttpFailure) {
+    hy::SpotRateLimitTracker limiter;
+    ASSERT_TRUE(limiter.configure(1000, 0, 1000, 0, 1000, 0));
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), &limiter);
+    use_fixtures(client);
+    hy::BinancePrivateRestClientTestHooks::publish_fresh_clock(client);
+    const auto expected = make_btcusdt_expectation(kSpotCancelOriginalClientId);
+    const auto cancel = make_spot_cancel_identity();
+    hy::test_helpers::TlsResponseAcceptor server(
+        fixture_path("test_leaf_cert_testnet_host.pem"), fixture_path("test_leaf_key_testnet_host.pem"), 504,
+        R"({"code":-1007,"msg":"Timeout waiting for response from backend server."})");
+    PrivateRestConfig cfg;
+    cfg.port = std::to_string(server.port());
+
+    const auto result = client.cancel_testnet_spot_order(expected, cancel, cfg);
+    EXPECT_EQ(result.error, PrivateRestError::HttpStatus);
+    EXPECT_EQ(result.observation.outcome, QueryOutcome::Inconclusive);
+    EXPECT_EQ(server.requests().size(), 1u);
+}
+
+TEST_F(BoundCredentialsFixture, QuerySpotCancelOrderUsesNumericIdAndValidatesCanceledIdentity) {
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds());
+    use_fixtures(client);
+    hy::BinancePrivateRestClientTestHooks::publish_fresh_clock(client);
+    const auto expected = make_btcusdt_expectation(kSpotCancelOriginalClientId);
+    const auto cancel = make_spot_cancel_identity();
+    hy::test_helpers::TlsResponseAcceptor server(
+        fixture_path("test_leaf_cert_testnet_host.pem"), fixture_path("test_leaf_key_testnet_host.pem"), 200,
+        make_spot_cancel_response("0.050000", "2500.00600000"));
+    PrivateRestConfig cfg;
+    cfg.port = std::to_string(server.port());
+
+    auto recovered = expected;
+    recovered.pending_cancel.alias = cancel.cancel_client_order_id;
+    recovered.cancel_exchange_order_id = cancel.exchange_order_id;
+    const auto result = client.query_order(recovered, cfg);
+    ASSERT_EQ(result.outcome, QueryOutcome::Found);
+    EXPECT_EQ(result.confirmed_state, OrderState::Cancelled);
+    EXPECT_EQ(result.exchange_order_id, kSpotCancelExchangeOrderId);
+    EXPECT_EQ(result.filled_qty_ticks, 50'000);
+    const auto requests = server.requests();
+    ASSERT_EQ(requests.size(), 1u);
+    EXPECT_EQ(requests[0].method, "GET");
+    EXPECT_NE(requests[0].target.find("orderId=12345"), std::string::npos);
+    EXPECT_NE(requests[0].target.find("symbol=BTCUSDT"), std::string::npos);
+    EXPECT_EQ(requests[0].target.find("origClientOrderId="), std::string::npos);
+}
+
+TEST_F(BoundCredentialsFixture, CancelTestnetSpotOrderRequiresTrackerAndSendsNothingWithoutOne) {
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds());
+    use_fixtures(client);
+    hy::BinancePrivateRestClientTestHooks::publish_fresh_clock(client);
+
+    const auto result = client.cancel_testnet_spot_order(
+        make_btcusdt_expectation(kSpotCancelOriginalClientId), make_spot_cancel_identity(), PrivateRestConfig{});
+    EXPECT_EQ(result.error, PrivateRestError::InvalidConfig);
+    EXPECT_EQ(result.observation.outcome, QueryOutcome::NotSent);
+}
+
+TEST_F(BoundCredentialsFixture, QuerySpotCancelOrderRejectsWrongOrderIdListAndWorkingAlias) {
+    const auto expected = make_btcusdt_expectation(kSpotCancelOriginalClientId);
+    const auto cancel = make_spot_cancel_identity();
+    const std::pair<std::string_view, std::string> invalid_bodies[] = {
+        {"wrong exchange order id", replace_once(make_spot_cancel_response(), "\"orderId\":12345", "\"orderId\":12346")},
+        {"wrong order list id", replace_once(make_spot_cancel_response(), "\"orderListId\":-1", "\"orderListId\":12")},
+        {"working order with cancel alias",
+         replace_once(make_spot_cancel_response(), "\"status\":\"CANCELED\"", "\"status\":\"NEW\"")},
+    };
+
+    for (const auto& [label, body] : invalid_bodies) {
+        hy::test_helpers::TlsResponseAcceptor server(
+            fixture_path("test_leaf_cert_testnet_host.pem"), fixture_path("test_leaf_key_testnet_host.pem"), 200, body);
+        BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds());
+        use_fixtures(client);
+        hy::BinancePrivateRestClientTestHooks::publish_fresh_clock(client);
+        PrivateRestConfig cfg;
+        cfg.port = std::to_string(server.port());
+
+        const auto result = client.query_spot_cancel_order(expected, cancel, cfg);
+        EXPECT_EQ(result.outcome, QueryOutcome::Inconclusive) << label;
+        EXPECT_EQ(server.requests().size(), 1u) << label;
+    }
+}
+
+TEST_F(BoundCredentialsFixture, QuerySpotCancelOrderRecognizesOriginalClientIdStillNew) {
+    const auto expected = make_btcusdt_expectation(kSpotCancelOriginalClientId);
+    const auto cancel = make_spot_cancel_identity();
+    const auto body = make_spot_cancel_response("0.000000", "0.00000000", "NEW", "BTCUSDT",
+                                                kSpotCancelExchangeOrderId, kSpotCancelOriginalClientId,
+                                                kSpotCancelOriginalClientId);
+    hy::test_helpers::TlsResponseAcceptor server(
+        fixture_path("test_leaf_cert_testnet_host.pem"), fixture_path("test_leaf_key_testnet_host.pem"), 200, body);
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds());
+    use_fixtures(client);
+    hy::BinancePrivateRestClientTestHooks::publish_fresh_clock(client);
+    PrivateRestConfig cfg;
+    cfg.port = std::to_string(server.port());
+
+    const auto result = client.query_spot_cancel_order(expected, cancel, cfg);
+    ASSERT_EQ(result.outcome, QueryOutcome::Found);
+    EXPECT_EQ(result.confirmed_state, OrderState::Accepted);
+    EXPECT_EQ(result.exchange_order_id, kSpotCancelExchangeOrderId);
+}
+
+TEST_F(BoundCredentialsFixture, CancelTestnetSpotOrderConsumesOnlyEmergencyBudget) {
+    hy::SpotRateLimitTracker limiter;
+    ASSERT_TRUE(limiter.configure(10, 0, 10, 0, 10, 0));  // one request in the 10% Emergency lane
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), &limiter);
+    use_fixtures(client);
+    hy::BinancePrivateRestClientTestHooks::publish_fresh_clock(client);
+    const auto expected = make_btcusdt_expectation(kSpotCancelOriginalClientId);
+    const auto cancel = make_spot_cancel_identity();
+
+    hy::test_helpers::TlsResponseAcceptor first_server(
+        fixture_path("test_leaf_cert_testnet_host.pem"), fixture_path("test_leaf_key_testnet_host.pem"), 200,
+        make_spot_cancel_response());
+    PrivateRestConfig first_cfg;
+    first_cfg.port = std::to_string(first_server.port());
+    ASSERT_EQ(client.cancel_testnet_spot_order(expected, cancel, first_cfg).error, PrivateRestError::None);
+    ASSERT_EQ(first_server.requests().size(), 1u);
+
+    hy::test_helpers::TlsResponseAcceptor second_server(
+        fixture_path("test_leaf_cert_testnet_host.pem"), fixture_path("test_leaf_key_testnet_host.pem"), 200,
+        make_spot_cancel_response());
+    PrivateRestConfig second_cfg;
+    second_cfg.port = std::to_string(second_server.port());
+    const auto second = client.cancel_testnet_spot_order(expected, cancel, second_cfg);
+    EXPECT_EQ(second.error, PrivateRestError::RateLimitExhausted);
+    EXPECT_EQ(second.observation.outcome, QueryOutcome::NotSent);
+    EXPECT_TRUE(second_server.requests().empty());
+    EXPECT_TRUE(limiter.can_send_order(hy::RateLimitLane::Reconciliation, 1));
+}
+
+TEST_F(BoundCredentialsFixture, CancelTestnetSpotOrderRefusesWithoutEmergencyBudget) {
+    hy::SpotRateLimitTracker limiter;
+    ASSERT_TRUE(limiter.configure(0, 0, 0, 0, 0, 0));
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), &limiter);
+    use_fixtures(client);
+    hy::BinancePrivateRestClientTestHooks::publish_fresh_clock(client);
+    const auto result = client.cancel_testnet_spot_order(
+        make_btcusdt_expectation(kSpotCancelOriginalClientId), make_spot_cancel_identity(), PrivateRestConfig{});
+    EXPECT_EQ(result.error, PrivateRestError::RateLimitExhausted);
+    EXPECT_EQ(result.observation.outcome, QueryOutcome::NotSent);
+}
+
+namespace {
+
+constexpr std::uint64_t kDurableCancelAccountUid = 7'654'321;
+
+AuditRecord make_durable_cancel_intent() {
+    AuditRecord record{};
+    record.timestamp_ms = 1000;
+    record.event_type = AuditEventType::OrderIntentCreated;
+    record.mode = ExecutionMode::Live;
+    record.symbol_id = 1;
+    record.set_client_order_id(kSpotCancelOriginalClientId);
+    record.price_ticks = 5'000'012;
+    record.qty_ticks = 100'000;
+    record.resulting_state = OrderState::Intent;
+    record.side = OrderSide::Buy;
+    return record;
+}
+
+std::string durable_cancel_account_body() {
+    return std::string(R"({"uid":)") + std::to_string(kDurableCancelAccountUid) +
+           R"(,"canTrade":true,"balances":[{"asset":"BTC","free":"1.000000","locked":"0"},{"asset":"USDT","free":"10000.00000000","locked":"0"}]})";
+}
+
+class DurableCancelFixture : public BoundCredentialsFixture {
+protected:
+    std::string audit_path_;
+    std::unique_ptr<KeyRing> key_ring_;
+
+    void SetUp() override {
+        BoundCredentialsFixture::SetUp();
+        audit_path_ = tmp_path_ + ".cancel-audit";
+        remove_audit_files();
+
+        std::array<std::byte, kKekSize> kek{};
+        for (std::size_t i = 0; i < kek.size(); ++i) kek[i] = static_cast<std::byte>(0x20 + i);
+        key_ring_ = std::make_unique<KeyRing>(kek);
+
+        std::array<std::byte, kKeyBlockSize> key{};
+        for (std::size_t i = 0; i < key.size(); ++i) key[i] = static_cast<std::byte>(0x41 + i);
+        WrappedKeyRecord wrapped{};
+        ASSERT_EQ(key_ring_->add_key(1, key, wrapped), KeyRingAddStatus::Ok);
+    }
+
+    void TearDown() override {
+        key_ring_.reset();
+        remove_audit_files();
+        BoundCredentialsFixture::TearDown();
+    }
+
+    void remove_audit_files() {
+        const std::string paths[] = {
+            audit_path_,
+            audit_path_ + ".lock",
+            audit_path_ + ".tip",
+            audit_path_ + ".tip.tmp",
+            audit_path_ + ".keyrotations",
+            audit_path_ + ".keyrotations.lock",
+            audit_path_ + ".keyrotations.tip",
+            audit_path_ + ".keyrotations.tip.tmp",
+            audit_path_ + ".storeid",
+            audit_path_ + ".storeid.lock",
+            audit_path_ + ".storeid.tip",
+            audit_path_ + ".storeid.tip.tmp",
+            audit_path_ + ".binding.lock",
+            audit_path_ + ".binding.tip",
+            audit_path_ + ".binding.tip.tmp",
+        };
+        for (const auto& path : paths) std::remove(path.c_str());
+    }
+
+    void seed_working_order(std::uint64_t max_order_frames = kMaxDurableLogBytes / kOrderEventFrameSize) {
+        DurableAuditSink sink(audit_path_, *key_ring_, 1, kMaxIntentOrphans, AuditSinkOpenMode::Trading,
+                              NeverSentWrites::Disabled, max_order_frames);
+        ASSERT_TRUE(sink.is_open());
+        ASSERT_EQ(ensure_store_binding(sink, audit_path_, *key_ring_, StoreEnvironment::Testnet,
+                                       kDurableCancelAccountUid, 1000), EnsureBindingStatus::BoundNew);
+
+        auto record = make_durable_cancel_intent();
+        ASSERT_TRUE(sink.append_durable(record, 1000).acked());
+        record.timestamp_ms = 1001;
+        record.event_type = AuditEventType::OrderSubmitPrepared;
+        record.resulting_state = OrderState::Submitting;
+        ASSERT_TRUE(sink.append_durable(record, 1001).acked());
+        record.timestamp_ms = 1002;
+        record.event_type = AuditEventType::OrderAccepted;
+        record.resulting_state = OrderState::Accepted;
+        record.exchange_order_id = kSpotCancelExchangeOrderId;
+        ASSERT_TRUE(sink.append_durable(record, 1002).acked());
+    }
+
+    static std::string working_order_body() {
+        return make_spot_cancel_response("0.000000", "0.00000000", "NEW", "BTCUSDT",
+                                         kSpotCancelExchangeOrderId, kSpotCancelOriginalClientId,
+                                         kSpotCancelOriginalClientId);
+    }
+
+    using Server = hy::test_helpers::TlsRoutingAcceptor;
+
+    auto make_server(int delete_status, Server::BeforeHandshakeHandler before_handshake = {}) const {
+        return std::make_unique<Server>(
+            fixture_path("test_leaf_cert_testnet_host.pem"), fixture_path("test_leaf_key_testnet_host.pem"),
+            [delete_status](const auto& request) {
+                if (request.method == "GET" && request.target.starts_with("/api/v3/account?")) {
+                    return Server::Reply::answer(200, durable_cancel_account_body());
+                }
+                if (request.target.starts_with("/api/v3/order?")) {
+                    if (request.method == "GET") return Server::Reply::answer(200, working_order_body());
+                    if (request.method == "DELETE") {
+                        return Server::Reply::answer(delete_status, delete_status == 200 ? make_spot_cancel_response() : "{}");
+                    }
+                }
+                return Server::Reply::answer(404, "{}");
+            }, std::move(before_handshake));
+    }
+};
+
+struct OwnerCancelSigningFixture {
+    EVP_PKEY* key{nullptr};
+    std::vector<unsigned char> public_der;
+
+    OwnerCancelSigningFixture() {
+        key = EVP_PKEY_Q_keygen(nullptr, nullptr, "EC", "prime256v1");
+        EXPECT_NE(key, nullptr);
+        if (!key) return;
+        unsigned char* encoded = nullptr;
+        const int size = i2d_PUBKEY(key, &encoded);
+        EXPECT_GT(size, 0);
+        if (size <= 0 || !encoded) return;
+        public_der.assign(encoded, encoded + size);
+        OPENSSL_free(encoded);
+    }
+
+    ~OwnerCancelSigningFixture() {
+        EVP_PKEY_free(key);
+    }
+
+    std::vector<unsigned char> sign(std::span<const std::byte> payload) const {
+        EVP_MD_CTX* context = EVP_MD_CTX_new();
+        EXPECT_NE(context, nullptr);
+        EXPECT_EQ(EVP_DigestSignInit(context, nullptr, EVP_sha256(), nullptr, key), 1);
+        std::size_t size = 0;
+        EXPECT_EQ(EVP_DigestSign(context, nullptr, &size,
+                                 reinterpret_cast<const unsigned char*>(payload.data()), payload.size()), 1);
+        std::vector<unsigned char> signature(size);
+        EXPECT_EQ(EVP_DigestSign(context, signature.data(), &size,
+                                 reinterpret_cast<const unsigned char*>(payload.data()), payload.size()), 1);
+        signature.resize(size);
+        EVP_MD_CTX_free(context);
+        return signature;
+    }
+};
+
+std::unique_ptr<hy::OwnerCancelAuthority> install_owner_cancel_grant(
+    DurableAuditSink& sink, OwnerCancelSigningFixture& signer, std::uint64_t key_id,
+    std::int64_t deadline_ms, const ClockOffsetPublisher& clock, std::uint64_t serial = 1) {
+    const auto binding = sink.read_binding();
+    EXPECT_EQ(binding.status, StoreBindingStatus::Bound);
+    auto authority = hy::OwnerCancelAuthority::create(
+        binding.binding, sink.store_uuid_lo(), sink.store_uuid_hi(), key_id,
+        std::span<const unsigned char>(signer.public_der.data(), signer.public_der.size()), 120'000);
+    EXPECT_NE(authority, nullptr);
+    if (!authority) return {};
+
+    const auto payload = authority->signing_payload("BTCUSDT", serial, deadline_ms);
+    EXPECT_TRUE(payload.has_value());
+    if (!payload) return {};
+    const auto signature = signer.sign(*payload);
+    EXPECT_EQ(authority->install(*payload, signature, clock, fetch_clock_pair()),
+              OwnerCancelInstallResult::Installed);
+    return authority;
+}
+
+}  // namespace
+
+TEST_F(DurableCancelFixture, NotSentClosureRestoresWorkingCheckpointAndAllowsRestartRetry) {
+    seed_working_order();
+
+    hy::SpotRateLimitTracker limiter;
+    ASSERT_TRUE(limiter.configure(1000, 0, 1000, 0, 1000, 0));
+    ASSERT_TRUE(limiter.try_reserve_weight_only_explicit(hy::RateLimitLane::Emergency, 100));
+    EXPECT_FALSE(limiter.can_send_order(hy::RateLimitLane::Emergency, 1));
+    EXPECT_TRUE(limiter.can_send_order(hy::RateLimitLane::Reconciliation, 1));
+
+    const auto server = make_server(200);
+
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), &limiter);
+    use_fixtures(client);
+    hy::BinancePrivateRestClientTestHooks::publish_fresh_clock(client);
+    ASSERT_TRUE(client.set_account_scope(scope_of({"BTC", "USDT"})));
+    PrivateRestConfig cfg;
+    cfg.port = std::to_string(server->port());
+
+    {
+        DurableAuditSink sink(audit_path_, *key_ring_, 1);
+        ASSERT_EQ(sink.recovery_status(), RecoveryScanStatus::Recovered);
+        const auto result = client.cancel_recovered_testnet_order(
+            sink, kSpotCancelOriginalClientId, make_spot_cancel_identity().cancel_client_order_id,
+            make_btcusdt_rules(), 2000, cfg);
+        ASSERT_TRUE(result.prepared.acked());
+        EXPECT_TRUE(result.not_sent.acked());
+        EXPECT_FALSE(result.terminal.acked());
+        EXPECT_EQ(result.exchange.error, PrivateRestError::RateLimitExhausted);
+        EXPECT_EQ(result.exchange.observation.outcome, QueryOutcome::NotSent);
+        const auto checkpoints = sink.recovered_checkpoints();
+        ASSERT_EQ(checkpoints.size(), 1u);
+        EXPECT_EQ(checkpoints[0].resulting_state, OrderState::Accepted);
+        EXPECT_FALSE(checkpoints[0].pending_cancel.present());
+    }
+
+    {
+        DurableAuditSink restarted(audit_path_, *key_ring_, 1);
+        ASSERT_EQ(restarted.recovery_status(), RecoveryScanStatus::Recovered);
+        const auto checkpoints = restarted.recovered_checkpoints();
+        ASSERT_EQ(checkpoints.size(), 1u);
+        EXPECT_EQ(checkpoints[0].resulting_state, OrderState::Accepted);
+        EXPECT_FALSE(checkpoints[0].pending_cancel.present());
+    }
+    EXPECT_EQ(server->request_count(), 2u) << "account and working-order reads only; no DELETE crossed the transport";
+
+    ASSERT_TRUE(limiter.configure(1000, 0, 1000, 0, 1000, 0));
+    {
+        DurableAuditSink retry(audit_path_, *key_ring_, 1);
+        ASSERT_EQ(retry.recovery_status(), RecoveryScanStatus::Recovered);
+        const auto result = client.cancel_recovered_testnet_order(
+            retry, kSpotCancelOriginalClientId, make_spot_cancel_identity().cancel_client_order_id,
+            make_btcusdt_rules(), 3000, cfg);
+        ASSERT_TRUE(result.prepared.acked());
+        EXPECT_TRUE(result.terminal.acked());
+        EXPECT_FALSE(result.not_sent.acked());
+        EXPECT_EQ(result.exchange.observation.outcome, QueryOutcome::Found);
+        EXPECT_EQ(result.exchange.observation.confirmed_state, OrderState::Cancelled);
+    }
+    EXPECT_EQ(server->request_count(), 5u) << "a restart may prepare a separate cancel retry";
+}
+
+TEST_F(DurableCancelFixture, InconclusiveDeletePersistsPreparationAndRerunSendsNoDelete) {
+    seed_working_order();
+
+    hy::SpotRateLimitTracker limiter;
+    ASSERT_TRUE(limiter.configure(1000, 0, 1000, 0, 1000, 0));
+    const auto server = make_server(504);
+
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), &limiter);
+    use_fixtures(client);
+    hy::BinancePrivateRestClientTestHooks::publish_fresh_clock(client);
+    ASSERT_TRUE(client.set_account_scope(scope_of({"BTC", "USDT"})));
+    PrivateRestConfig cfg;
+    cfg.port = std::to_string(server->port());
+
+    {
+        DurableAuditSink sink(audit_path_, *key_ring_, 1);
+        ASSERT_EQ(sink.recovery_status(), RecoveryScanStatus::Recovered);
+        const auto result = client.cancel_recovered_testnet_order(
+            sink, kSpotCancelOriginalClientId, make_spot_cancel_identity().cancel_client_order_id,
+            make_btcusdt_rules(), 2000, cfg);
+        ASSERT_TRUE(result.prepared.acked());
+        EXPECT_FALSE(result.not_sent.acked());
+        EXPECT_FALSE(result.terminal.acked());
+        EXPECT_EQ(result.exchange.error, PrivateRestError::HttpStatus);
+        EXPECT_EQ(result.exchange.observation.outcome, QueryOutcome::Inconclusive);
+        const auto checkpoints = sink.recovered_checkpoints();
+        ASSERT_EQ(checkpoints.size(), 1u);
+        EXPECT_EQ(checkpoints[0].resulting_state, OrderState::CancelRequested);
+        EXPECT_TRUE(checkpoints[0].pending_cancel.present());
+    }
+
+    {
+        DurableAuditSink restarted(audit_path_, *key_ring_, 1);
+        ASSERT_EQ(restarted.recovery_status(), RecoveryScanStatus::Recovered);
+        const auto checkpoints = restarted.recovered_checkpoints();
+        ASSERT_EQ(checkpoints.size(), 1u);
+        EXPECT_EQ(checkpoints[0].resulting_state, OrderState::CancelRequested);
+        EXPECT_TRUE(checkpoints[0].pending_cancel.present());
+
+        const auto retry = client.cancel_recovered_testnet_order(
+            restarted, kSpotCancelOriginalClientId, make_spot_cancel_identity().cancel_client_order_id,
+            make_btcusdt_rules(), 3000, cfg);
+        EXPECT_FALSE(retry.prepared.acked());
+        EXPECT_FALSE(retry.not_sent.acked());
+        EXPECT_FALSE(retry.terminal.acked());
+        EXPECT_EQ(retry.exchange.error, PrivateRestError::InvalidConfig);
+    }
+    EXPECT_EQ(server->request_count(), 3u) << "rerunning a prepared cancel does not send another DELETE";
+}
+
+TEST_F(DurableCancelFixture, NotSentClosureWriteFailureKeepsPreparedCancelAcrossRestart) {
+    seed_working_order(4);
+
+    hy::SpotRateLimitTracker limiter;
+    ASSERT_TRUE(limiter.configure(1000, 0, 1000, 0, 1000, 0));
+    ASSERT_TRUE(limiter.try_reserve_weight_only_explicit(hy::RateLimitLane::Emergency, 100));
+
+    const auto server = make_server(200);
+
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), &limiter);
+    use_fixtures(client);
+    hy::BinancePrivateRestClientTestHooks::publish_fresh_clock(client);
+    ASSERT_TRUE(client.set_account_scope(scope_of({"BTC", "USDT"})));
+    PrivateRestConfig cfg;
+    cfg.port = std::to_string(server->port());
+
+    {
+        DurableAuditSink sink(audit_path_, *key_ring_, 1, kMaxIntentOrphans, AuditSinkOpenMode::Trading,
+                              NeverSentWrites::Disabled, 4);
+        ASSERT_EQ(sink.recovery_status(), RecoveryScanStatus::Recovered);
+        const auto result = client.cancel_recovered_testnet_order(
+            sink, kSpotCancelOriginalClientId, make_spot_cancel_identity().cancel_client_order_id,
+            make_btcusdt_rules(), 2000, cfg);
+        ASSERT_TRUE(result.prepared.acked());
+        EXPECT_FALSE(result.not_sent.acked()) << "the bounded log refused the v6 closure";
+        EXPECT_FALSE(result.terminal.acked());
+        EXPECT_EQ(result.exchange.observation.outcome, QueryOutcome::NotSent);
+        const auto checkpoints = sink.recovered_checkpoints();
+        ASSERT_EQ(checkpoints.size(), 1u);
+        EXPECT_EQ(checkpoints[0].resulting_state, OrderState::CancelRequested);
+        EXPECT_TRUE(checkpoints[0].pending_cancel.present());
+    }
+
+    {
+        DurableAuditSink restarted(audit_path_, *key_ring_, 1, kMaxIntentOrphans, AuditSinkOpenMode::Trading,
+                                   NeverSentWrites::Disabled, 4);
+        ASSERT_EQ(restarted.recovery_status(), RecoveryScanStatus::Recovered);
+        const auto checkpoints = restarted.recovered_checkpoints();
+        ASSERT_EQ(checkpoints.size(), 1u);
+        EXPECT_EQ(checkpoints[0].resulting_state, OrderState::CancelRequested);
+        EXPECT_TRUE(checkpoints[0].pending_cancel.present());
+    }
+    EXPECT_EQ(server->request_count(), 2u) << "the proven pre-write refusal sent no DELETE";
+}
+
+TEST_F(DurableCancelFixture, OwnerAuthorizedRecoveredCancelPersistsBeforeOneDelete) {
+    seed_working_order();
+    OwnerCancelSigningFixture signer;
+    hy::SpotRateLimitTracker limiter;
+    ASSERT_TRUE(limiter.configure(1000, 0, 1000, 0, 1000, 0));
+    const auto server = make_server(200);
+
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), &limiter);
+    use_fixtures(client);
+    hy::BinancePrivateRestClientTestHooks::publish_fresh_clock(client);
+    ASSERT_TRUE(client.set_account_scope(scope_of({"BTC", "USDT"})));
+    PrivateRestConfig cfg;
+    cfg.port = std::to_string(server->port());
+
+    DurableAuditSink sink(audit_path_, *key_ring_, 1);
+    ASSERT_EQ(sink.recovery_status(), RecoveryScanStatus::Recovered);
+    const auto now_ms = fetch_clock_pair().system_ms();
+    const auto authority = install_owner_cancel_grant(sink, signer, 41, now_ms + 60'000, client.clock_publisher());
+    ASSERT_NE(authority, nullptr);
+
+    AutomaticCancelRequest request{};
+    request.handle = InFlightHandle{0, 1};
+    request.client_order_id = make_btcusdt_expectation(kSpotCancelOriginalClientId).client_order_id;
+    request.exchange_order_id = kSpotCancelExchangeOrderId;
+    request.symbol_id = sink.recovered_checkpoints().front().symbol_id;
+    request.approval_serial = 1;
+    request.subject = authority->subject();
+    std::memcpy(request.symbol, "BTCUSDT", 7);
+
+    KillSwitch kill;
+    kill.trigger();
+    request.kill_revision = kill.revision();
+    request.approval_not_after_ms = now_ms + 60'000;
+    const auto result = client.cancel_authorized_recovered_order(
+        sink, request, *authority, kill, make_spot_cancel_identity().cancel_client_order_id,
+        make_btcusdt_rules(), now_ms, cfg);
+    EXPECT_TRUE(result.prepared.acked());
+    EXPECT_TRUE(result.terminal.acked());
+    EXPECT_FALSE(result.not_sent.acked());
+    EXPECT_EQ(result.exchange.observation.outcome, QueryOutcome::Found);
+    EXPECT_EQ(result.exchange.observation.confirmed_state, OrderState::Cancelled);
+    const auto requests = server->requests();
+    ASSERT_EQ(requests.size(), 3u);
+    EXPECT_EQ(requests[0].method, "GET");
+    EXPECT_EQ(requests[1].method, "GET");
+    EXPECT_EQ(requests[2].method, "DELETE");
+}
+
+TEST_F(DurableCancelFixture, OwnerAuthorizedRecoveredCancelRejectsIdentityBeforeNetwork) {
+    seed_working_order();
+    OwnerCancelSigningFixture signer;
+    hy::SpotRateLimitTracker limiter;
+    ASSERT_TRUE(limiter.configure(1000, 0, 1000, 0, 1000, 0));
+    const auto server = make_server(200);
+
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), &limiter);
+    use_fixtures(client);
+    hy::BinancePrivateRestClientTestHooks::publish_fresh_clock(client);
+    ASSERT_TRUE(client.set_account_scope(scope_of({"BTC", "USDT"})));
+    PrivateRestConfig cfg;
+    cfg.port = std::to_string(server->port());
+
+    DurableAuditSink sink(audit_path_, *key_ring_, 1);
+    ASSERT_EQ(sink.recovery_status(), RecoveryScanStatus::Recovered);
+    const auto now_ms = fetch_clock_pair().system_ms();
+    const auto authority = install_owner_cancel_grant(sink, signer, 41, now_ms + 60'000, client.clock_publisher());
+    ASSERT_NE(authority, nullptr);
+
+    AutomaticCancelRequest request{};
+    request.handle = InFlightHandle{0, 1};
+    request.client_order_id = make_btcusdt_expectation(kSpotCancelOriginalClientId).client_order_id;
+    request.exchange_order_id = kSpotCancelExchangeOrderId + 1;
+    request.symbol_id = sink.recovered_checkpoints().front().symbol_id;
+    request.approval_serial = 1;
+    request.subject = authority->subject();
+    std::memcpy(request.symbol, "BTCUSDT", 7);
+
+    KillSwitch kill;
+    kill.trigger();
+    request.kill_revision = kill.revision();
+    request.approval_not_after_ms = now_ms + 60'000;
+    const auto result = client.cancel_authorized_recovered_order(
+        sink, request, *authority, kill, make_spot_cancel_identity().cancel_client_order_id,
+        make_btcusdt_rules(), now_ms, cfg);
+    EXPECT_FALSE(result.prepared.acked());
+    EXPECT_FALSE(result.terminal.acked());
+    EXPECT_EQ(result.exchange.error, PrivateRestError::InvalidConfig);
+    EXPECT_EQ(server->request_count(), 0u);
+}
+
+TEST_F(DurableCancelFixture, OwnerRevocationStopsRecoveredCancelBeforeNetwork) {
+    seed_working_order();
+    OwnerCancelSigningFixture signer;
+    hy::SpotRateLimitTracker limiter;
+    ASSERT_TRUE(limiter.configure(1000, 0, 1000, 0, 1000, 0));
+    const auto server = make_server(200);
+
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), &limiter);
+    use_fixtures(client);
+    hy::BinancePrivateRestClientTestHooks::publish_fresh_clock(client);
+    ASSERT_TRUE(client.set_account_scope(scope_of({"BTC", "USDT"})));
+    PrivateRestConfig cfg;
+    cfg.port = std::to_string(server->port());
+
+    DurableAuditSink sink(audit_path_, *key_ring_, 1);
+    ASSERT_EQ(sink.recovery_status(), RecoveryScanStatus::Recovered);
+    const auto now_ms = fetch_clock_pair().system_ms();
+    const auto authority = install_owner_cancel_grant(sink, signer, 41, now_ms + 60'000, client.clock_publisher());
+    ASSERT_NE(authority, nullptr);
+    authority->revoke(1);
+
+    AutomaticCancelRequest request{};
+    request.handle = InFlightHandle{0, 1};
+    request.client_order_id = make_btcusdt_expectation(kSpotCancelOriginalClientId).client_order_id;
+    request.exchange_order_id = kSpotCancelExchangeOrderId;
+    request.symbol_id = sink.recovered_checkpoints().front().symbol_id;
+    request.approval_serial = 1;
+    request.subject = authority->subject();
+    std::memcpy(request.symbol, "BTCUSDT", 7);
+
+    KillSwitch kill;
+    kill.trigger();
+    request.kill_revision = kill.revision();
+    request.approval_not_after_ms = now_ms + 60'000;
+    const auto result = client.cancel_authorized_recovered_order(
+        sink, request, *authority, kill, make_spot_cancel_identity().cancel_client_order_id,
+        make_btcusdt_rules(), now_ms, cfg);
+    EXPECT_FALSE(result.prepared.acked());
+    EXPECT_FALSE(result.terminal.acked());
+    EXPECT_EQ(result.exchange.error, PrivateRestError::CancelNotAuthorized);
+    EXPECT_EQ(server->request_count(), 0u);
+}
+
+TEST_F(DurableCancelFixture, AuthorizationExpiresAfterPreparationAndTlsWritesNoDelete) {
+    seed_working_order();
+    OwnerCancelSigningFixture signer;
+    hy::SpotRateLimitTracker limiter;
+    ASSERT_TRUE(limiter.configure(1000, 0, 1000, 0, 1000, 0));
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), &limiter);
+    use_fixtures(client);
+    hy::BinancePrivateRestClientTestHooks::publish_fresh_clock(client);
+    ASSERT_TRUE(client.set_account_scope(scope_of({"BTC", "USDT"})));
+    const auto server = make_server(200, [&client](std::size_t connection) {
+        if (connection == 3) {
+            // Publish a fresh sample ahead of the grant deadline while DELETE waits for TLS.
+            hy::BinancePrivateRestClientTestHooks::publish_fresh_clock(client, 61'000);
+        }
+        return Server::BeforeHandshakeAction::Continue;
+    });
+
+    PrivateRestConfig cfg;
+    cfg.port = std::to_string(server->port());
+    const auto now_ms = fetch_clock_pair().system_ms();
+    const auto deadline_ms = now_ms + 60'000;
+    {
+        DurableAuditSink sink(audit_path_, *key_ring_, 1);
+        ASSERT_EQ(sink.recovery_status(), RecoveryScanStatus::Recovered);
+        const auto authority = install_owner_cancel_grant(sink, signer, 41, deadline_ms, client.clock_publisher());
+        ASSERT_NE(authority, nullptr);
+        KillSwitch kill;
+        kill.trigger();
+        AutomaticCancelRequest request{};
+        request.handle = InFlightHandle{0, 1};
+        request.client_order_id = make_btcusdt_expectation(kSpotCancelOriginalClientId).client_order_id;
+        request.exchange_order_id = kSpotCancelExchangeOrderId;
+        request.symbol_id = sink.recovered_checkpoints().front().symbol_id;
+        request.kill_revision = kill.revision();
+        request.approval_serial = 1;
+        request.subject = authority->subject();
+        std::memcpy(request.symbol, "BTCUSDT", 7);
+        request.approval_not_after_ms = deadline_ms;
+
+        const auto result = client.cancel_authorized_recovered_order(
+            sink, request, *authority, kill, make_spot_cancel_identity().cancel_client_order_id,
+            make_btcusdt_rules(), now_ms, cfg);
+        EXPECT_TRUE(result.prepared.acked());
+        EXPECT_TRUE(result.not_sent.acked());
+        EXPECT_FALSE(result.terminal.acked());
+        EXPECT_EQ(result.exchange.error, PrivateRestError::CancelNotAuthorized);
+        EXPECT_EQ(result.exchange.observation.outcome, QueryOutcome::NotSent);
+        EXPECT_EQ(server->connection_count(), 3u);
+        EXPECT_EQ(server->request_count(), 2u);
+    }
+    const DurableAuditSink recovered(audit_path_, *key_ring_, 1);
+    ASSERT_EQ(recovered.recovered_checkpoints().size(), 1u);
+    EXPECT_EQ(recovered.recovered_checkpoints().front().resulting_state, OrderState::Accepted);
+    EXPECT_FALSE(recovered.recovered_checkpoints().front().pending_cancel.present());
+}
+
+TEST_F(DurableCancelFixture, HandedOffCancelRefreshesAfterAppendAndKeepsExclusiveLock) {
+    seed_working_order();
+    OwnerCancelSigningFixture signer;
+    hy::SpotRateLimitTracker limiter;
+    ASSERT_TRUE(limiter.configure(1000, 0, 1000, 0, 1000, 0));
+
+    std::atomic<bool> callback_seen{false};
+    std::atomic<bool> second_sink_open{true};
+    const auto server = make_server(200, [this, &callback_seen, &second_sink_open](std::size_t connection) {
+        if (connection == 1) {
+            DurableAuditSink contender(audit_path_, *key_ring_, 1);
+            second_sink_open.store(contender.is_open(), std::memory_order_release);
+            callback_seen.store(true, std::memory_order_release);
+        }
+        return Server::BeforeHandshakeAction::Continue;
+    });
+
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), &limiter);
+    use_fixtures(client);
+    hy::BinancePrivateRestClientTestHooks::publish_fresh_clock(client);
+    ASSERT_TRUE(client.set_account_scope(scope_of({"BTC", "USDT"})));
+    PrivateRestConfig cfg;
+    cfg.port = std::to_string(server->port());
+
+    auto sink = std::make_unique<DurableAuditSink>(audit_path_, *key_ring_, 1);
+    ASSERT_TRUE(sink->is_open());
+    ASSERT_EQ(sink->recovery_status(), RecoveryScanStatus::Recovered);
+
+    // Simulate a final producer append after the initial scan. The repeated accepted
+    // frame is a legal same-state observation and leaves the order working.
+    auto observed = make_durable_cancel_intent();
+    observed.timestamp_ms = 1003;
+    observed.event_type = AuditEventType::OrderAccepted;
+    observed.resulting_state = OrderState::Accepted;
+    observed.exchange_order_id = kSpotCancelExchangeOrderId;
+    ASSERT_TRUE(sink->append_durable(observed, observed.timestamp_ms).acked());
+
+    const auto now_ms = fetch_clock_pair().system_ms();
+    const auto authority = install_owner_cancel_grant(
+        *sink, signer, 41, now_ms + 60'000, client.clock_publisher());
+    ASSERT_NE(authority, nullptr);
+
+    AutomaticCancelRequest request{};
+    request.handle = InFlightHandle{0, 1};
+    request.client_order_id = make_btcusdt_expectation(kSpotCancelOriginalClientId).client_order_id;
+    request.exchange_order_id = kSpotCancelExchangeOrderId;
+    request.symbol_id = sink->recovered_checkpoints().front().symbol_id;
+    request.approval_serial = 1;
+    request.subject = authority->subject();
+    std::memcpy(request.symbol, "BTCUSDT", 7);
+
+    KillSwitch kill;
+    kill.trigger();
+    request.kill_revision = kill.revision();
+    request.approval_not_after_ms = now_ms + 60'000;
+
+    const auto result = client.cancel_handed_off_order(
+        std::move(sink), request, *authority, kill, make_spot_cancel_identity().cancel_client_order_id,
+        make_btcusdt_rules(), now_ms, cfg);
+    EXPECT_TRUE(result.prepared.acked());
+    EXPECT_TRUE(result.terminal.acked());
+    EXPECT_FALSE(result.not_sent.acked());
+    EXPECT_EQ(result.exchange.observation.outcome, QueryOutcome::Found);
+    EXPECT_EQ(result.exchange.observation.confirmed_state, OrderState::Cancelled);
+    EXPECT_TRUE(callback_seen.load(std::memory_order_acquire));
+    EXPECT_FALSE(second_sink_open.load(std::memory_order_acquire));
+
+    const auto requests = server->requests();
+    ASSERT_EQ(requests.size(), 3u);
+    EXPECT_EQ(requests[0].method, "GET");
+    EXPECT_EQ(requests[1].method, "GET");
+    EXPECT_EQ(requests[2].method, "DELETE");
+}
+
+TEST_F(DurableCancelFixture, HandedOffTerminalRefreshNeverCancelsTheStaleWorkingCheckpoint) {
+    seed_working_order();
+    OwnerCancelSigningFixture signer;
+    hy::SpotRateLimitTracker limiter;
+    ASSERT_TRUE(limiter.configure(1000, 0, 1000, 0, 1000, 0));
+    const auto server = make_server(200);
+
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), &limiter);
+    use_fixtures(client);
+    hy::BinancePrivateRestClientTestHooks::publish_fresh_clock(client);
+    ASSERT_TRUE(client.set_account_scope(scope_of({"BTC", "USDT"})));
+    PrivateRestConfig cfg;
+    cfg.port = std::to_string(server->port());
+
+    auto sink = std::make_unique<DurableAuditSink>(audit_path_, *key_ring_, 1);
+    ASSERT_TRUE(sink->is_open());
+    ASSERT_EQ(sink->recovery_status(), RecoveryScanStatus::Recovered);
+
+    // The last producer made the order exchange-final before the handoff. The
+    // executor must use this new scan, not the working checkpoint it inherited.
+    auto observed = make_durable_cancel_intent();
+    observed.timestamp_ms = 1003;
+    observed.event_type = AuditEventType::OrderFilled;
+    observed.resulting_state = OrderState::Filled;
+    observed.exchange_order_id = kSpotCancelExchangeOrderId;
+    observed.filled_qty_ticks = observed.qty_ticks;
+    observed.avg_fill_price_ticks = observed.price_ticks;
+    ASSERT_TRUE(sink->append_durable(observed, observed.timestamp_ms).acked());
+
+    const auto now_ms = fetch_clock_pair().system_ms();
+    const auto authority = install_owner_cancel_grant(
+        *sink, signer, 41, now_ms + 60'000, client.clock_publisher());
+    ASSERT_NE(authority, nullptr);
+
+    AutomaticCancelRequest request{};
+    request.handle = InFlightHandle{0, 1};
+    request.client_order_id = make_btcusdt_expectation(kSpotCancelOriginalClientId).client_order_id;
+    request.exchange_order_id = kSpotCancelExchangeOrderId;
+    request.symbol_id = 1;
+    request.approval_serial = 1;
+    request.subject = authority->subject();
+    std::memcpy(request.symbol, "BTCUSDT", 7);
+
+    KillSwitch kill;
+    kill.trigger();
+    request.kill_revision = kill.revision();
+    request.approval_not_after_ms = now_ms + 60'000;
+
+    const auto result = client.cancel_handed_off_order(
+        std::move(sink), request, *authority, kill, make_spot_cancel_identity().cancel_client_order_id,
+        make_btcusdt_rules(), now_ms, cfg);
+    EXPECT_FALSE(result.prepared.acked());
+    EXPECT_FALSE(result.terminal.acked());
+    EXPECT_FALSE(result.not_sent.acked());
+    EXPECT_EQ(result.exchange.error, PrivateRestError::InvalidConfig);
+    EXPECT_EQ(result.exchange.observation.outcome, QueryOutcome::NotSent);
+    EXPECT_EQ(server->request_count(), 0u) << "a terminal order in the refreshed log needs no account query and no DELETE";
+
+    const DurableAuditSink recovered(audit_path_, *key_ring_, 1);
+    EXPECT_EQ(recovered.recovery_status(), RecoveryScanStatus::Clean);
+    EXPECT_TRUE(recovered.recovered_checkpoints().empty());
+}
+
+TEST_F(DurableCancelFixture, HandedOffUncertainDeleteReopensByNumericIdWithoutSecondDelete) {
+    seed_working_order();
+    OwnerCancelSigningFixture signer;
+    hy::SpotRateLimitTracker limiter;
+    ASSERT_TRUE(limiter.configure(1000, 0, 1000, 0, 1000, 0));
+    const auto server = make_server(504);
+
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), &limiter);
+    use_fixtures(client);
+    hy::BinancePrivateRestClientTestHooks::publish_fresh_clock(client);
+    ASSERT_TRUE(client.set_account_scope(scope_of({"BTC", "USDT"})));
+    PrivateRestConfig cfg;
+    cfg.port = std::to_string(server->port());
+
+    auto sink = std::make_unique<DurableAuditSink>(audit_path_, *key_ring_, 1);
+    ASSERT_TRUE(sink->is_open());
+    ASSERT_EQ(sink->recovery_status(), RecoveryScanStatus::Recovered);
+    const auto now_ms = fetch_clock_pair().system_ms();
+    const auto authority = install_owner_cancel_grant(
+        *sink, signer, 41, now_ms + 60'000, client.clock_publisher());
+    ASSERT_NE(authority, nullptr);
+
+    AutomaticCancelRequest request{};
+    request.handle = InFlightHandle{0, 1};
+    request.client_order_id = make_btcusdt_expectation(kSpotCancelOriginalClientId).client_order_id;
+    request.exchange_order_id = kSpotCancelExchangeOrderId;
+    request.symbol_id = sink->recovered_checkpoints().front().symbol_id;
+    request.approval_serial = 1;
+    request.subject = authority->subject();
+    std::memcpy(request.symbol, "BTCUSDT", 7);
+
+    KillSwitch kill;
+    kill.trigger();
+    request.kill_revision = kill.revision();
+    request.approval_not_after_ms = now_ms + 60'000;
+
+    const auto result = client.cancel_handed_off_order(
+        std::move(sink), request, *authority, kill, make_spot_cancel_identity().cancel_client_order_id,
+        make_btcusdt_rules(), now_ms, cfg);
+    EXPECT_TRUE(result.prepared.acked());
+    EXPECT_FALSE(result.not_sent.acked());
+    EXPECT_FALSE(result.terminal.acked());
+    EXPECT_EQ(result.exchange.error, PrivateRestError::HttpStatus);
+    EXPECT_EQ(result.exchange.observation.outcome, QueryOutcome::Inconclusive);
+    ASSERT_EQ(server->request_count(), 3u);
+
+    DurableAuditSink restarted(audit_path_, *key_ring_, 1);
+    ASSERT_EQ(restarted.recovery_status(), RecoveryScanStatus::Recovered);
+    const auto checkpoints = restarted.recovered_checkpoints();
+    ASSERT_EQ(checkpoints.size(), 1u);
+    EXPECT_EQ(checkpoints.front().resulting_state, OrderState::CancelRequested);
+    ASSERT_TRUE(checkpoints.front().pending_cancel.present());
+
+    auto expected = OrderExpectation::from(hy::checkpoint_to_order_record(checkpoints.front()));
+    expected.rules_snapshot_at_submit = make_btcusdt_rules();
+    const auto identity = make_spot_cancel_identity();
+    const auto reconciled = client.query_spot_cancel_order(expected, identity, cfg);
+    EXPECT_EQ(reconciled.outcome, QueryOutcome::Found);
+    EXPECT_EQ(reconciled.confirmed_state, OrderState::Accepted);
+    const auto requests_after_reconcile = server->requests();
+    ASSERT_EQ(requests_after_reconcile.size(), 4u);
+    EXPECT_EQ(requests_after_reconcile.back().method, "GET");
+    EXPECT_NE(requests_after_reconcile.back().target.find("orderId=12345"), std::string::npos);
+
+    const auto before_retry = server->request_count();
+    const auto retry = client.cancel_recovered_testnet_order(
+        restarted, kSpotCancelOriginalClientId, identity.cancel_client_order_id,
+        make_btcusdt_rules(), now_ms + 1'000, cfg);
+    EXPECT_FALSE(retry.prepared.acked());
+    EXPECT_FALSE(retry.not_sent.acked());
+    EXPECT_FALSE(retry.terminal.acked());
+    EXPECT_EQ(retry.exchange.error, PrivateRestError::InvalidConfig);
+    EXPECT_EQ(server->request_count(), before_retry);
+
+    const auto final_requests = server->requests();
+    EXPECT_EQ(std::count_if(final_requests.begin(), final_requests.end(),
+                            [](const auto& request_record) { return request_record.method == "DELETE"; }),
+             1u);
+}
+
+// --- The DELETE arrives after the order is already over (cancel/fill race, injected) ---
+//
+// A real race cannot be produced on demand (docs/drills/2026-12-22-cancel-fill-race-feasibility.md), so the scripted
+// server ends the order when the DELETE arrives. The answers are the shapes Spot Testnet gave on 2026-12-22 for a DELETE
+// of an order that was already FILLED or EXPIRED: HTTP 400 {"code":-2011,"msg":"Unknown order sent."}, and then a GET by
+// orderId that reports the terminal status under the original clientOrderId.
+
+namespace {
+
+std::string testnet_shaped_order_body(std::string_view status, std::string_view executed_qty,
+                                      std::string_view cumulative_quote_qty) {
+    return std::string(R"({"symbol":"BTCUSDT","orderId":)") + std::to_string(kSpotCancelExchangeOrderId) +
+           R"(,"orderListId":-1,"clientOrderId":")" + std::string(kSpotCancelOriginalClientId) +
+           R"(","price":"50000.12000000","origQty":"0.10000000","executedQty":")" + std::string(executed_qty) +
+           R"(","cummulativeQuoteQty":")" + std::string(cumulative_quote_qty) + R"(","status":")" + std::string(status) +
+           R"(","timeInForce":"GTC","type":"LIMIT","side":"BUY","stopPrice":"0.00000000","icebergQty":"0.00000000",)" +
+           R"("time":1797948241043,"updateTime":1797948241043,"isWorking":true,"workingTime":1797948241043,)" +
+           R"("origQuoteOrderQty":"0.00000000","selfTradePreventionMode":"EXPIRE_MAKER"})";
+}
+
+hy::AuditAppendResult append_to_sink(void* sink, const AuditRecord& record, std::int64_t now_ms) noexcept {
+    return static_cast<DurableAuditSink*>(sink)->append_durable(record, now_ms);
+}
+bool sink_is_fenced(void* sink) noexcept { return static_cast<DurableAuditSink*>(sink)->fenced(); }
+
+struct CfgQueryPort {
+    BinancePrivateRestClient* client;
+    PrivateRestConfig cfg;
+};
+hy::QueryResult query_with_cfg(const OrderExpectation& expected, void* user_data) noexcept {
+    auto& port = *static_cast<CfgQueryPort*>(user_data);
+    return port.client->query_order(expected, port.cfg);
+}
+
+// What a restarted process holds between the recovery scan and the released slot.
+struct RestartedLife {
+    hy::InFlightRegistry in_flight;
+    hy::OrderTracker tracker;
+    hy::ToReconcileRing to_reconcile;
+    hy::ReconcileEventRing events;
+    hy::PositionTruth truth;
+    hy::OrderFillContext fill_context;
+};
+
+}  // namespace
+
+class CancelAfterTerminalFixture : public DurableCancelFixture {
+protected:
+    // The order is working until the DELETE arrives; from then on the exchange reports it over.
+    void run(std::string_view terminal_status, std::string_view executed_qty, std::string_view cumulative_quote_qty,
+             std::int64_t expected_net_qty_ticks) {
+        seed_working_order();
+        OwnerCancelSigningFixture signer;
+        hy::SpotRateLimitTracker limiter;
+        ASSERT_TRUE(limiter.configure(1000, 0, 1000, 0, 1000, 0));
+
+        const std::string terminal_body = testnet_shaped_order_body(terminal_status, executed_qty, cumulative_quote_qty);
+        const auto over = std::make_shared<std::atomic<bool>>(false);
+        const auto server = std::make_unique<Server>(
+            fixture_path("test_leaf_cert_testnet_host.pem"), fixture_path("test_leaf_key_testnet_host.pem"),
+            [terminal_body, over](const auto& request) {
+                if (request.method == "GET" && request.target.starts_with("/api/v3/account?")) {
+                    return Server::Reply::answer(200, durable_cancel_account_body());
+                }
+                if (request.method == "GET" && request.target.starts_with("/api/v3/order?")) {
+                    return Server::Reply::answer(200, over->load() ? terminal_body : working_order_body());
+                }
+                if (request.method == "DELETE" && request.target.starts_with("/api/v3/order?")) {
+                    over->store(true);
+                    return Server::Reply::answer(400, R"({"code":-2011,"msg":"Unknown order sent."})");
+                }
+                return Server::Reply::answer(404, "{}");
+            });
+
+        BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), &limiter);
+        use_fixtures(client);
+        hy::BinancePrivateRestClientTestHooks::publish_fresh_clock(client);
+        ASSERT_TRUE(client.set_account_scope(scope_of({"BTC", "USDT"})));
+        PrivateRestConfig cfg;
+        cfg.port = std::to_string(server->port());
+        const auto now_ms = fetch_clock_pair().system_ms();
+
+        // Life 1: the offline executor. It cannot tell from -2011 what happened, so it records no terminal state.
+        {
+            auto sink = std::make_unique<DurableAuditSink>(audit_path_, *key_ring_, 1);
+            ASSERT_EQ(sink->recovery_status(), RecoveryScanStatus::Recovered);
+            const auto authority =
+                install_owner_cancel_grant(*sink, signer, 41, now_ms + 60'000, client.clock_publisher());
+            ASSERT_NE(authority, nullptr);
+            KillSwitch kill;
+            kill.trigger();
+            AutomaticCancelRequest request{};
+            request.handle = InFlightHandle{0, 1};
+            request.client_order_id = make_btcusdt_expectation(kSpotCancelOriginalClientId).client_order_id;
+            request.exchange_order_id = kSpotCancelExchangeOrderId;
+            request.symbol_id = sink->recovered_checkpoints().front().symbol_id;
+            request.kill_revision = kill.revision();
+            request.approval_serial = 1;
+            request.subject = authority->subject();
+            std::memcpy(request.symbol, "BTCUSDT", 7);
+            request.approval_not_after_ms = now_ms + 60'000;
+
+            const auto result = client.cancel_handed_off_order(
+                std::move(sink), request, *authority, kill, make_spot_cancel_identity().cancel_client_order_id,
+                make_btcusdt_rules(), now_ms, cfg);
+            EXPECT_TRUE(result.prepared.acked());
+            EXPECT_FALSE(result.terminal.acked());
+            EXPECT_FALSE(result.not_sent.acked()) << "the DELETE crossed the transport";
+            EXPECT_EQ(result.exchange.error, PrivateRestError::HttpStatus);
+            EXPECT_EQ(result.exchange.observation.outcome, QueryOutcome::Inconclusive);
+        }
+
+        // Life 2: startup recovery and the real reconcile path, asking the exchange by orderId.
+        {
+            DurableAuditSink sink(audit_path_, *key_ring_, 1);
+            ASSERT_EQ(sink.recovery_status(), RecoveryScanStatus::Recovered);
+            ASSERT_EQ(sink.recovered_checkpoints().size(), 1u);
+            ASSERT_EQ(sink.recovered_checkpoints().front().resulting_state, OrderState::CancelRequested);
+
+            const auto life = std::make_unique<RestartedLife>();
+            const auto applied = hy::apply_recovery(
+                sink.recovered_checkpoints(), life->in_flight, life->to_reconcile, life->truth, life->fill_context,
+                [](std::uint32_t) {
+                    SymbolRules rules = make_btcusdt_rules();
+                    rules.rules_version = 1;
+                    return rules;
+                });
+            ASSERT_TRUE(applied.ok());
+            ASSERT_EQ(applied.applied, 1u);
+
+            CfgQueryPort query{&client, cfg};
+            hy::ReconcileDurablePublisher publisher(
+                hy::DurableOrderAuditPort{&append_to_sink, &sink_is_fenced, &sink});
+            const hy::ReconcilePollPolicy policy{};
+            hy::poll_once(life->tracker, life->to_reconcile, life->events, hy::QueryPort{&query_with_cfg, &query},
+                          policy, hy::test::reconcile_at_ms(0));
+            hy::drain_reconcile_events(life->in_flight, nullptr, life->events, now_ms, &life->truth,
+                                       &life->fill_context, &publisher);
+
+            EXPECT_FALSE(life->in_flight.is_in_flight(kSpotCancelOriginalClientId));
+            EXPECT_EQ(life->tracker.count(), 0u);
+            EXPECT_EQ(life->truth.net_qty_ticks(1), expected_net_qty_ticks);
+            EXPECT_EQ(publisher.acked_frames(), 1u);
+            EXPECT_EQ(publisher.failed_appends(), 0u);
+        }
+
+        // Life 3: nothing is left to recover or to cancel.
+        {
+            DurableAuditSink sink(audit_path_, *key_ring_, 1);
+            EXPECT_EQ(sink.recovery_status(), RecoveryScanStatus::Clean);
+            EXPECT_TRUE(sink.recovered_checkpoints().empty());
+            const auto before = server->request_count();
+            const auto retry = client.cancel_recovered_testnet_order(
+                sink, kSpotCancelOriginalClientId, make_spot_cancel_identity().cancel_client_order_id,
+                make_btcusdt_rules(), now_ms + 1'000, cfg);
+            EXPECT_FALSE(retry.prepared.acked());
+            EXPECT_EQ(server->request_count(), before);
+        }
+
+        const auto requests = server->requests();
+        ASSERT_EQ(requests.size(), 4u) << "account, working order, DELETE, order by id";
+        EXPECT_EQ(requests[2].method, "DELETE");
+        EXPECT_EQ(requests[3].method, "GET");
+        EXPECT_NE(requests[3].target.find("orderId=12345"), std::string::npos);
+    }
+};
+
+TEST_F(CancelAfterTerminalFixture, DeleteAfterFullFillResolvesToFilledOnRestartAndCountsTheFillOnce) {
+    run("FILLED", "0.10000000", "5000.01200000", 100'000);
+}
+
+TEST_F(CancelAfterTerminalFixture, DeleteAfterExpiryResolvesToExpiredOnRestartWithNoPosition) {
+    run("EXPIRED", "0.00000000", "0.00000000", 0);
+}
+
+TEST_F(DurableCancelFixture, PartialFillBetweenReadAndDeleteIsRecordedWithTheCancel) {
+    seed_working_order();
+    hy::SpotRateLimitTracker limiter;
+    ASSERT_TRUE(limiter.configure(1000, 0, 1000, 0, 1000, 0));
+    const auto server = std::make_unique<Server>(
+        fixture_path("test_leaf_cert_testnet_host.pem"), fixture_path("test_leaf_key_testnet_host.pem"),
+        [](const auto& request) {
+            if (request.method == "GET" && request.target.starts_with("/api/v3/account?")) {
+                return Server::Reply::answer(200, durable_cancel_account_body());
+            }
+            if (request.method == "GET" && request.target.starts_with("/api/v3/order?")) {
+                return Server::Reply::answer(200, working_order_body());
+            }
+            if (request.method == "DELETE" && request.target.starts_with("/api/v3/order?")) {
+                return Server::Reply::answer(200, make_spot_cancel_response("0.050000", "2500.00600000"));
+            }
+            return Server::Reply::answer(404, "{}");
+        });
+
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), &limiter);
+    use_fixtures(client);
+    hy::BinancePrivateRestClientTestHooks::publish_fresh_clock(client);
+    ASSERT_TRUE(client.set_account_scope(scope_of({"BTC", "USDT"})));
+    PrivateRestConfig cfg;
+    cfg.port = std::to_string(server->port());
+
+    {
+        DurableAuditSink sink(audit_path_, *key_ring_, 1);
+        ASSERT_EQ(sink.recovery_status(), RecoveryScanStatus::Recovered);
+        const auto result = client.cancel_recovered_testnet_order(
+            sink, kSpotCancelOriginalClientId, make_spot_cancel_identity().cancel_client_order_id,
+            make_btcusdt_rules(), 2000, cfg);
+        EXPECT_TRUE(result.prepared.acked());
+        EXPECT_TRUE(result.terminal.acked());
+        EXPECT_EQ(result.exchange.observation.confirmed_state, OrderState::Cancelled);
+        EXPECT_EQ(result.exchange.observation.filled_qty_ticks, 50'000);
+        EXPECT_EQ(result.exchange.observation.avg_fill_price_ticks, 5'000'012);
+    }
+    const DurableAuditSink recovered(audit_path_, *key_ring_, 1);
+    EXPECT_EQ(recovered.recovery_status(), RecoveryScanStatus::Clean);
+    EXPECT_TRUE(recovered.recovered_checkpoints().empty());
+}
+
 // --- query_order() rate-limit gate (Batch H, H1) ---
 //
 // rate_limiter_ defaults to nullptr on every constructor call in this file that doesn't
@@ -2405,13 +3771,212 @@ TEST_F(BoundCredentialsFixture, SubmitOrderHttpErrorStatusIsNetworkErrorNotRejec
     fetch_cfg.port = std::to_string(error_server.port());
 
     const auto rules = make_btcusdt_rules();
-    // Never Rejected directly from a POST error status this batch (no §4.4.1 400-allowlist) --
-    // collapses to the same NetworkError every other untrustworthy outcome does; the
-    // orchestrator's existing Ambiguous->reconcile path resolves it correctly via the
-    // already-real GET /api/v3/order query_order().
+    // -2010 is NOT on spec §4.4.1's allowlist (it also answers a duplicate clientOrderId, where the order
+    // may be live): it collapses to the same NetworkError every other untrustworthy outcome does, and the
+    // orchestrator's Ambiguous->reconcile path resolves it via the GET /api/v3/order query_order().
     const auto resp = client.submit_order("coid-http-error", 1, OrderSide::Buy, OrderType::Limit,
                                            5'000'012, 100'000, rules, fetch_cfg);
     EXPECT_EQ(resp.outcome, SubmitOutcome::NetworkError);
+}
+
+TEST_F(BoundCredentialsFixture, SubmitOrderKeepsTheStatusAndTheExchangeCodeOfAnErrorAnswerForDisplayOnly) {
+    hy::test_helpers::TlsResponseAcceptor time_server(
+        fixture_path("test_leaf_cert_testnet_host.pem"),
+        fixture_path("test_leaf_key_testnet_host.pem"), 200,
+        hy::test_helpers::current_server_time_body());
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds());
+    use_fixtures(client);
+    PrivateRestConfig sync_cfg;
+    sync_cfg.port = std::to_string(time_server.port());
+    ASSERT_EQ(client.sync_clock(sync_cfg), PrivateRestError::None);
+    const auto rules = make_btcusdt_rules();
+
+    EXPECT_EQ(client.last_submit_error().http_status, 0) << "nothing has been submitted yet";
+    EXPECT_EQ(client.last_submit_error().exchange_code, 0);
+
+    struct Case {
+        int status;
+        std::string body;
+        std::int32_t code;
+        const char* why;
+        SubmitOutcome outcome;  // what the CLASSIFICATION says (spec §4.4.1), independent of the display fields
+    };
+    const std::string long_before_code = std::string(R"({"msg":")") + std::string(700, 'x') + R"(","code":-1013})";
+    const Case cases[] = {
+        {401, R"({"code":-2015,"msg":"Invalid API-key, IP, or permissions for action, request ip: 203.0.113.9"})", -2015, "no trading permission",
+         SubmitOutcome::NetworkError},
+        {400, R"({"code":-1013,"msg":"Filter failure: LOT_SIZE"})", -1013, "an allowlisted code on HTTP 400 is the one definite Rejected",
+         SubmitOutcome::Rejected},
+        {400, R"({"code":-2010,"msg":"Account has insufficient balance"})", -2010, "-2010 is the one the spec removed from the allowlist",
+         SubmitOutcome::NetworkError},
+        {400, R"({"msg":"order rejected","code":-1021})", -1021, "the code may come after the message", SubmitOutcome::NetworkError},
+        {400, R"({"msg":"Filter failure","code":-1013})", -1013, "an allowlisted code that is NOT first is displayed but never classified by",
+         SubmitOutcome::NetworkError},
+        {403, "<html>blocked</html>", 0, "a body that is no JSON gives a status and no code", SubmitOutcome::NetworkError},
+        {503, "", 0, "an empty body", SubmitOutcome::NetworkError},
+        {418, R"({"code":-1003,"msg":"Way too many requests"})", -1003, "a ban", SubmitOutcome::NetworkError},
+        {400, long_before_code, 0, "a code beyond the bounded capture is not read", SubmitOutcome::NetworkError},
+    };
+    for (const auto& c : cases) {
+        hy::test_helpers::TlsResponseAcceptor server(fixture_path("test_leaf_cert_testnet_host.pem"),
+                                                     fixture_path("test_leaf_key_testnet_host.pem"), c.status, c.body);
+        PrivateRestConfig cfg;
+        cfg.port = std::to_string(server.port());
+        const auto resp = client.submit_order("coid-detail", 1, OrderSide::Buy, OrderType::Limit, 5'000'012, 100'000, rules, cfg);
+        EXPECT_EQ(resp.outcome, c.outcome) << c.why;
+        EXPECT_EQ(client.last_submit_error().http_status, c.status) << c.why;
+        EXPECT_EQ(client.last_submit_error().exchange_code, c.code) << c.why;
+    }
+
+    // The detail describes the latest call only: one refused before anything is sent clears it.
+    const auto refused = client.submit_order("coid-detail", 1, OrderSide::Buy, OrderType::Limit, 0, 100'000, rules);
+    EXPECT_EQ(refused.outcome, SubmitOutcome::NetworkError);
+    EXPECT_EQ(client.last_submit_error().http_status, 0);
+    EXPECT_EQ(client.last_submit_error().exchange_code, 0);
+
+    // And an accepted order leaves nothing behind.
+    hy::test_helpers::TlsResponseAcceptor failing(fixture_path("test_leaf_cert_testnet_host.pem"),
+                                                  fixture_path("test_leaf_key_testnet_host.pem"), 401, R"({"code":-2015})");
+    PrivateRestConfig fail_cfg;
+    fail_cfg.port = std::to_string(failing.port());
+    ASSERT_EQ(client.submit_order("coid-detail", 1, OrderSide::Buy, OrderType::Limit, 5'000'012, 100'000, rules, fail_cfg).outcome,
+              SubmitOutcome::NetworkError);
+    ASSERT_EQ(client.last_submit_error().http_status, 401);
+    hy::test_helpers::TlsResponseAcceptor ok_server(
+        fixture_path("test_leaf_cert_testnet_host.pem"), fixture_path("test_leaf_key_testnet_host.pem"), 200,
+        R"({"symbol":"BTCUSDT","orderId":888,"clientOrderId":"coid-detail","transactTime":1700000000000,"price":"50000.12",)"
+        R"("origQty":"0.100000","executedQty":"0.000000","cummulativeQuoteQty":"0.00000000","status":"NEW","side":"BUY","type":"LIMIT","timeInForce":"GTC"})");
+    PrivateRestConfig ok_cfg;
+    ok_cfg.port = std::to_string(ok_server.port());
+    EXPECT_EQ(client.submit_order("coid-detail", 1, OrderSide::Buy, OrderType::Limit, 5'000'012, 100'000, rules, ok_cfg).outcome,
+              SubmitOutcome::Accepted);
+    EXPECT_EQ(client.last_submit_error().http_status, 0);
+    EXPECT_EQ(client.last_submit_error().exchange_code, 0);
+}
+
+// --- Spec §4.4.1: the closed 400 allowlist, as pure functions and over the wire --------------------------------------------------------------
+
+namespace {
+constexpr std::int32_t kSpecAllowlist[] = {-1013, -1100, -1101, -1102, -1103, -1104, -1105, -1106, -1111, -1116, -1117, -1118, -1121};
+
+static_assert(is_pre_engine_rejection_code(-1013) && is_pre_engine_rejection_code(-1121));
+static_assert(!is_pre_engine_rejection_code(-2010) && !is_pre_engine_rejection_code(-1021) && !is_pre_engine_rejection_code(0));
+static_assert(leading_error_code(R"({"code":-1013,"msg":"x"})") == -1013);
+static_assert(classify_submit_http_failure(400, R"({"code":-1013})") == SubmitOutcome::Rejected);
+static_assert(classify_submit_http_failure(401, R"({"code":-1013})") == SubmitOutcome::NetworkError);
+}  // namespace
+
+TEST(SubmitFailureClassification, TheAllowlistIsExactlyTheSpecsThirteenCodesAndNothingNear) {
+    for (std::int32_t code = -3000; code <= 3000; ++code) {
+        bool in_spec = false;
+        for (const auto c : kSpecAllowlist) in_spec = in_spec || c == code;
+        EXPECT_EQ(is_pre_engine_rejection_code(code), in_spec) << "code " << code;
+    }
+    EXPECT_FALSE(is_pre_engine_rejection_code(std::numeric_limits<std::int32_t>::min()));
+    EXPECT_FALSE(is_pre_engine_rejection_code(std::numeric_limits<std::int32_t>::max()));
+}
+
+TEST(SubmitFailureClassification, TheCodeIsReadOnlyFromTheFrontOfACompactBodyAndOtherwiseNotAtAll) {
+    struct Case {
+        std::string body;
+        std::int32_t code;
+    };
+    const Case cases[] = {
+        {R"({"code":-1013,"msg":"Filter failure: LOT_SIZE"})", -1013},
+        {R"({"code":-1013})", -1013},
+        {R"({"code":-2010,"msg":"x"})", -2010},
+        {R"({"code":0,"msg":"x"})", 0},
+        {R"({"code":-0,"msg":"x"})", 0},
+        {R"({"code":1013,"msg":"x"})", 1013},
+        {R"({"code":-999999,"msg":"x"})", -999999},
+        {R"({"msg":"x","code":-1013})", 0},                  // not first
+        {R"( {"code":-1013})", 0},                           // whitespace before
+        {R"({"code": -1013})", 0},                           // whitespace inside
+        {R"({"code":"-1013"})", 0},                          // quoted
+        {R"({"code":-1013.5})", 0},                          // fraction
+        {R"({"code":-1013x})", 0},                           // trailing junk
+        {R"({"code":-01013})", 0},                           // leading zero
+        {R"({"code":-1000000})", 0},                         // seven digits
+        {R"({"code":--1013})", 0},
+        {R"({"code":+1013})", 0},
+        {R"({"code":})", 0},
+        {R"({"code":-})", 0},
+        {R"({"code":-1013)", 0},                             // ends inside the number
+        {R"({"msg":"{\"code\":-1013}"})", 0},              // a code quoted inside the message
+        {R"({"data":{"code":-1013}})", 0},                   // nested
+        {R"([{"code":-1013}])", 0},
+        {"", 0},
+        {"<html>400</html>", 0},
+    };
+    for (const auto& c : cases) EXPECT_EQ(leading_error_code(c.body), c.code) << c.body;
+}
+
+TEST(SubmitFailureClassification, OnlyHttp400WithAnAllowlistedCodeIsRejectedWhateverTheStatusOrTheBody) {
+    for (unsigned status = 0; status <= 700; ++status) {
+        for (const auto code : kSpecAllowlist) {
+            const std::string body = R"({"code":)" + std::to_string(code) + R"(,"msg":"x"})";
+            EXPECT_EQ(classify_submit_http_failure(static_cast<std::uint16_t>(status), body),
+                      status == 400 ? SubmitOutcome::Rejected : SubmitOutcome::NetworkError)
+                << "status " << status << " code " << code;
+        }
+    }
+    const char* const not_allowlisted[] = {R"({"code":-2010,"msg":"x"})", R"({"code":-1021,"msg":"x"})", R"({"code":-1003,"msg":"x"})",
+                                           R"({"code":-1000,"msg":"x"})", R"({"code":-1112,"msg":"x"})", R"({"code":-1120,"msg":"x"})",
+                                           R"({"code":-1122,"msg":"x"})", R"({"code":-2011,"msg":"x"})", R"({"msg":"x"})", "", "{}"};
+    for (const auto* body : not_allowlisted) {
+        EXPECT_EQ(classify_submit_http_failure(400, body), SubmitOutcome::NetworkError) << body;
+    }
+}
+
+TEST_F(BoundCredentialsFixture, SubmitOrderIsRejectedOnlyForHttp400WithAnAllowlistedCodeFirstInTheBody) {
+    hy::test_helpers::TlsResponseAcceptor time_server(
+        fixture_path("test_leaf_cert_testnet_host.pem"),
+        fixture_path("test_leaf_key_testnet_host.pem"), 200,
+        hy::test_helpers::current_server_time_body());
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds());
+    use_fixtures(client);
+    PrivateRestConfig sync_cfg;
+    sync_cfg.port = std::to_string(time_server.port());
+    ASSERT_EQ(client.sync_clock(sync_cfg), PrivateRestError::None);
+    const auto rules = make_btcusdt_rules();
+
+    const auto submit = [&](int status, const std::string& body) {
+        hy::test_helpers::TlsResponseAcceptor server(fixture_path("test_leaf_cert_testnet_host.pem"),
+                                                     fixture_path("test_leaf_key_testnet_host.pem"), status, body);
+        PrivateRestConfig cfg;
+        cfg.port = std::to_string(server.port());
+        return client.submit_order("coid-allowlist", 1, OrderSide::Buy, OrderType::Limit, 5'000'012, 100'000, rules, cfg);
+    };
+
+    for (const auto code : kSpecAllowlist) {
+        const auto resp = submit(400, R"({"code":)" + std::to_string(code) + R"(,"msg":"rejected before the engine"})");
+        EXPECT_EQ(resp.outcome, SubmitOutcome::Rejected) << "code " << code;
+        EXPECT_EQ(resp.error_code, code) << "the exchange's code is what the audit frame records";
+        EXPECT_EQ(resp.exchange_order_id, 0);
+        EXPECT_EQ(client.last_submit_error().http_status, 400);
+        EXPECT_EQ(client.last_submit_error().exchange_code, code);
+    }
+
+    // The same allowlisted body on any other status is NOT a definite rejection.
+    for (const int status : {401, 403, 404, 405, 409, 418, 429, 500, 502, 503, 504}) {
+        EXPECT_EQ(submit(status, R"({"code":-1013,"msg":"Filter failure"})").outcome, SubmitOutcome::NetworkError) << "status " << status;
+    }
+    // HTTP 400 with a code that is not on the list, or that is not readable as the leading code, stays Ambiguous.
+    const std::string bodies[] = {
+        R"({"code":-2010,"msg":"Account has insufficient balance"})",
+        R"({"code":-1021,"msg":"Timestamp outside of the recvWindow"})",
+        R"({"code":-1003,"msg":"Too many requests"})",
+        R"({"code":-1112,"msg":"No orders on book for symbol"})",
+        R"({"msg":"Filter failure","code":-1013})",
+        R"({"code":"-1013","msg":"x"})",
+        R"({"msg":"{\"code\":-1013}"})",
+        R"( {"code":-1013})",
+        "<html>400 Bad Request</html>",
+        "",
+    };
+    for (const auto& body : bodies) {
+        EXPECT_EQ(submit(400, body).outcome, SubmitOutcome::NetworkError) << body;
+    }
 }
 
 TEST_F(BoundCredentialsFixture, SubmitOrderMalformedJsonIsNetworkError) {
@@ -3088,4 +4653,540 @@ TEST_F(BoundCredentialsFixture, AZeroPolicyCeilingRefusesEveryNetworkMethodBefor
                   .outcome,
               SubmitOutcome::NetworkError);
     EXPECT_TRUE(server.requests().empty()) << "not one byte may have been sent";
+}
+
+// LEDGER-01: the ledger posts a BTCUSDT fill's commission as a balance change of the asset it was paid in. A BNB-discounted fill therefore moves a BNB
+// balance, and the account scope the harness declares has to carry BNB for the balance comparison to see it. This runs the real account parser with
+// and without BNB in the scope and compares the snapshots with the ledger's own figures -- the pair the harness builds with HY_SPOT_LEDGER=1 or without.
+namespace {
+
+std::string ledger_scope_account_body(std::string_view bnb, std::string_view btc, std::string_view usdt, std::string_view xrp) {
+    std::string body =
+        R"({"makerCommission":0,"takerCommission":0,"buyerCommission":0,"sellerCommission":0,)"
+        R"("canTrade":true,"canWithdraw":true,"canDeposit":true,"brokered":false,"updateTime":1762400000000,"accountType":"SPOT","balances":[)";
+    const auto entry = [&body](std::string_view asset, std::string_view free_text) {
+        if (body.back() != '[') body += ",";
+        body += R"({"asset":")";
+        body += asset;
+        body += R"(","free":")";
+        body += free_text;
+        body += R"(","locked":"0.00000000"})";
+    };
+    entry("BNB", bnb);
+    entry("BTC", btc);
+    entry("USDT", usdt);
+    entry("XRP", xrp);
+    body += R"(],"permissions":["SPOT"]})";
+    return body;
+}
+
+hy::CanonicalSpotExecution bnb_discounted_buy() {
+    hy::CanonicalSpotExecution e{};
+    e.event_time_ms = 1'700'000'000'001;
+    e.trade_id = 1;
+    e.exchange_order_id = 9001;
+    e.side = hy::OrderSide::Buy;
+    e.price_scale = 2;
+    e.qty_scale = 3;
+    e.quote_scale = 4;
+    e.commission_scale = 8;
+    e.last_price_ticks = 10'000;
+    e.last_fill_qty_ticks = 1'000;
+    e.cumulative_filled_qty_ticks = 1'000;
+    e.last_quote_qty_ticks = 1'000'000;
+    e.cumulative_quote_qty_ticks = 1'000'000;
+    e.commission_ticks = 100;  // 0.00000100 BNB
+    e.client_order_id = hy::make_client_order_id(1'700'000'000'000, 1, 0);
+    std::memcpy(e.symbol, "BTCUSDT", 8);
+    std::memcpy(e.base_asset, "BTC", 4);
+    std::memcpy(e.quote_asset, "USDT", 5);
+    std::memcpy(e.commission_asset, "BNB", 4);
+    return e;
+}
+
+}  // namespace
+
+TEST(LedgerAccountScope, ABnbDiscountedFillReconcilesOnlyWhenTheScopeCarriesBnb) {
+    // before the fill: 1000 BNB, 0 BTC, 10000 USDT (and 5 XRP, which no scope here keeps)
+    const std::string before = ledger_scope_account_body("1000.00000000", "0.00000000", "10000.00000000", "5.00000000");
+    // after a buy of 1.000 BTC for 100 USDT with 0.000001 BNB commission; the XRP balance moved too, and must not matter
+    const std::string after = ledger_scope_account_body("999.99999900", "1.00000000", "9900.00000000", "7.00000000");
+
+    hy::SpotLedgerProjection ledger;
+    ASSERT_EQ(ledger.apply(bnb_discounted_buy()), hy::LedgerApplyResult::Applied);
+
+    const auto compare = [&](const hy::AccountAssetScope& scope) {
+        hy::AccountSnapshot opening{}, current{};
+        EXPECT_EQ(parse_account_response(before, kAccountTs, opening, scope), PrivateRestError::None);
+        EXPECT_EQ(parse_account_response(after, kAccountTs + 1'000, current, scope), PrivateRestError::None);
+        return hy::reconcile_spot_ledger_balances(ledger, opening, current, 1);
+    };
+
+    hy::AccountAssetScope with_bnb;
+    ASSERT_TRUE(with_bnb.add("BTC"));
+    ASSERT_TRUE(with_bnb.add("USDT"));
+    ASSERT_TRUE(with_bnb.add("BNB"));
+    const auto kept = compare(with_bnb);
+    EXPECT_TRUE(kept.consistent()) << "total differences: " << kept.total;
+
+    hy::AccountAssetScope without_bnb;
+    ASSERT_TRUE(without_bnb.add("BTC"));
+    ASSERT_TRUE(without_bnb.add("USDT"));
+    const auto lost = compare(without_bnb);
+    EXPECT_FALSE(lost.consistent());
+    ASSERT_GE(lost.count, 1u);
+    EXPECT_STREQ(lost.discrepancies[0].subject, "BNB") << "the ledger moved BNB, a snapshot kept to BTC and USDT cannot show it";
+    EXPECT_EQ(lost.discrepancies[0].expected, -100);
+    EXPECT_EQ(lost.discrepancies[0].actual, 0);
+}
+
+// =====================================================================================================================================
+// Mutation sweep of binance_private_rest.hpp (docs/MUTATION_SWEEP.md): the boundaries and the exact failure shapes the tests above left open.
+// =====================================================================================================================================
+
+TEST(PrivateRestConfigEffectiveTimeouts, ZeroItselfFallsBackToTheDefaultForEveryStage) {
+    PrivateRestConfig cfg;
+    cfg.resolve_timeout_ms = 0;
+    cfg.connect_timeout_ms = 0;
+    cfg.handshake_timeout_ms = 0;
+    cfg.write_timeout_ms = 0;
+    cfg.read_timeout_ms = 0;
+    EXPECT_EQ(cfg.effective_resolve_timeout_ms(), 5000);
+    EXPECT_EQ(cfg.effective_connect_timeout_ms(), 5000);
+    EXPECT_EQ(cfg.effective_handshake_timeout_ms(), 5000);
+    EXPECT_EQ(cfg.effective_write_timeout_ms(), 5000);
+    EXPECT_EQ(cfg.effective_read_timeout_ms(), 10000);
+}
+
+TEST(BuildSpotCancelQuery, TheSmallestOrderIdIsAcceptedAndAZeroQuantityOrPriceIsNot) {
+    const auto valid = make_btcusdt_expectation(kSpotCancelOriginalClientId);
+    EXPECT_TRUE(build_spot_cancel_query(valid, make_spot_cancel_identity(kSpotCancelAliasClientId, 1), 5000).has_value());
+    EXPECT_FALSE(build_spot_cancel_query(valid, make_spot_cancel_identity(kSpotCancelAliasClientId, 0), 5000).has_value());
+
+    auto no_quantity = valid;
+    no_quantity.intended_qty_ticks = 0;
+    EXPECT_FALSE(build_spot_cancel_query(no_quantity, make_spot_cancel_identity(), 5000).has_value());
+    auto no_price = valid;
+    no_price.intended_price_ticks = 0;
+    EXPECT_FALSE(build_spot_cancel_query(no_price, make_spot_cancel_identity(), 5000).has_value());
+    EXPECT_TRUE(build_spot_cancel_query(valid, make_spot_cancel_identity(), 5000).has_value());
+}
+
+TEST(PercentEncodeAppend, TheUnreservedSetEndsExactlyAtItsBoundaryCharacters) {
+    for (const char keep : std::string_view("09AZaz-._~")) {
+        std::string out;
+        hy::percent_encode_append(std::string_view(&keep, 1), out);
+        EXPECT_EQ(out, std::string(1, keep)) << "'" << keep << "' is unreserved";
+    }
+    const std::pair<char, std::string_view> encoded[] = {
+        {'/', "%2F"}, {':', "%3A"}, {'@', "%40"}, {'[', "%5B"}, {'`', "%60"}, {'{', "%7B"}, {',', "%2C"}, {'"', "%22"},
+    };
+    for (const auto& [ch, expected] : encoded) {
+        std::string out;
+        hy::percent_encode_append(std::string_view(&ch, 1), out);
+        EXPECT_EQ(out, expected) << "'" << ch << "' is next to the unreserved set and is not part of it";
+    }
+}
+
+TEST(ParseOrderQueryResponse, AnExchangeOrderIdOfZeroIsStillAFoundOrder) {
+    const auto expected = make_btcusdt_expectation(kSpotCancelOriginalClientId);
+    const std::string body = make_spot_cancel_response("0.000000", "0.00000000", "NEW", "BTCUSDT", 0, kSpotCancelOriginalClientId,
+                                                       kSpotCancelOriginalClientId);
+    const auto result = parse_order_query_response(body, expected);
+    ASSERT_EQ(result.outcome, QueryOutcome::Found);
+    EXPECT_EQ(result.exchange_order_id, 0);
+    EXPECT_EQ(result.confirmed_state, OrderState::Accepted);
+}
+
+namespace {
+
+constexpr std::string_view kValidSubmitReply =
+    R"({"symbol":"BTCUSDT","orderId":777,"clientOrderId":"submit-coid-001","transactTime":1700000000000,)"
+    R"("price":"50000.12","origQty":"0.100000","executedQty":"0.000000","cummulativeQuoteQty":"0.00000000",)"
+    R"("status":"NEW","side":"BUY","type":"LIMIT","timeInForce":"GTC"})";
+
+// What every reply this function cannot vouch for becomes: exactly this, in every field.
+void expect_untrusted_submit_reply(const SubmitResponse& resp, std::string_view why) {
+    EXPECT_EQ(resp.outcome, SubmitOutcome::NetworkError) << why;
+    EXPECT_EQ(resp.exchange_order_id, 0) << why;
+    EXPECT_EQ(resp.error_code, -1) << why;
+    EXPECT_EQ(resp.exchange_status, OrderState::Ambiguous) << why;
+    EXPECT_EQ(resp.filled_qty_ticks, 0) << why;
+    EXPECT_EQ(resp.avg_fill_price_ticks, 0) << why;
+}
+
+}  // namespace
+
+TEST(ParseSubmitOrderResponse, EveryRefusedReplyIsTheCompleteNetworkErrorShape) {
+    const auto rules = make_btcusdt_rules();
+    const std::string valid(kValidSubmitReply);
+    {
+        const auto resp = parse_submit_order_response(valid, "submit-coid-001", rules, OrderSide::Buy, OrderType::Limit, 5'000'012, 100'000);
+        ASSERT_EQ(resp.outcome, SubmitOutcome::Accepted) << "the reference body is itself acceptable";
+    }
+
+    std::vector<std::pair<std::string, std::string>> cases;
+    for (const char* key : {"symbol", "orderId", "clientOrderId", "transactTime", "price", "origQty", "executedQty", "cummulativeQuoteQty",
+                            "status", "timeInForce", "type", "side"}) {
+        cases.emplace_back(std::string("missing ") + key, replace_once(valid, std::string("\"") + key + "\":", std::string("\"x") + key + "\":"));
+    }
+    cases.emplace_back("not json", "not json");
+    cases.emplace_back("order id zero", replace_once(valid, "\"orderId\":777", "\"orderId\":0"));
+    cases.emplace_back("negative transact time", replace_once(valid, "\"transactTime\":1700000000000", "\"transactTime\":-1"));
+    cases.emplace_back("other client order id", replace_once(valid, "submit-coid-001", "other-coid"));
+    cases.emplace_back("other symbol", replace_once(valid, "BTCUSDT", "ETHUSDT"));
+    cases.emplace_back("other side", replace_once(valid, "\"side\":\"BUY\"", "\"side\":\"SELL\""));
+    cases.emplace_back("other type", replace_once(valid, "\"type\":\"LIMIT\"", "\"type\":\"MARKET\""));
+    cases.emplace_back("other time in force", replace_once(valid, "\"timeInForce\":\"GTC\"", "\"timeInForce\":\"IOC\""));
+    cases.emplace_back("price that is not a number", replace_once(valid, "\"price\":\"50000.12\"", "\"price\":\"abc\""));
+    cases.emplace_back("other price", replace_once(valid, "\"price\":\"50000.12\"", "\"price\":\"50000.13\""));
+    cases.emplace_back("quantity that is not a number", replace_once(valid, "\"origQty\":\"0.100000\"", "\"origQty\":\"abc\""));
+    cases.emplace_back("other quantity", replace_once(valid, "\"origQty\":\"0.100000\"", "\"origQty\":\"0.200000\""));
+    cases.emplace_back("unknown status", replace_once(valid, "\"status\":\"NEW\"", "\"status\":\"BOGUS\""));
+    cases.emplace_back("a known status no new order can have", replace_once(valid, "\"status\":\"NEW\"", "\"status\":\"CANCELED\""));
+    cases.emplace_back("executed quantity that is not a number", replace_once(valid, "\"executedQty\":\"0.000000\"", "\"executedQty\":\"xyz\""));
+    cases.emplace_back("NEW with an execution", replace_once(valid, "\"executedQty\":\"0.000000\"", "\"executedQty\":\"0.050000\""));
+    cases.emplace_back("partial fill with no quote amount that parses",
+                       replace_once(replace_once(replace_once(valid, "\"executedQty\":\"0.000000\"", "\"executedQty\":\"0.050000\""),
+                                                 "\"cummulativeQuoteQty\":\"0.00000000\"", "\"cummulativeQuoteQty\":\"xyz\""),
+                                    "\"status\":\"NEW\"", "\"status\":\"PARTIALLY_FILLED\""));
+    for (const auto& [why, body] : cases) {
+        expect_untrusted_submit_reply(
+            parse_submit_order_response(body, "submit-coid-001", rules, OrderSide::Buy, OrderType::Limit, 5'000'012, 100'000), why);
+    }
+}
+
+TEST(ParseSubmitOrderResponse, AnAveragePriceThatCannotBeRepresentedIsNeverFabricated) {
+    SymbolRules rules = make_btcusdt_rules();
+    rules.price_scale = 8;
+    rules.qty_scale = 6;
+    rules.quote_scale = 2;  // exponent 8 + 6 - 2: the quote amount is scaled up by 10^12 before it is divided
+    const std::string body =
+        R"({"symbol":"BTCUSDT","orderId":777,"clientOrderId":"submit-coid-001","transactTime":1700000000000,)"
+        R"("price":"50000.12000000","origQty":"0.100000","executedQty":"0.050000","cummulativeQuoteQty":"90000000000.00",)"
+        R"("status":"PARTIALLY_FILLED","side":"BUY","type":"LIMIT","timeInForce":"GTC"})";
+    expect_untrusted_submit_reply(
+        parse_submit_order_response(body, "submit-coid-001", rules, OrderSide::Buy, OrderType::Limit, 5'000'012'000'000, 100'000),
+        "overflow in the average price");
+}
+
+TEST(RecordTlsHandshakeFailure, OnlyAnSslLibraryEofCountsAsAnInterruptedConnection) {
+#ifdef SSL_R_UNEXPECTED_EOF_WHILE_READING
+    SSL_CTX* ctx = SSL_CTX_new(TLS_client_method());
+    ASSERT_NE(ctx, nullptr);
+    SSL* ssl = SSL_new(ctx);
+    ASSERT_NE(ssl, nullptr);
+    const auto classify = [&](int library) {
+        const unsigned long packed = ERR_PACK(library, 0, SSL_R_UNEXPECTED_EOF_WHILE_READING);
+        hy::RestReadDiagnostics diagnostics;
+        const boost::system::error_code error(static_cast<int>(packed), boost::asio::error::get_ssl_category());
+        hy::detail::record_tls_handshake_failure(ssl, error, diagnostics);
+        return diagnostics.tls_failure;
+    };
+    EXPECT_EQ(classify(ERR_LIB_SSL), hy::TlsHandshakeFailure::Interrupted);
+    EXPECT_EQ(classify(ERR_LIB_SYS), hy::TlsHandshakeFailure::Other)
+        << "the same reason number from another library is not the TLS peer closing the connection";
+    SSL_free(ssl);
+    SSL_CTX_free(ctx);
+#else
+    GTEST_SKIP() << "this OpenSSL has no SSL_R_UNEXPECTED_EOF_WHILE_READING";
+#endif
+}
+
+TEST_F(BoundCredentialsFixture, SubmitOrderRefusesLocallyBeforeAnythingIsSentAndReportsTheCompleteFailureShape) {
+    hy::test_helpers::TlsResponseAcceptor time_server(
+        fixture_path("test_leaf_cert_testnet_host.pem"),
+        fixture_path("test_leaf_key_testnet_host.pem"), 200,
+        hy::test_helpers::current_server_time_body());
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds());
+    use_fixtures(client);
+    PrivateRestConfig sync_cfg;
+    sync_cfg.port = std::to_string(time_server.port());
+    ASSERT_EQ(client.sync_clock(sync_cfg), PrivateRestError::None);
+
+    hy::test_helpers::TlsResponseAcceptor order_server(
+        fixture_path("test_leaf_cert_testnet_host.pem"),
+        fixture_path("test_leaf_key_testnet_host.pem"), 200, std::string(kValidSubmitReply));
+    PrivateRestConfig cfg;
+    cfg.port = std::to_string(order_server.port());
+
+    const auto rules = make_btcusdt_rules();
+    SymbolRules empty_symbol_with_a_stray_second_byte = rules;
+    empty_symbol_with_a_stray_second_byte.symbol[0] = '\0';
+    empty_symbol_with_a_stray_second_byte.symbol[1] = 'X';
+
+    const auto refused = [&](std::string_view coid, const SymbolRules& r, std::int64_t price, std::int64_t qty, std::string_view why) {
+        const auto before = order_server.requests().size();
+        expect_untrusted_submit_reply(client.submit_order(coid, 1, OrderSide::Buy, OrderType::Limit, price, qty, r, cfg), why);
+        EXPECT_EQ(order_server.requests().size(), before) << why << ": nothing may leave the process";
+    };
+    refused("", rules, 5'000'012, 100'000, "an empty client order id");
+    refused("coid-a", empty_symbol_with_a_stray_second_byte, 5'000'012, 100'000, "an empty symbol");
+    refused("coid-b", rules, 0, 100'000, "a price of zero");
+    refused("coid-c", rules, 5'000'012, 0, "a quantity of zero");
+    refused("coid-d", rules, -1, 100'000, "a negative price");
+    refused("coid-e", rules, 5'000'012, -1, "a negative quantity");
+    SymbolRules price_scale_out_of_range = rules;
+    price_scale_out_of_range.price_scale = 19;
+    refused("coid-i", price_scale_out_of_range, 5'000'012, 100'000, "a price that cannot be written at its scale");
+    SymbolRules qty_scale_out_of_range = rules;
+    qty_scale_out_of_range.qty_scale = 19;
+    refused("coid-j", qty_scale_out_of_range, 5'000'012, 100'000, "a quantity that cannot be written at its scale");
+    refused(std::string(3000, 'c'), rules, 5'000'012, 100'000, "a client order id that does not fit the canonical query");
+
+    // The smallest price and quantity are real orders: they are sent.
+    (void)client.submit_order("coid-f", 1, OrderSide::Buy, OrderType::Limit, 1, 100'000, rules, cfg);
+    EXPECT_EQ(order_server.requests().size(), 1u);
+    (void)client.submit_order("coid-g", 1, OrderSide::Buy, OrderType::Limit, 5'000'012, 1, rules, cfg);
+    EXPECT_EQ(order_server.requests().size(), 2u);
+
+    // A one-digit recvWindow is still a recvWindow.
+    PrivateRestConfig narrow = cfg;
+    narrow.recv_window_ms = 5;
+    (void)client.submit_order("coid-h", 1, OrderSide::Buy, OrderType::Limit, 5'000'012, 100'000, rules, narrow);
+    ASSERT_EQ(order_server.requests().size(), 3u);
+    EXPECT_NE(order_server.requests()[2].target.find("recvWindow=5&"), std::string::npos);
+}
+
+TEST_F(BoundCredentialsFixture, SubmitOrderWithoutAFreshClockReportsTheCompleteFailureShape) {
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds());
+    expect_untrusted_submit_reply(client.submit_order("coid-no-clock", 1, OrderSide::Buy, OrderType::Limit, 5'000'012, 100'000, make_btcusdt_rules()),
+                                  "no clock sync");
+}
+
+// --- the guards in front of a recovered cancel: each one must stop the call before anything is sent ----------------------------------------
+
+namespace {
+
+struct RecoveredCancelAttempt {
+    hy::DurableSpotCancelResult result;
+    std::vector<hy::test_helpers::TlsRoutingAcceptor::Request> requests;
+};
+
+}  // namespace
+
+class DurableCancelGuardsTest : public DurableCancelFixture {
+protected:
+    struct Seed {
+        bool bind{true};
+        StoreEnvironment environment{StoreEnvironment::Testnet};
+        ExecutionMode mode{ExecutionMode::Live};
+        bool conflicting_exchange_ids{false};  // a later event of the order names another exchange order id
+        bool stop_at_submitting{false};  // the order is still Submitting: known to the log, not a working order
+        std::uint64_t max_frames{kMaxDurableLogBytes / kOrderEventFrameSize};
+    };
+
+    void seed(const Seed& s) {
+        DurableAuditSink sink(audit_path_, *key_ring_, 1, kMaxIntentOrphans, AuditSinkOpenMode::Trading, NeverSentWrites::Disabled,
+                              s.max_frames);
+        ASSERT_TRUE(sink.is_open());
+        if (s.bind) {
+            ASSERT_EQ(ensure_store_binding(sink, audit_path_, *key_ring_, s.environment, kDurableCancelAccountUid, 1000),
+                      EnsureBindingStatus::BoundNew);
+        }
+        auto record = make_durable_cancel_intent();
+        record.mode = s.mode;
+        ASSERT_TRUE(sink.append_durable(record, 1000).acked());
+        record.timestamp_ms = 1001;
+        record.event_type = AuditEventType::OrderSubmitPrepared;
+        record.resulting_state = OrderState::Submitting;
+        ASSERT_TRUE(sink.append_durable(record, 1001).acked());
+        if (s.stop_at_submitting) return;
+        record.timestamp_ms = 1002;
+        record.exchange_order_id = kSpotCancelExchangeOrderId;
+        record.event_type = AuditEventType::OrderAccepted;
+        record.resulting_state = OrderState::Accepted;
+        ASSERT_TRUE(sink.append_durable(record, 1002).acked());
+        if (s.conflicting_exchange_ids) {
+            record.timestamp_ms = 1003;
+            record.event_type = AuditEventType::OrderPartialFill;
+            record.resulting_state = OrderState::PartialFill;
+            record.exchange_order_id = kSpotCancelExchangeOrderId + 1;
+            record.filled_qty_ticks = 10'000;
+            record.avg_fill_price_ticks = 5'000'012;
+            ASSERT_TRUE(sink.append_durable(record, 1003).acked());
+        }
+    }
+
+    RecoveredCancelAttempt attempt(std::string_view coid, std::int64_t now_ms,
+                                   std::uint64_t max_frames = kMaxDurableLogBytes / kOrderEventFrameSize,
+                                   std::string account_body = durable_cancel_account_body()) {
+        RecoveredCancelAttempt out;
+        hy::SpotRateLimitTracker limiter;
+        EXPECT_TRUE(limiter.configure(1000, 0, 1000, 0, 1000, 0));
+        Server server(fixture_path("test_leaf_cert_testnet_host.pem"), fixture_path("test_leaf_key_testnet_host.pem"),
+                      [account_body](const auto& request) {
+                          if (request.method == "GET" && request.target.starts_with("/api/v3/account?")) {
+                              return Server::Reply::answer(200, account_body);
+                          }
+                          if (request.target.starts_with("/api/v3/order?")) {
+                              if (request.method == "GET") return Server::Reply::answer(200, working_order_body());
+                              if (request.method == "DELETE") return Server::Reply::answer(200, make_spot_cancel_response());
+                          }
+                          return Server::Reply::answer(404, "{}");
+                      });
+        BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), &limiter);
+        use_fixtures(client);
+        hy::BinancePrivateRestClientTestHooks::publish_fresh_clock(client);
+        EXPECT_TRUE(client.set_account_scope(scope_of({"BTC", "USDT"})));
+        PrivateRestConfig cfg;
+        cfg.port = std::to_string(server.port());
+        DurableAuditSink sink(audit_path_, *key_ring_, 1, kMaxIntentOrphans, AuditSinkOpenMode::Trading, NeverSentWrites::Disabled,
+                              max_frames);
+        EXPECT_EQ(sink.recovery_status(), RecoveryScanStatus::Recovered);
+        out.result = client.cancel_recovered_testnet_order(sink, coid, make_spot_cancel_identity().cancel_client_order_id,
+                                                           make_btcusdt_rules(), now_ms, cfg);
+        out.requests = server.requests();
+        return out;
+    }
+
+    static std::size_t count_method(const RecoveredCancelAttempt& a, std::string_view method) {
+        std::size_t n = 0;
+        for (const auto& r : a.requests) {
+            if (r.method == method) ++n;
+        }
+        return n;
+    }
+
+    // The same call through the owner-authorized entry, with `mutate` applied to an otherwise valid request.
+    template <typename Mutate>
+    RecoveredCancelAttempt authorized_attempt(Mutate mutate) {
+        RecoveredCancelAttempt out;
+        OwnerCancelSigningFixture signer;
+        hy::SpotRateLimitTracker limiter;
+        EXPECT_TRUE(limiter.configure(1000, 0, 1000, 0, 1000, 0));
+        const auto server = make_server(200);
+        BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), &limiter);
+        use_fixtures(client);
+        hy::BinancePrivateRestClientTestHooks::publish_fresh_clock(client);
+        EXPECT_TRUE(client.set_account_scope(scope_of({"BTC", "USDT"})));
+        PrivateRestConfig cfg;
+        cfg.port = std::to_string(server->port());
+
+        DurableAuditSink sink(audit_path_, *key_ring_, 1);
+        EXPECT_EQ(sink.recovery_status(), RecoveryScanStatus::Recovered);
+        const auto now_ms = fetch_clock_pair().system_ms();
+        const auto authority = install_owner_cancel_grant(sink, signer, 41, now_ms + 60'000, client.clock_publisher());
+        EXPECT_NE(authority, nullptr);
+        if (!authority) return out;
+
+        AutomaticCancelRequest request{};
+        request.handle = InFlightHandle{0, 1};
+        request.client_order_id = make_btcusdt_expectation(kSpotCancelOriginalClientId).client_order_id;
+        request.exchange_order_id = kSpotCancelExchangeOrderId;
+        request.symbol_id = sink.recovered_checkpoints().front().symbol_id;
+        request.approval_serial = 1;
+        request.subject = authority->subject();
+        std::memcpy(request.symbol, "BTCUSDT", 7);
+        KillSwitch kill;
+        kill.trigger();
+        request.kill_revision = kill.revision();
+        request.approval_not_after_ms = now_ms + 60'000;
+        mutate(request);
+        out.result = client.cancel_authorized_recovered_order(sink, request, *authority, kill,
+                                                              make_spot_cancel_identity().cancel_client_order_id, make_btcusdt_rules(),
+                                                              now_ms, cfg);
+        out.requests = server->requests();
+        return out;
+    }
+};
+
+TEST_F(DurableCancelGuardsTest, ANonPositiveClockStopsTheCallButTheSmallestPositiveOneDoesNot) {
+    seed({});
+    const auto none = attempt(kSpotCancelOriginalClientId, 0);
+    EXPECT_TRUE(none.requests.empty());
+    EXPECT_FALSE(none.result.prepared.acked());
+    const auto one = attempt(kSpotCancelOriginalClientId, 1);
+    EXPECT_GE(one.requests.size(), 2u) << "now_ms == 1 is a valid time: the account and the order are read";
+}
+
+TEST_F(DurableCancelGuardsTest, AStoreWithNoBindingNeverReachesTheExchange) {
+    seed({.bind = false});
+    const auto a = attempt(kSpotCancelOriginalClientId, 2000);
+    EXPECT_TRUE(a.requests.empty());
+    EXPECT_FALSE(a.result.prepared.acked());
+}
+
+TEST_F(DurableCancelGuardsTest, AStoreBoundToAnotherEnvironmentNeverReachesTheExchange) {
+    seed({.environment = StoreEnvironment::Production});
+    const auto a = attempt(kSpotCancelOriginalClientId, 2000);
+    EXPECT_TRUE(a.requests.empty());
+    EXPECT_FALSE(a.result.prepared.acked());
+}
+
+TEST_F(DurableCancelGuardsTest, AnOrderThatIsNotAWorkingLiveOrderOfTheLogNeverReachesTheExchange) {
+    seed({});
+    const auto unknown = attempt("no-such-order", 2000);
+    EXPECT_TRUE(unknown.requests.empty());
+    EXPECT_FALSE(unknown.result.prepared.acked());
+}
+
+TEST_F(DurableCancelGuardsTest, AnOrderWhoseExchangeIdIsInConflictNeverReachesTheExchange) {
+    seed({.conflicting_exchange_ids = true});
+    const auto a = attempt(kSpotCancelOriginalClientId, 2000);
+    EXPECT_TRUE(a.requests.empty());
+    EXPECT_FALSE(a.result.prepared.acked());
+}
+
+TEST_F(DurableCancelGuardsTest, ADryRunOrderNeverReachesTheExchange) {
+    seed({.mode = ExecutionMode::DryRun});
+    const auto a = attempt(kSpotCancelOriginalClientId, 2000);
+    EXPECT_TRUE(a.requests.empty());
+    EXPECT_FALSE(a.result.prepared.acked());
+}
+
+TEST_F(DurableCancelGuardsTest, AnOrderThatIsNotYetWorkingNeverReachesTheExchange) {
+    seed({.stop_at_submitting = true});
+    const auto a = attempt(kSpotCancelOriginalClientId, 2000);
+    EXPECT_TRUE(a.requests.empty());
+    EXPECT_FALSE(a.result.prepared.acked());
+}
+
+TEST_F(DurableCancelGuardsTest, AnAccountThatCannotTradeStopsTheCancelAfterTheAccountRead) {
+    seed({});
+    const auto a = attempt(kSpotCancelOriginalClientId, 2000, kMaxDurableLogBytes / kOrderEventFrameSize,
+                           replace_once(durable_cancel_account_body(), "\"canTrade\":true", "\"canTrade\":false"));
+    EXPECT_EQ(a.requests.size(), 1u) << "only the account was read";
+    EXPECT_FALSE(a.result.prepared.acked());
+    EXPECT_EQ(count_method(a, "DELETE"), 0u);
+}
+
+TEST_F(DurableCancelGuardsTest, AnAccountOfAnotherUidStopsTheCancelAfterTheAccountRead) {
+    seed({});
+    const auto a = attempt(kSpotCancelOriginalClientId, 2000, kMaxDurableLogBytes / kOrderEventFrameSize,
+                           replace_once(durable_cancel_account_body(), std::to_string(kDurableCancelAccountUid), "1234567"));
+    EXPECT_EQ(a.requests.size(), 1u);
+    EXPECT_FALSE(a.result.prepared.acked());
+    EXPECT_EQ(count_method(a, "DELETE"), 0u);
+}
+
+TEST_F(DurableCancelGuardsTest, APreparationThatIsNotDurableSendsNoDelete) {
+    seed({.max_frames = 3});
+    const auto a = attempt(kSpotCancelOriginalClientId, 2000, 3);
+    EXPECT_FALSE(a.result.prepared.acked()) << "the bounded log has no room for the preparation";
+    EXPECT_EQ(count_method(a, "DELETE"), 0u) << "a cancel that could not be made durable first is never sent";
+}
+
+TEST_F(DurableCancelGuardsTest, AnOwnerAuthorizedRequestWithAnInvalidHandleIsRefusedBeforeAnything) {
+    seed({});
+    const auto a = authorized_attempt([](AutomaticCancelRequest& r) { r.handle = InFlightHandle{hy::kMaxInFlight, 1}; });
+    EXPECT_EQ(a.result.exchange.error, PrivateRestError::InvalidConfig);
+    EXPECT_FALSE(a.result.prepared.acked());
+    EXPECT_TRUE(a.requests.empty());
+}
+
+TEST_F(DurableCancelGuardsTest, AnOwnerAuthorizedRequestWithGenerationZeroIsRefusedBeforeAnything) {
+    seed({});
+    const auto a = authorized_attempt([](AutomaticCancelRequest& r) { r.handle = InFlightHandle{0, 0}; });
+    EXPECT_EQ(a.result.exchange.error, PrivateRestError::InvalidConfig);
+    EXPECT_FALSE(a.result.prepared.acked());
+    EXPECT_TRUE(a.requests.empty());
+}
+
+TEST_F(DurableCancelGuardsTest, AnOwnerAuthorizedRequestWithAnUnterminatedClientOrderIdIsRefusedBeforeAnything) {
+    seed({});
+    const auto a = authorized_attempt([](AutomaticCancelRequest& r) { r.client_order_id.id[hy::kClientOrderIdLen] = 'x'; });
+    EXPECT_EQ(a.result.exchange.error, PrivateRestError::InvalidConfig);
+    EXPECT_FALSE(a.result.prepared.acked());
+    EXPECT_TRUE(a.requests.empty());
 }

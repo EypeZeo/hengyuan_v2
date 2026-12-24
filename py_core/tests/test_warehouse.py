@@ -753,3 +753,84 @@ def test_symbol_pattern_matches_binance_public_rest_private_constant() -> None:
     from py_core.market_data.binance_public_rest import _SYMBOL_PATTERN
 
     assert wh.SYMBOL_PATTERN.pattern == _SYMBOL_PATTERN.pattern
+
+
+# ---------------------------------------------------------------------------
+# identical vs conflicting duplicates (roadmap gap 1): the count makes a rewritten bar visible, never applies it
+# ---------------------------------------------------------------------------
+
+
+def _rec_with_close(dt: datetime, close: str) -> NormalizedOhlcvRecord:
+    base = _rec(dt, 100.0)
+    return NormalizedOhlcvRecord(
+        market=base.market, symbol=base.symbol, timeframe=base.timeframe, event_time_utc=base.event_time_utc,
+        open_price=base.open_price, high_price=base.high_price, low_price=base.low_price,
+        close_price=Decimal(close), volume=base.volume,
+    )
+
+
+def test_identical_rewrite_reports_zero_conflicting(tmp_path: Path) -> None:
+    records = [_rec(datetime(2024, 1, i, tzinfo=UTC), 100.0 + i) for i in range(1, 4)]
+    wh.write_records(tmp_path, records)
+    report = wh.write_records(tmp_path, records)
+    assert report.rows_skipped_duplicate == 3
+    assert report.rows_conflicting_duplicate == 0
+
+
+def test_first_write_reports_zero_conflicting(tmp_path: Path) -> None:
+    report = wh.write_records(tmp_path, [_rec(datetime(2024, 1, 1, tzinfo=UTC), 100.0)])
+    assert report.rows_conflicting_duplicate == 0
+
+
+@pytest.mark.parametrize("column", ["open", "high", "low", "close", "volume"])
+def test_each_ohlcv_field_difference_counts_as_conflicting(tmp_path: Path, column: str) -> None:
+    ts = datetime(2024, 1, 1, tzinfo=UTC)
+    old = _rec(ts, 100.0)
+    fields = {
+        "open": old.open_price, "high": old.high_price, "low": old.low_price,
+        "close": old.close_price, "volume": old.volume,
+    }
+    fields[column] = fields[column] + Decimal("0.01")
+    changed = NormalizedOhlcvRecord(
+        market=old.market, symbol=old.symbol, timeframe=old.timeframe, event_time_utc=ts,
+        open_price=fields["open"], high_price=fields["high"], low_price=fields["low"],
+        close_price=fields["close"], volume=fields["volume"],
+    )
+    wh.write_records(tmp_path, [old])
+    report = wh.write_records(tmp_path, [changed])
+    assert (report.rows_written, report.rows_skipped_duplicate, report.rows_conflicting_duplicate) == (0, 1, 1)
+
+
+def test_conflicting_count_leaves_stored_row_and_file_untouched(tmp_path: Path) -> None:
+    ts = datetime(2024, 1, 1, tzinfo=UTC)
+    wh.write_records(tmp_path, [_rec_with_close(ts, "100.1")])
+    partition = wh.partition_path(tmp_path, _CRYPTO, _BTC, _1D, 2024, 1)
+    before = partition.read_bytes()
+    with mock.patch.object(wh, "_publish_partition_file") as mock_publish:
+        report = wh.write_records(tmp_path, [_rec_with_close(ts, "100.9")])
+    mock_publish.assert_not_called()
+    assert report.rows_conflicting_duplicate == 1
+    assert report.partitions_touched == ()
+    assert partition.read_bytes() == before
+
+
+def test_mixed_batch_counts_new_identical_and_conflicting_separately(tmp_path: Path) -> None:
+    day = lambda d: datetime(2024, 1, d, tzinfo=UTC)
+    wh.write_records(tmp_path, [_rec_with_close(day(1), "100"), _rec_with_close(day(2), "100")])
+    report = wh.write_records(
+        tmp_path,
+        [_rec_with_close(day(1), "100"), _rec_with_close(day(2), "100.5"), _rec_with_close(day(3), "100")],
+    )
+    assert report.rows_written == 1
+    assert report.rows_skipped_duplicate == 2
+    assert report.rows_conflicting_duplicate == 1
+    df = wh.read_range(tmp_path, _CRYPTO, _BTC, _1D, day(1), day(4))
+    assert df["close"].tolist() == [100.0, 100.0, 100.0]
+
+
+def test_conflicting_count_aggregates_across_partitions(tmp_path: Path) -> None:
+    jan, feb = datetime(2024, 1, 31, tzinfo=UTC), datetime(2024, 2, 1, tzinfo=UTC)
+    wh.write_records(tmp_path, [_rec_with_close(jan, "100"), _rec_with_close(feb, "100")])
+    report = wh.write_records(tmp_path, [_rec_with_close(jan, "100.5"), _rec_with_close(feb, "100.7")])
+    assert report.rows_skipped_duplicate == 2
+    assert report.rows_conflicting_duplicate == 2

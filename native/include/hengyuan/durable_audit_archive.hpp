@@ -87,7 +87,7 @@ inline ExportFileResult publish_audit_archive(const std::string& log_path, const
         if (result.status != ExportStatus::Ok) return result;
 
         AuditExportInput input;
-        result.status = read_audit_export_input(log_path, input);
+        result.status = read_audit_export_input(log_path, ring, input);
         if (result.status != ExportStatus::Ok) return result;
         const ExportOptions opts{.require_complete_source = true};
         result.verification = verify_audit_log(input.log, ring, input.anchor_present, input.anchor,

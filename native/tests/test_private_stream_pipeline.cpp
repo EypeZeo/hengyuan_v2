@@ -12,7 +12,9 @@
 //     rules lookup fails closed (the state machine degrades);
 //   * the wiring: the context the pipeline makes carries every field the private stream needs, and they are the objects the pipeline itself drains with.
 #include <gtest/gtest.h>
+#include "reconcile_test_clock.hpp"
 
+#include <hengyuan/durable_kill_switch.hpp>
 #include <hengyuan/preflight_probe.hpp>
 #include <hengyuan/private_stream_pipeline.hpp>
 
@@ -20,8 +22,10 @@
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <system_error>
 #include <vector>
@@ -152,6 +156,22 @@ AuditRecord make_submitted(const char* coid, std::int64_t price, std::int64_t qt
     return rec;
 }
 
+AuditRecord make_accepted(const char* coid, std::int64_t price, std::int64_t qty, std::uint32_t symbol_id, std::int64_t exchange_order_id,
+                          ExecutionMode mode = ExecutionMode::Live) {
+    AuditRecord rec{};
+    rec.timestamp_ms = 1002;
+    rec.event_type = AuditEventType::OrderAccepted;
+    rec.mode = mode;
+    rec.symbol_id = symbol_id;
+    rec.set_client_order_id(coid);
+    rec.exchange_order_id = exchange_order_id;
+    rec.price_ticks = price;
+    rec.qty_ticks = qty;
+    rec.resulting_state = OrderState::Accepted;
+    rec.side = OrderSide::Buy;
+    return rec;
+}
+
 std::vector<std::byte> bytes_of(const char* text) {
     std::vector<std::byte> k;
     for (const char* p = text; *p != '\0'; ++p) k.push_back(static_cast<std::byte>(*p));
@@ -172,6 +192,32 @@ void publish_fresh_clock(ClockOffsetPublisher& pub) {
     ASSERT_TRUE(pub.publish(s));
 }
 
+struct AutomaticCancelApprovalSource {
+    std::optional<CancelApproval> current;
+    static std::optional<CancelApproval> read(void* user_data, std::string_view) noexcept {
+        return static_cast<AutomaticCancelApprovalSource*>(user_data)->current;
+    }
+
+    [[nodiscard]] CancelApprovalPort port() noexcept { return CancelApprovalPort{&read, this}; }
+};
+
+struct OperatorResetApprovalSource {
+    std::optional<OperatorResetApproval> approval;
+    std::array<unsigned char, 3> accepted_signature{0x41, 0x52, 0x37};
+
+    static std::optional<OperatorResetApproval> verify(void* user_data, std::span<const unsigned char> signature) noexcept {
+        auto* source = static_cast<OperatorResetApprovalSource*>(user_data);
+        if (!source->approval || signature.size() != source->accepted_signature.size()) return std::nullopt;
+        for (std::size_t i = 0; i < signature.size(); ++i) {
+            if (signature[i] != source->accepted_signature[i]) return std::nullopt;
+        }
+        return source->approval;
+    }
+
+    [[nodiscard]] OperatorResetApprovalPort port() noexcept { return OperatorResetApprovalPort{&verify, this}; }
+    [[nodiscard]] std::span<const unsigned char> signature() const noexcept { return accepted_signature; }
+};
+
 }  // namespace
 
 class PipelineTest : public ::testing::Test {
@@ -185,6 +231,7 @@ protected:
 
     // The process-owned parts. The sink is declared before the pipeline so the pipeline is destroyed first.
     std::unique_ptr<DurableAuditSink> sink_;
+    std::unique_ptr<DurableKillSwitchStore> kill_store_;
     AuditRingSink audit_;
     KillSwitch kill_;
     PositionTruth truth_;
@@ -195,6 +242,8 @@ protected:
     SpotRateLimitTracker limiter_;
     FakeAccount account_;
     FakeExchange exchange_;
+    AutomaticCancelApprovalSource approvals_;
+    OperatorResetApprovalSource reset_approvals_;
     std::vector<std::shared_ptr<FakeSession>> sessions_;
     std::unique_ptr<Pipeline> pipe_;
 
@@ -221,12 +270,13 @@ protected:
 
     void TearDown() override {
         pipe_.reset();
+        kill_store_.reset();
         sink_.reset();
         std::error_code ec;
         for (const std::string& base : used_paths_) {
             for (const char* suffix : {"", ".lock", ".tip", ".tip.tmp", ".keyrotations", ".keyrotations.lock", ".keyrotations.tip", ".keyrotations.tip.tmp",
                                        ".storeid", ".storeid.lock", ".storeid.tip", ".storeid.tip.tmp", ".binding", ".binding.lock", ".binding.tip",
-                                       ".binding.tip.tmp"}) {
+                                       ".binding.tip.tmp", ".kill-switch", ".kill-switch.lock", ".kill-switch.tip", ".kill-switch.tip.tmp"}) {
                 std::filesystem::remove(base + suffix, ec);
             }
         }
@@ -242,6 +292,17 @@ protected:
         sink_ = std::make_unique<DurableAuditSink>(path_, *ring_, kKeyId, max_intent_orphans, AuditSinkOpenMode::Trading);
     }
 
+    [[nodiscard]] DurableKillSwitchConfig persistent_kill_config(bool allow_normal_start = false) const {
+        return DurableKillSwitchConfig{path_, StoreEnvironment::Testnet, kUid, sink_->store_uuid_lo(), sink_->store_uuid_hi(), kKeyId,
+                                       allow_normal_start};
+    }
+
+    void attach_persistent_kill(bool allow_normal_start = false) {
+        ASSERT_NE(sink_, nullptr);
+        kill_store_ = std::make_unique<DurableKillSwitchStore>(persistent_kill_config(allow_normal_start), *ring_);
+        ASSERT_TRUE(kill_store_->recover(kill_));
+    }
+
     // An order that was submitted and never answered: the log's last frame is Submitting, which a restart recovers as Ambiguous.
     void leave_an_unanswered_order(const char* coid) {
         {
@@ -251,7 +312,8 @@ protected:
         }  // "crash"
     }
 
-    void build(PipelineRulesLookup rules = PipelineRulesLookup{&rules_for_test, nullptr}, const ClockOffsetPublisher* clock = nullptr) {
+    void build(PipelineRulesLookup rules = PipelineRulesLookup{&rules_for_test, nullptr}, const ClockOffsetPublisher* clock = nullptr,
+               AutoCancelConfig automatic_cancel = {}, OperatorResetApprovalPort operator_reset = {}) {
         ASSERT_NE(sink_, nullptr);
         PipelineParts parts{*sink_, path_, *ring_, make_durable_order_audit_port(*sink_), audit_, kill_, truth_, in_flight_, fill_, user_events_,
                             clock != nullptr ? *clock : clock_};
@@ -263,6 +325,8 @@ protected:
         config.exposure_limits.freshness_max_age_ms = 30'000;
         config.exposure_limits.single_order_notional_cap = 777'000;  // a value nobody else sets: the context must carry the configured limits
         config.reconcile_deadline_ms = 60'000;
+        config.automatic_cancel = automatic_cancel;
+        config.operator_reset = operator_reset;
         pipe_ = std::make_unique<Pipeline>(parts, config, [this](std::uint64_t) {
             auto s = std::make_shared<FakeSession>();
             sessions_.push_back(s);
@@ -270,11 +334,31 @@ protected:
         });
     }
 
+    [[nodiscard]] AutoCancelConfig automatic_cancel_config(StoreEnvironment environment = StoreEnvironment::Testnet) {
+        CancelApproval approval{};
+        approval.subject = CancelSubject{environment, kUid, sink_->store_uuid_lo(), sink_->store_uuid_hi(), 42};
+        std::snprintf(approval.symbol, sizeof(approval.symbol), "BTCUSDT");
+        approval.serial = 7;
+        approval.not_after_ms = std::numeric_limits<std::int64_t>::max();
+        approvals_.current = approval;
+        return AutoCancelConfig{42, approvals_.port()};
+    }
+
+    InFlightHandle add_live_order(const char* coid, std::int64_t exchange_order_id = 777) {
+        const InFlightHandle handle = in_flight_.register_submit_handle(coid);
+        EXPECT_TRUE(handle.valid());
+        if (!handle.valid()) return {};
+        EXPECT_TRUE(fill_.track(coid, 1, OrderSide::Buy, 2, 2, 4, 100, "BTCUSDT"));
+        if (fill_.find(coid) == nullptr) return {};
+        fill_.durable_acked(coid, OrderState::Accepted, 0, exchange_order_id);
+        return handle;
+    }
+
     // One cycle of both halves at the test clock, hot first (the order of today's single-loop harnesses is: drain, ..., poll_once, drain, supervisor.poll).
     void cycle(std::int64_t advance_ms = 10) {
         g_now += advance_ms;
         pipe_->hot_tick(g_now);
-        pipe_->reconcile_tick(g_now);
+        pipe_->reconcile_tick(hy::test::reconcile_at_ms(g_now));
     }
 
     void connect() {
@@ -288,6 +372,18 @@ protected:
             cycle();
             if (!sessions_.empty() && !sessions_.back()->connected) sessions_.back()->connected = true;
             if (pipe_->readiness().authorize(g_now).ready()) return true;
+        }
+        return false;
+    }
+
+    bool run_until_recovery_ready(int max_cycles = 30) {
+        for (int i = 0; i < max_cycles; ++i) {
+            cycle();
+            if (!sessions_.empty() && !sessions_.back()->connected) sessions_.back()->connected = true;
+            if (pipe_->recovery().state() == RunState::Ready && !sessions_.empty() && sessions_.back()->connected &&
+                pipe_->readiness().barrier().state() == BarrierState::Reconciled) {
+                return true;
+            }
         }
         return false;
     }
@@ -317,7 +413,7 @@ TEST_F(PipelineTest, FromNothingToATokenStepByStep) {
     EXPECT_EQ(pipe_->sweep_pump().stats().requests_sent, 1U);
     EXPECT_FALSE(pipe_->holder().has_snapshot());
 
-    pipe_->reconcile_tick(g_now += 10);  // the periodic fetch, the sweep request, no orders to ask about: the account step, then the marker
+    pipe_->reconcile_tick(hy::test::reconcile_at_ms(g_now += 10));  // the periodic fetch, the sweep request, no orders to ask about: the account step, then the marker
     EXPECT_EQ(pipe_->sweep_job().stats().sweeps_started, 1U);
     EXPECT_EQ(pipe_->sweep_job().stats().account_steps, 1U);
     EXPECT_EQ(pipe_->sweep_job().stats().sweeps_completed, 1U);
@@ -451,9 +547,101 @@ TEST_F(PipelineTest, AStaleAccountTakesTheProcessOutOfReadinessAgain) {
     EXPECT_FALSE(stale.ready());
     EXPECT_EQ(stale.reason, NotReadyReason::StartupNotReady);
     // The reconcile half comes back: a periodic fetch and the account is fresh again.
-    pipe_->reconcile_tick(g_now);
+    pipe_->reconcile_tick(hy::test::reconcile_at_ms(g_now));
     pipe_->hot_tick(g_now);
     EXPECT_TRUE(pipe_->readiness().authorize(g_now).ready());
+}
+
+TEST_F(PipelineTest, OperatorResetWaitsForRecoverySweepAndDurablyOpensTheExactLatestTarget) {
+    open_sink();
+    attach_persistent_kill();
+    build(PipelineRulesLookup{&rules_for_test, nullptr}, nullptr, {}, reset_approvals_.port());
+    pipe_->set_exchange_info_loaded(true);
+    ASSERT_EQ(pipe_->bind_store(StoreEnvironment::Testnet, kUid, kBoundAt), EnsureBindingStatus::BoundNew);
+    ASSERT_EQ(kill_.state(), KillState::Latched);
+    ASSERT_FALSE(kill_.can_open());
+
+    EXPECT_FALSE(pipe_->operator_reset_target());
+    EXPECT_EQ(pipe_->apply_operator_reset(reset_approvals_.signature()), OperatorResetResult::InvalidSignature);
+
+    pipe_->hot_tick(g_now += 10);
+    ASSERT_EQ(sessions_.size(), 1U);
+    EXPECT_FALSE(pipe_->operator_reset_target()) << "the private stream has not connected";
+    sessions_[0]->connected = true;
+    pipe_->hot_tick(g_now += 10);
+    EXPECT_EQ(pipe_->readiness().barrier().state(), BarrierState::Sweeping);
+    EXPECT_FALSE(pipe_->operator_reset_target()) << "the private-stream sweep is still outstanding";
+
+    {
+        DurableKillSwitchStore competing(persistent_kill_config(), *ring_);
+        KillSwitch competing_kill;
+        EXPECT_FALSE(competing.recover(competing_kill)) << "the startup owner keeps the sidecar lock through the sweep";
+    }
+
+    ASSERT_TRUE(run_until_recovery_ready(60));
+    ASSERT_EQ(pipe_->readiness().barrier().state(), BarrierState::Reconciled);
+    const auto target = pipe_->operator_reset_target();
+    ASSERT_TRUE(target.has_value());
+    reset_approvals_.approval = OperatorResetApproval{*target, std::numeric_limits<std::int64_t>::max()};
+
+    EXPECT_EQ(pipe_->apply_operator_reset(reset_approvals_.signature()), OperatorResetResult::Applied);
+    EXPECT_EQ(kill_.state(), KillState::Normal);
+    EXPECT_TRUE(kill_.can_open());
+    EXPECT_EQ(kill_.persistence_health(), KillPersistenceHealth::Ready);
+    EXPECT_EQ(kill_store_->status(), KillPersistenceHealth::Ready);
+    EXPECT_TRUE(pipe_->readiness().authorize(g_now).ready());
+}
+
+TEST_F(PipelineTest, OperatorResetRejectsInvalidScopeStaleRevisionAndExpiredApproval) {
+    open_sink();
+    attach_persistent_kill();
+    build(PipelineRulesLookup{&rules_for_test, nullptr}, nullptr, {}, reset_approvals_.port());
+    pipe_->set_exchange_info_loaded(true);
+    ASSERT_EQ(pipe_->bind_store(StoreEnvironment::Testnet, kUid, kBoundAt), EnsureBindingStatus::BoundNew);
+    ASSERT_TRUE(run_until_recovery_ready(60));
+
+    const auto initial = pipe_->operator_reset_target();
+    ASSERT_TRUE(initial.has_value());
+    reset_approvals_.approval = OperatorResetApproval{*initial, std::numeric_limits<std::int64_t>::max()};
+    EXPECT_EQ(pipe_->apply_operator_reset(std::span<const unsigned char>{}), OperatorResetResult::InvalidSignature);
+
+    auto wrong_scope = *initial;
+    wrong_scope.scope.environment = StoreEnvironment::Production;
+    reset_approvals_.approval = OperatorResetApproval{wrong_scope, std::numeric_limits<std::int64_t>::max()};
+    EXPECT_EQ(pipe_->apply_operator_reset(reset_approvals_.signature()), OperatorResetResult::WrongStore);
+
+    kill_.latch();
+    EXPECT_EQ(kill_.state(), KillState::Latched);
+    EXPECT_GT(kill_.revision(), initial->revision);
+    reset_approvals_.approval = OperatorResetApproval{*initial, std::numeric_limits<std::int64_t>::max()};
+    EXPECT_EQ(pipe_->apply_operator_reset(reset_approvals_.signature()), OperatorResetResult::StateChanged);
+
+    const auto latest = pipe_->operator_reset_target();
+    ASSERT_TRUE(latest.has_value());
+    reset_approvals_.approval = OperatorResetApproval{*latest, 0};
+    EXPECT_EQ(pipe_->apply_operator_reset(reset_approvals_.signature()), OperatorResetResult::Expired);
+    EXPECT_EQ(kill_.state(), KillState::Latched);
+}
+
+TEST_F(PipelineTest, OperatorResetRemainsLatchedWhenFeedReadinessIsLost) {
+    open_sink();
+    attach_persistent_kill();
+    build(PipelineRulesLookup{&rules_for_test, nullptr}, nullptr, {}, reset_approvals_.port());
+    pipe_->set_exchange_info_loaded(true);
+    ASSERT_EQ(pipe_->bind_store(StoreEnvironment::Testnet, kUid, kBoundAt), EnsureBindingStatus::BoundNew);
+    ASSERT_TRUE(run_until_recovery_ready(60));
+
+    const auto target = pipe_->operator_reset_target();
+    ASSERT_TRUE(target.has_value());
+    reset_approvals_.approval = OperatorResetApproval{*target, std::numeric_limits<std::int64_t>::max()};
+    ASSERT_FALSE(sessions_.empty());
+    sessions_.back()->connected = false;
+    pipe_->hot_tick(g_now += 10);
+    EXPECT_EQ(pipe_->readiness().barrier().state(), BarrierState::Down);
+    EXPECT_FALSE(pipe_->operator_reset_target());
+    EXPECT_EQ(pipe_->apply_operator_reset(reset_approvals_.signature()), OperatorResetResult::NotReady);
+    EXPECT_EQ(kill_.state(), KillState::Latched);
+    EXPECT_EQ(kill_.revision(), target->revision);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------
@@ -598,6 +786,151 @@ TEST_F(PipelineTest, ASinkThatIsNotOpenDegradesTheStateMachine) {
     EXPECT_EQ(pipe_->recovery().degraded_reason(), DegradedReason::SinkNotOpen);
 }
 
+// -----------------------------------------------------------------------------
+// automatic cancellation authorization and claim (B7)
+// -----------------------------------------------------------------------------
+
+TEST_F(PipelineTest, AutomaticCancelWaitsForEmergencyStateAndDeduplicatesAClaimedGeneration) {
+    open_sink();
+    build(PipelineRulesLookup{&rules_for_test, nullptr}, nullptr, automatic_cancel_config());
+    pipe_->set_exchange_info_loaded(true);
+    ASSERT_EQ(pipe_->bind_store(StoreEnvironment::Testnet, kUid, kBoundAt), EnsureBindingStatus::BoundNew);
+    pipe_->hot_tick(g_now += 10);
+    ASSERT_TRUE(pipe_->recovery_applied());
+
+    const InFlightHandle handle = add_live_order("HY-AUTO");
+    ASSERT_TRUE(handle.valid());
+    EXPECT_EQ(kill_.state(), KillState::Normal);
+    pipe_->hot_tick(g_now += 10);
+    EXPECT_FALSE(pipe_->take_automatic_cancel());
+
+    kill_.trigger();
+    pipe_->hot_tick(g_now += 10);
+    const auto request = pipe_->take_automatic_cancel();
+    ASSERT_TRUE(request.has_value());
+    EXPECT_EQ(request->handle.slot_index, handle.slot_index);
+    EXPECT_EQ(request->handle.generation, handle.generation);
+    EXPECT_EQ(request->client_order_id.view(), "HY-AUTO");
+    EXPECT_EQ(request->exchange_order_id, 777);
+    EXPECT_EQ(request->symbol_id, 1U);
+    EXPECT_EQ(request->kill_revision, kill_.revision());
+    EXPECT_EQ(request->approval_serial, 7U);
+    EXPECT_EQ(std::string_view(request->symbol), "BTCUSDT");
+
+    pipe_->hot_tick(g_now += 10);
+    EXPECT_FALSE(pipe_->take_automatic_cancel()) << "one cancellation request is emitted for one slot generation";
+}
+
+TEST_F(PipelineTest, AutomaticCancelAlsoRunsForLatchedState) {
+    open_sink();
+    build(PipelineRulesLookup{&rules_for_test, nullptr}, nullptr, automatic_cancel_config());
+    pipe_->set_exchange_info_loaded(true);
+    ASSERT_EQ(pipe_->bind_store(StoreEnvironment::Testnet, kUid, kBoundAt), EnsureBindingStatus::BoundNew);
+    pipe_->hot_tick(g_now += 10);
+    ASSERT_TRUE(pipe_->recovery_applied());
+    ASSERT_TRUE(add_live_order("HY-LATCH").valid());
+
+    kill_.latch();
+    pipe_->hot_tick(g_now += 10);
+    const auto request = pipe_->take_automatic_cancel();
+    ASSERT_TRUE(request.has_value());
+    EXPECT_EQ(request->client_order_id.view(), "HY-LATCH");
+    EXPECT_EQ(request->kill_revision, kill_.revision());
+}
+
+TEST_F(PipelineTest, AutomaticCancelSkipsOrdersWithoutAWorkingExchangeIdAndDryRunOrders) {
+    {
+        DurableAuditSink first(path_, *ring_, kKeyId);
+        AuditRecord intent = make_intent("HY-DRY", 100, 10, 1);
+        intent.mode = ExecutionMode::DryRun;
+        AuditRecord submitted = make_submitted("HY-DRY", 100, 10, 1);
+        submitted.mode = ExecutionMode::DryRun;
+        ASSERT_TRUE(first.append_durable(intent, 1000).acked());
+        ASSERT_TRUE(first.append_durable(submitted, 1001).acked());
+        ASSERT_TRUE(first.append_durable(make_accepted("HY-DRY", 100, 10, 1, 778, ExecutionMode::DryRun), 1002).acked());
+    }
+    open_sink();
+    build(PipelineRulesLookup{&rules_for_test, nullptr}, nullptr, automatic_cancel_config());
+    pipe_->set_exchange_info_loaded(true);
+    ASSERT_EQ(pipe_->bind_store(StoreEnvironment::Testnet, kUid, kBoundAt), EnsureBindingStatus::BoundLegacyTestnet);
+    pipe_->hot_tick(g_now += 10);
+    ASSERT_TRUE(pipe_->recovery_applied());
+    ASSERT_TRUE(add_live_order("HY-UNKNOWN", 0).valid());
+
+    kill_.trigger();
+    pipe_->hot_tick(g_now += 10);
+    EXPECT_FALSE(pipe_->take_automatic_cancel());
+    EXPECT_TRUE(in_flight_.is_in_flight("HY-DRY"));
+    EXPECT_TRUE(in_flight_.is_in_flight("HY-UNKNOWN"));
+    ASSERT_NE(fill_.find("HY-DRY"), nullptr);
+    ASSERT_NE(fill_.find("HY-UNKNOWN"), nullptr);
+    EXPECT_EQ(fill_.find("HY-DRY")->cancel_symbol[0], '\0') << "recovered DryRun orders have no Live cancellation symbol";
+    EXPECT_EQ(fill_.find("HY-UNKNOWN")->exchange_order_id, 0);
+}
+
+TEST_F(PipelineTest, AutomaticCancelClaimsARecoveredProductionOrderWithMatchingApproval) {
+    {
+        DurableAuditSink first(path_, *ring_, kKeyId);
+        ASSERT_EQ(ensure_store_binding(first, path_, *ring_, StoreEnvironment::Production, kUid, kBoundAt),
+                  EnsureBindingStatus::BoundNew);
+        ASSERT_TRUE(first.append_durable(make_intent("HY-PROD", 100, 10, 1), 1000).acked());
+        ASSERT_TRUE(first.append_durable(make_submitted("HY-PROD", 100, 10, 1), 1001).acked());
+        ASSERT_TRUE(first.append_durable(make_accepted("HY-PROD", 100, 10, 1, 991), 1002).acked());
+    }
+    open_sink();
+    const auto lookup = [](void* context, std::uint32_t symbol_id) noexcept {
+        auto rules = rules_for_test(context, symbol_id);
+        if (rules.rules_version != 0) std::snprintf(rules.symbol, sizeof(rules.symbol), "BTCUSDT");
+        return rules;
+    };
+    build(PipelineRulesLookup{lookup, nullptr}, nullptr, automatic_cancel_config(StoreEnvironment::Production));
+    ASSERT_EQ(pipe_->bind_store(StoreEnvironment::Production, kUid, kBoundAt), EnsureBindingStatus::Verified);
+    pipe_->set_exchange_info_loaded(true);
+
+    kill_.trigger();
+    pipe_->hot_tick(g_now += 10);
+    ASSERT_TRUE(pipe_->recovery_applied());
+    kill_.operator_reset();
+    EXPECT_FALSE(pipe_->take_automatic_cancel());
+
+    kill_.trigger();
+    pipe_->hot_tick(g_now += 10);
+    const auto request = pipe_->take_automatic_cancel();
+    ASSERT_TRUE(request);
+    EXPECT_EQ(request->subject.environment, StoreEnvironment::Production);
+    EXPECT_EQ(request->subject.account_uid, kUid);
+    EXPECT_EQ(request->client_order_id.view(), "HY-PROD");
+    EXPECT_EQ(request->exchange_order_id, 991);
+}
+
+TEST_F(PipelineTest, AutomaticCancelRevalidatesApprovalSubjectExpiryAndRevocationAtClaim) {
+    open_sink();
+    build(PipelineRulesLookup{&rules_for_test, nullptr}, nullptr, automatic_cancel_config());
+    pipe_->set_exchange_info_loaded(true);
+    ASSERT_EQ(pipe_->bind_store(StoreEnvironment::Testnet, kUid, kBoundAt), EnsureBindingStatus::BoundNew);
+    pipe_->hot_tick(g_now += 10);
+    ASSERT_TRUE(pipe_->recovery_applied());
+    ASSERT_TRUE(add_live_order("HY-RECHECK").valid());
+    const CancelApproval valid = *approvals_.current;
+
+    kill_.trigger();
+    pipe_->hot_tick(g_now += 10);
+    approvals_.current.reset();
+    EXPECT_FALSE(pipe_->take_automatic_cancel()) << "revocation after staging refuses the claim";
+
+    approvals_.current = valid;
+    pipe_->hot_tick(g_now += 10);
+    ASSERT_TRUE(approvals_.current.has_value());
+    approvals_.current->subject.environment = StoreEnvironment::Production;
+    EXPECT_FALSE(pipe_->take_automatic_cancel()) << "a Production approval cannot authorize a Testnet store";
+
+    approvals_.current = valid;
+    pipe_->hot_tick(g_now += 10);
+    ASSERT_TRUE(approvals_.current.has_value());
+    approvals_.current->not_after_ms = 0;
+    EXPECT_FALSE(pipe_->take_automatic_cancel()) << "an expired approval refuses the claim";
+}
+
 // ---------------------------------------------------------------------------------------------------------------------------------------------
 // the wiring
 // ---------------------------------------------------------------------------------------------------------------------------------------------
@@ -648,7 +981,7 @@ TEST_F(PipelineTest, TheTicksAreCountedAndTheHalvesAreIndependent) {
     EXPECT_EQ(pipe_->stats().hot_ticks, 2U);
     EXPECT_EQ(pipe_->reconcile_ticks(), 0U);
     EXPECT_EQ(account_.calls, 0U) << "the hot half never touches the account port";
-    pipe_->reconcile_tick(g_now += 5);
+    pipe_->reconcile_tick(hy::test::reconcile_at_ms(g_now += 5));
     EXPECT_EQ(pipe_->reconcile_ticks(), 1U);
     EXPECT_EQ(account_.calls, 1U) << "the first reconcile tick fetches at once";
     EXPECT_EQ(sessions_.size(), 1U) << "the reconcile half starts no session";

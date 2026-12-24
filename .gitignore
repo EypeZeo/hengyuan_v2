@@ -51,3 +51,6 @@ py_core/.var/
 # Local-only AI client rules & workspace state — not part of the shared repo
 .claude/
 Full Repo Audit Prompt.md
+
+# pytest-cov data file (py_core coverage gate)
+.coverage

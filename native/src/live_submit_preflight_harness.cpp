@@ -58,8 +58,8 @@
 // GETs (clock, exchangeInfo, account; the sweep queries only the orders this run's scratch store
 // holds, and a fresh scratch store holds none).
 //
-// Testnet only: no --production flag, .env read from a fixed process-cwd-relative path per
-// ADR-019 D4 (docs/PRIVATE_STREAM_JOINT_RUN.md is the owner's runbook for a Testnet run).
+// Default preflight uses Testnet and reads .env from the process working directory.
+// The explicit cancellation mode takes the existing store and credential paths.
 //
 // Usage: run from the repository root (so ./.env resolves), after `chmod 600 .env`:
 //   ./live_submit_preflight_harness <spec_toml_path> [duration_seconds=60] [interval=1h]
@@ -76,10 +76,10 @@
 // ("[startup probe]" in the log) and expects the same OperatorNotConfirmed. Every probe, from either source, writes an Intent frame to this run's
 // scratch store before the confirmation gate (Gate 10b) -- that is the real durable path, and the store is deleted at exit.
 //
-// NOT covered here, deliberately (each is its own batch): recovery over a PERSISTENT store (this one is a scratch store with a fixed test key: there
-// is never anything to recover, and the audit key's provisioning is the owner's decision) and the target-position planner (this file still probes
-// on HoldingStateTracker transitions); operator confirmation. An AI session compiles this file but never runs it with real credentials: the
-// Testnet joint run is the owner's, with Testnet credentials.
+// The default preflight probes still use a scratch store. The explicit --cancel-only mode opens an existing
+// bound store, runs private-stream recovery, and sends at most one Owner-authorized cancellation after the
+// producers have stopped. --enroll-cancel-owner registers its public key locally.
+// --owner-reset-drill exercises a signed reset against a fresh Testnet scratch store.
 
 #include <hengyuan/binance_clock_sync.hpp>
 #include <hengyuan/binance_klines_rest.hpp>
@@ -88,18 +88,30 @@
 #include <hengyuan/binance_ws_api_session_factory.hpp>
 #include <hengyuan/depth_manager.hpp>
 #include <hengyuan/env_loader.hpp>
+#include <hengyuan/durable_kill_switch.hpp>
+#include <hengyuan/spot_ledger_feeder.hpp>
+#include <hengyuan/spot_ledger_order_side_probe.hpp>
+#include <hengyuan/user_data_hold_relay.hpp>
+#include <hengyuan/spot_ledger_reconcile_gate.hpp>
+#include <hengyuan/spot_ledger_session_rotation.hpp>
+#include <hengyuan/spot_ledger_startup_rotation.hpp>
 #include <hengyuan/feed_validity_gate.hpp>
 #include <hengyuan/holding_state_tracker.hpp>
 #include <hengyuan/live_submit_orchestrator.hpp>
+#include <hengyuan/owner_reset_request_files.hpp>
+#include <hengyuan/scope_trading_runtime.hpp>
+#include <hengyuan/production_reset_key.hpp>
 #include <hengyuan/preflight_probe.hpp>
 #include <hengyuan/private_stream_pipeline.hpp>
 #include <hengyuan/public_feed_pipeline.hpp>
 #include <hengyuan/public_feed_policy.hpp>
 #include <hengyuan/rest_account_fetcher.hpp>
+#include <hengyuan/spot_cancel_control.hpp>
 #include <hengyuan/strategy_spec_evaluator.hpp>
 #include <hengyuan/strategy_spec_toml_parser.hpp>
 #include <hengyuan/verified_dry_run_evidence.hpp>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -108,6 +120,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
+#include <filesystem>
 #include <fstream>
 #include <memory>
 #include <optional>
@@ -142,6 +156,11 @@ namespace {
 // a few with non-ASCII names, on the first joint run): without the declaration the account answer is refused whole -- the snapshot holds 32 assets.
 constexpr std::string_view kProbeBaseAsset = "BTC";
 constexpr std::string_view kProbeQuoteAsset = "USDT";
+// With the spot ledger on (HY_SPOT_LEDGER=1) the scope carries one more asset: BNB, the one other asset a BTCUSDT fill can pay its commission in
+// (BNB fee discount). The ledger posts that commission as a BNB balance change; an account snapshot without BNB would show none, and the reconcile
+// gate (spot_ledger_reconcile_gate.hpp) would close on a difference no one can explain. Only declared when the ledger is on, so a plain preflight
+// reads exactly what it did before.
+constexpr std::string_view kLedgerFeeAsset = "BNB";
 
 std::atomic<bool> g_stop{false};
 void signal_handler(int) { g_stop.store(true); }
@@ -184,6 +203,10 @@ const char* gate_name(OrchestratorGate g) noexcept {
         case OrchestratorGate::SubmitFilled: return "SubmitFilled";
         case OrchestratorGate::NotReady: return "NotReady";
         case OrchestratorGate::FinalAuthorizationRefused: return "FinalAuthorizationRefused";
+        case OrchestratorGate::TradeScopeNotAuthorized: return "TradeScopeNotAuthorized";
+        case OrchestratorGate::TradeScopeBudgetExhausted: return "TradeScopeBudgetExhausted";
+        case OrchestratorGate::AccountPeriodNotAuthorized: return "AccountPeriodNotAuthorized";
+        case OrchestratorGate::RestrictedExitNotAuthorized: return "RestrictedExitNotAuthorized";
         case OrchestratorGate::InFlightCapacityExceeded: return "InFlightCapacityExceeded";
         case OrchestratorGate::IntentOrphanBudgetExceeded: return "IntentOrphanBudgetExceeded";
     }
@@ -260,6 +283,12 @@ void print_env_load_error(EnvLoadStatus status) {
         case EnvLoadStatus::PermissionTooWide:
             std::fprintf(stderr, "ERROR: failed to load .env (PermissionTooWide). chmod 600 .env\n");
             break;
+        case EnvLoadStatus::Ok:
+        case EnvLoadStatus::IsSymlink:
+        case EnvLoadStatus::FileTooLarge:
+        case EnvLoadStatus::ReadError:
+        case EnvLoadStatus::ParseError:
+        case EnvLoadStatus::LockFailed:
         default:
             std::fprintf(stderr, "ERROR: failed to load .env (status=%d).\n", static_cast<int>(status));
             break;
@@ -283,9 +312,174 @@ void remove_durable_audit_files(const std::string& base_path) {
     for (const char* suffix : {"", ".lock", ".tip", ".tip.tmp", ".keyrotations", ".keyrotations.lock",
                                ".keyrotations.tip", ".keyrotations.tip.tmp", ".storeid", ".storeid.lock",
                                ".storeid.tip", ".storeid.tip.tmp", ".binding", ".binding.lock", ".binding.tip",
-                               ".binding.tip.tmp"}) {
+                               ".binding.tip.tmp", ".kill-switch", ".kill-switch.lock", ".kill-switch.tip",
+                               ".kill-switch.tip.tmp", ".ledger.wal", ".ledger.lock", ".ledger.tip", ".ledger.tip.tmp",
+                               ".ledger.projection", ".ledger.projection.lock", ".ledger.checkpoint", ".ledger.checkpoint.tmp",
+                               ".ledger.opening", ".ledger.opening.tmp", ".ledger.opening.log", ".ledger.opening.lock"}) {
         std::remove((base_path + suffix).c_str());
     }
+}
+
+// An environment variable's text, or nothing when it is not set (set but empty is "set": the caller decides what that means).
+std::optional<std::string> environment_text(const char* name) {
+#if defined(_WIN32)
+    char* value = nullptr;
+    std::size_t length = 0;
+    if (_dupenv_s(&value, &length, name) != 0 || value == nullptr) return std::nullopt;
+    std::string text(value);
+    std::free(value);
+    return text;
+#else
+    const char* value = std::getenv(name);
+    if (value == nullptr) return std::nullopt;
+    return std::string(value);
+#endif
+}
+
+// The opt-in spot ledger (HY_SPOT_LEDGER=1): a durable LEDGER-01 store beside the audit log, fed from every execution report. Off by default.
+bool spot_ledger_requested() noexcept {
+#if defined(_WIN32)
+    char* value = nullptr;
+    std::size_t length = 0;
+    if (_dupenv_s(&value, &length, "HY_SPOT_LEDGER") != 0 || value == nullptr) return false;
+    const bool on = std::string_view(value) == "1";
+    std::free(value);
+    return on;
+#else
+    const char* value = std::getenv("HY_SPOT_LEDGER");
+    return value != nullptr && std::string_view(value) == "1";
+#endif
+}
+
+void print_spot_ledger_snapshot(const char* label, const AccountSnapshot& snapshot) {
+    std::printf("spot_ledger_%s: timestamp=%" PRId64 " assets=%u\n", label, snapshot.timestamp_ms(),
+                static_cast<unsigned>(snapshot.asset_count()));
+    for (const auto& balance : snapshot.assets()) {
+        std::int64_t total = 0;
+        if (balance.total(total)) {
+            const auto name = balance.asset_name();
+            std::printf("spot_ledger_%s_asset: %.*s total_ticks=%" PRId64 "\n", label,
+                        static_cast<int>(name.size()), name.data(), total);
+        }
+    }
+}
+
+void print_spot_ledger_report(const SpotLedgerFeeder& feeder, DurableSpotLedgerStore& store, bool opening_ready,
+                              const AccountSnapshot& current, bool testnet_details) {
+    const SpotLedgerFeederStats& s = feeder.stats();
+    std::printf("spot_ledger: trades_seen=%" PRIu64 " posted=%" PRIu64 " already_applied=%" PRIu64 " not_converted=%" PRIu64 " rejected=%" PRIu64
+                " unconfirmed=%" PRIu64 " context_dropped=%" PRIu64 " evicted=%" PRIu64 " retired_refused=%" PRIu64 " | wal_sequence=%" PRIu64
+                " events=%zu state_hash=%016" PRIx64 " opening=%s clean=%s healthy=%s\n",
+                s.trades_seen, s.posted, s.already_applied, s.not_converted, s.rejected, s.unconfirmed, s.context_dropped, s.evicted,
+                s.retired_refused, store.wal_sequence(),
+                store.projection().event_count(), store.projection().state_hash(), opening_ready ? "ready" : "missing",
+                feeder.clean() ? "yes" : "no", feeder.healthy() ? "yes" : "no");
+    if (!testnet_details) return;
+    SpotLedgerProjection::OrderView order{};
+    for (std::size_t i = 0; store.projection().order_at(i, order); ++i) {
+        std::printf("spot_ledger_order: coid=%.*s exchange_order_id=%" PRId64 " filled_qty_ticks=%" PRId64
+                    " cumulative_quote_ticks=%" PRId64 "\n",
+                    static_cast<int>(order.client_order_id.size()), order.client_order_id.data(), order.exchange_order_id,
+                    order.cumulative_filled_qty_ticks, order.cumulative_quote_qty_ticks);
+    }
+    SpotLedgerProjection::AssetView asset{};
+    for (std::size_t i = 0; store.projection().asset_at(i, asset); ++i) {
+        std::printf("spot_ledger_asset: %.*s delta_ticks=%" PRId64 "\n", static_cast<int>(asset.asset.size()),
+                    asset.asset.data(), asset.balance_ticks);
+    }
+    AccountSnapshot opening{};
+    if (store.opening_snapshot(opening) == OpeningReadResult::Ok) print_spot_ledger_snapshot("opening", opening);
+    print_spot_ledger_snapshot("current", current);
+}
+
+const char* spot_ledger_rotation_outcome_name(StartupRotationOutcome outcome) noexcept {
+    switch (outcome) {
+        case StartupRotationOutcome::NotDue: return "not_due";
+        case StartupRotationOutcome::Rotated: return "rotated";
+        case StartupRotationOutcome::DeferredRecoveryIncomplete: return "deferred_recovery_incomplete";
+        case StartupRotationOutcome::DeferredUnknownOrder: return "deferred_unknown_order_id";
+        case StartupRotationOutcome::Failed: return "failed";
+    }
+    return "?";
+}
+
+void print_spot_ledger_reconcile_gate(const SpotLedgerReconcileGate& gate, const SpotLedgerOrderSideProbe* probe = nullptr) {
+    std::printf("Spot ledger reconcile gate: %s (reason=%s comparisons=%" PRIu64 " differences=%zu deferred=%" PRIu64 ")\n",
+                reconcile_gate_state_name(gate.state()), reconcile_gate_reason_name(gate.reason()), gate.comparisons(), gate.last_differences(),
+                gate.deferrals());
+    if (gate.last_differences() > 0) {
+        std::printf("Spot ledger reconcile gate first difference: kind=%d subject=%s expected=%" PRId64 " actual=%" PRId64
+                    " could_be_in_flight_fill=%s labelled=%" PRIu64 " order_side=%s order_side_queries=%" PRIu64 "\n",
+                    static_cast<int>(gate.first_kind()), gate.first_subject(), gate.first_expected(), gate.first_actual(),
+                    gate.last_mismatch_fits_in_flight_fill() ? "yes" : "no", gate.in_flight_labelled_mismatches(),
+                    order_side_verdict_name(gate.last_order_side_verdict()), gate.order_side_queries());
+        if (probe != nullptr) {
+            const auto& r = probe->last_round();
+            std::printf("Spot ledger order side last round: open=%zu answered=%zu asked=%zu first_unanswered_outcome=%d feeder_complete=%s port_valid=%s"
+                        " over_capacity=%s first_coid_empty=%s first_symbol_empty=%s | probe rounds=%" PRIu64 " queries=%" PRIu64 " unanswered=%" PRIu64 "\n",
+                        r.open, r.answered, r.asked, r.first_unanswered_outcome, r.feeder_complete ? "yes" : "no", r.port_valid ? "yes" : "no",
+                        r.over_capacity ? "yes" : "no", r.first_coid_empty ? "yes" : "no", r.first_symbol_empty ? "yes" : "no", probe->rounds(), probe->queries(), probe->unanswered());
+        }
+    }
+}
+
+void print_spot_ledger_rotation(const StartupRotationReport& report) {
+    std::printf("Spot ledger rotation: %s (events=%zu orders=%zu live_orders=%zu epoch=%" PRIu64 " fences=%zu result=%d)\n",
+                spot_ledger_rotation_outcome_name(report.outcome), report.events_before, report.orders_before, report.live_orders,
+                report.epoch_after, report.fences_after, static_cast<int>(report.result));
+}
+
+const char* spot_ledger_session_rotation_outcome_name(SessionRotationOutcome outcome) noexcept {
+    switch (outcome) {
+        case SessionRotationOutcome::NotDue: return "not_due";
+        case SessionRotationOutcome::Evicted: return "evicted";
+        case SessionRotationOutcome::Rotated: return "rotated";
+        case SessionRotationOutcome::DeferredUnknownOrder: return "deferred_unknown_order_id";
+        case SessionRotationOutcome::Pressure: return "pressure";
+        case SessionRotationOutcome::Failed: return "failed";
+    }
+    return "?";
+}
+
+void print_spot_ledger_session_rotation(const SessionRotationReport& report) {
+    std::printf("Spot ledger session rotation: %s (events=%zu orders=%zu retained=%zu live_orders=%zu released=%zu epoch=%" PRIu64
+                " fences=%zu result=%d)\n",
+                spot_ledger_session_rotation_outcome_name(report.outcome), report.events_before, report.orders_before, report.retained_before,
+                report.live_orders, report.released, report.epoch_after, report.fences_after, static_cast<int>(report.result));
+}
+
+bool restore_spot_ledger_opening(DurableSpotLedgerStore& store, bool& ready) {
+    AccountSnapshot opening{};
+    const auto result = store.opening_snapshot(opening);
+    if (result == OpeningReadResult::Ok) {
+        ready = true;
+        std::printf("Spot ledger opening: recovered (assets=%u)\n", static_cast<unsigned>(opening.asset_count()));
+        return true;
+    }
+    if (result == OpeningReadResult::Corrupt || store.wal_sequence() != 0) {
+        std::fputs("FATAL: the spot ledger has no valid opening snapshot; refusing to continue.\n", stderr);
+        return false;
+    }
+    std::puts("Spot ledger opening: pending the first authoritative account snapshot");
+    return true;
+}
+
+bool record_spot_ledger_opening(DurableSpotLedgerStore& store, const AccountSnapshot* current, bool& ready) {
+    if (ready) return true;
+    if (store.wal_sequence() != 0) {
+        std::fputs("FATAL: a fill reached an empty-baseline spot ledger before its opening snapshot.\n", stderr);
+        return false;
+    }
+    if (current == nullptr) return true;  // keep waiting; scope order submission remains blocked
+    const auto result = store.record_opening_snapshot(*current);
+    if (result != OpeningRecordResult::Recorded && result != OpeningRecordResult::AlreadyRecorded) {
+        std::fprintf(stderr, "FATAL: could not record the spot ledger opening snapshot (result=%d).\n", static_cast<int>(result));
+        return false;
+    }
+    ready = true;
+    std::printf("Spot ledger opening: %s (assets=%u)\n", result == OpeningRecordResult::Recorded ? "recorded" : "recovered",
+                static_cast<unsigned>(current->asset_count()));
+    return true;
 }
 
 // Removes the scratch store's files when main() is left by any road, the early returns included. It is declared
@@ -340,6 +534,7 @@ const char* private_rest_error_name(PrivateRestError e) noexcept {
         case PrivateRestError::SigningFailed: return "SigningFailed";
         case PrivateRestError::ClockSkewTooLarge: return "ClockSkewTooLarge";
         case PrivateRestError::RateLimitExhausted: return "RateLimitExhausted";
+        case PrivateRestError::CancelNotAuthorized: return "CancelNotAuthorized";
     }
     return "?";
 }
@@ -520,6 +715,273 @@ void print_private_stream_report(PrivatePipeline& pipeline, const WsApiSessionFa
                 (reconciled_once && account_by_sweep && recovery_ready && order_path) ? "yes" : "no");
 }
 
+namespace cancel_control = hy::spot_cancel_control;
+
+struct ResetDrillOptions {
+    std::filesystem::path control_dir;
+    std::string credentials;
+    std::unique_ptr<OwnerResetAuthority> authority;
+    std::uint32_t duration_seconds{600};
+};
+
+std::optional<ResetDrillOptions> parse_reset_drill(int argc, char* argv[]) {
+    if (argc != 5 && argc != 6) return std::nullopt;
+    ResetDrillOptions options{argv[3], argv[4], nullptr};
+    std::error_code error;
+    if (!cancel_control::is_regular_file(argv[2]) ||
+        !std::filesystem::is_directory(std::filesystem::symlink_status(options.control_dir, error)) || error ||
+        (argc == 6 && !cancel_control::parse_id(argv[5], options.duration_seconds))) return std::nullopt;
+
+    std::vector<std::byte> der;
+    if (read_file_bounded(argv[2], der, owner_signature::kMaxPublicKeyBytes) != ReadFileStatus::Ok) return std::nullopt;
+    options.authority = OwnerResetAuthority::create(cancel_control::unsigned_bytes(der));
+    if (!options.authority) return std::nullopt;
+    return options;
+}
+
+struct BoundRuntimeOptions {
+    StoreEnvironment environment{};
+    cancel_control::StoreFiles store;
+    std::string credentials;
+    std::filesystem::path control_dir;
+    std::uint32_t duration_seconds{600};
+};
+
+std::optional<BoundRuntimeOptions> parse_bound_runtime(int argc, char* argv[], std::uint32_t default_duration) {
+    if (argc != 9 && argc != 10) return std::nullopt;
+    const auto env = cancel_control::parse_environment(argv[2]);
+    if (!env) return std::nullopt;
+    BoundRuntimeOptions opt{*env, {argv[3], 0, argv[5], argv[6]}, argv[7], argv[8], default_duration};
+    std::error_code error;
+    if (!cancel_control::parse_id(argv[4], opt.store.audit_key_id) ||
+        !std::filesystem::is_directory(opt.control_dir, error) || error ||
+        (argc == 10 && !cancel_control::parse_id(argv[9], opt.duration_seconds))) return std::nullopt;
+    return opt;
+}
+
+enum class OwnerKeyPurpose { Cancel, Reset, Scope };
+
+int enroll_owner_key(int argc, char* argv[], OwnerKeyPurpose purpose) {
+    const bool reset_key = purpose == OwnerKeyPurpose::Reset;
+    const char* command = reset_key ? "--enroll-reset-owner" :
+                          purpose == OwnerKeyPurpose::Scope ? "--enroll-scope-owner" : "--enroll-cancel-owner";
+    const auto env = argc == 9 ? cancel_control::parse_environment(argv[2]) : std::nullopt;
+    if (!env || (reset_key && *env != StoreEnvironment::Production)) {
+        std::fprintf(stderr, "usage: %s %s %s <log> <audit-key-id> <kek-file> <wrapped-key-file> <owner-key-id> <public-key.der>\n",
+                     argv[0], command, reset_key ? "PRODUCTION" : "<TESTNET|PRODUCTION>");
+        return 1;
+    }
+    cancel_control::StoreFiles files{argv[3], 0, argv[5], argv[6]};
+    std::uint64_t owner_id = 0;
+    if (!cancel_control::parse_id(argv[4], files.audit_key_id) ||
+        !cancel_control::parse_id(argv[7], owner_id)) {
+        std::fputs("Audit and owner key IDs must be positive integers.\n", stderr);
+        return 1;
+    }
+    const auto result = reset_key ? ProductionResetKey::enroll(files, owner_id, argv[8]) :
+                        purpose == OwnerKeyPurpose::Scope ? TradeScopeOwnerKey::enroll(files, *env, owner_id, argv[8]) :
+                        cancel_control::enroll(files, *env, owner_id, argv[8]);
+    const char* purpose_name = reset_key ? "reset" : purpose == OwnerKeyPurpose::Scope ? "scope" : "cancellation";
+    if (result == ExportStatus::Ok) {
+        std::printf("Owner %s public key registered for %s\n", purpose_name, argv[2]);
+        return 0;
+    }
+    std::fprintf(stderr, "Owner %s public key registration failed (%s)\n", purpose_name, export_status_name(result));
+    return 1;
+}
+
+struct CancelGrantInput {
+    OwnerCancelGrantBytes payload;
+    std::string signature_path;
+};
+
+std::optional<CancelGrantInput> publish_cancel_grant(const BoundRuntimeOptions& options,
+                                                    const OwnerCancelAuthority& authority,
+                                                    const ClockOffsetPublisher& clock) {
+    const auto upper = cancel_server_time_upper_bound(clock, fetch_clock_pair());
+    std::int64_t deadline = 0;
+    if (!upper || !checked_add_i64(*upper, cancel_control::kMaxGrantMs, deadline)) return std::nullopt;
+    const auto payload = authority.signing_payload("BTCUSDT", 1, deadline);
+    if (!payload) return std::nullopt;
+    const auto request_path = options.control_dir /
+        ("owner-cancel-" + std::to_string(authority.subject().activation_id) + ".grant");
+    auto signature_path = request_path;
+    signature_path.replace_extension(".sig");
+    if (cancel_control::publish_file(request_path.string(), *payload) != ExportStatus::Ok) return std::nullopt;
+    std::printf("Owner grant: %s\nExpected signature: %s\n", request_path.string().c_str(), signature_path.string().c_str());
+    return CancelGrantInput{*payload, signature_path.string()};
+}
+
+int run_cancel_only(const BoundRuntimeOptions& options, boost::asio::io_context& ioc,
+                    std::unique_ptr<PrivatePipeline>& pipeline, std::unique_ptr<DurableAuditSink>& sink,
+                    OwnerCancelAuthority* authority, BinancePrivateRestClient& client,
+                    KillSwitch& kill_switch, const InFlightRegistry& in_flight, const SymbolRules& rules) {
+    // The persistent log is already exclusively open and the exchange UID has been checked.
+    // Only startup recovery and cancellation run in this mode.
+    kill_switch.latch();
+    const auto checkpoints = sink->recovered_checkpoints();
+    if (checkpoints.empty()) {
+        std::puts("No unresolved orders in the log.");
+        return 0;
+    }
+    const bool has_working = std::any_of(checkpoints.begin(), checkpoints.end(), [](const auto& cp) {
+        return cp.mode == ExecutionMode::Live && cp.symbol_id == 0 && !cp.pending_cancel.present() &&
+               !cp.exchange_order_id_conflict && cancel_prepared::working(cp.resulting_state);
+    });
+    const auto grant = authority && has_working ? publish_cancel_grant(options, *authority, client.clock_publisher())
+                                               : std::nullopt;
+    if (has_working && !grant) std::fputs("Owner grant unavailable. Reconciling existing orders.\n", stderr);
+
+    auto io_guard = boost::asio::make_work_guard(ioc);
+    std::thread io_thread([&ioc] { ioc.run(); });
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(options.duration_seconds);
+    auto next_clock_sync = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    std::optional<AutomaticCancelRequest> request;
+    bool installed = false;
+    std::vector<std::byte> signature;
+    try {
+        while (!g_stop.load() && std::chrono::steady_clock::now() < end) {
+            if (std::chrono::steady_clock::now() >= next_clock_sync) {
+                const auto error = client.sync_clock();
+                next_clock_sync = std::chrono::steady_clock::now() +
+                                  std::chrono::seconds(error == PrivateRestError::None ? 60 : 10);
+            }
+            if (grant && !installed && cancel_control::is_regular_file(grant->signature_path) &&
+                read_file_bounded(grant->signature_path, signature, cancel_control::kMaxOwnerSignatureBytes) == ReadFileStatus::Ok) {
+                installed = authority->install(grant->payload, cancel_control::unsigned_bytes(signature),
+                                               client.clock_publisher(), fetch_clock_pair()) == OwnerCancelInstallResult::Installed;
+                if (installed) std::puts("Owner grant installed.");
+            }
+            const auto reconcile_now = reconcile_steady_now();
+            const auto steady = reconcile_now.time_since_epoch().count();
+            const auto wall = reconcile_wall_now_ms();
+            pipeline->hot_tick(steady, wall);
+            request = pipeline->take_automatic_cancel();
+            if (request || (pipeline->recovery_applied() && pipeline->recovery_result().ok() && in_flight.count() == 0)) break;
+            if (pipeline->supervisor().state() == FeedState::Terminal) break;
+            pipeline->reconcile_tick(reconcile_now, wall);
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "Cancellation loop stopped: %s.\n", e.what());
+        request.reset();
+    }
+
+    pipeline->supervisor().shutdown();
+    io_guard.reset();
+    io_thread.join();
+    pipeline->hot_tick(PrivateSession::steady_now_ms(), reconcile_wall_now_ms());
+    if (request && !in_flight.owns(request->handle, request->client_order_id.view())) request.reset();
+
+    if (!request) {
+        const bool complete = pipeline->recovery_applied() && pipeline->recovery_result().ok() && in_flight.count() == 0;
+        std::puts(complete ? "Recovered orders reconciled." : "Unresolved orders retained for recovery.");
+        return complete ? 0 : 2;
+    }
+    const auto alias = cancel_control::new_cancel_alias();
+    if (!authority || !alias || g_stop.load()) return 2;
+    pipeline.reset();
+    const auto result = client.cancel_handed_off_order(std::move(sink), *request, *authority, kill_switch,
+                                                       *alias, rules, reconcile_wall_now_ms(), {});
+    if (result.terminal.acked()) {
+        std::puts("Cancellation confirmed and recorded.");
+        return 0;
+    }
+    std::fprintf(stderr, "Cancellation unresolved (prepared=%d, not-sent=%d, REST=%s). Restart recovery to query pending orders.\n",
+                 result.prepared.acked(), result.not_sent.acked(), private_rest_error_name(result.exchange.error));
+    return 2;
+}
+
+bool poll_owner_reset(OwnerResetRequestFiles& files, PrivatePipeline& pipeline, const KillSwitch& kill_switch,
+                      const ClockOffsetPublisher& clock, std::optional<OperatorResetResult>& result) {
+    const auto upper = approval_server_time_upper_bound(clock, fetch_clock_pair());
+    const auto pending = files.pending_approval();
+    if (pending) {
+        if (pending->target.revision != kill_switch.revision()) {
+            result = OperatorResetResult::StateChanged;
+        } else if (upper && pending->not_after_ms <= *upper) {
+            result = OperatorResetResult::Expired;
+        } else {
+            result = files.apply_if_ready([&pipeline](std::span<const unsigned char> signature) {
+                return pipeline.apply_operator_reset(signature);
+            });
+        }
+    } else if (upper) {
+        if (const auto target = pipeline.operator_reset_target()) {
+            const auto status = files.publish(*target, *upper);
+            if (status != ExportStatus::Ok) {
+                std::fprintf(stderr, "Owner reset challenge could not be published (%s).\n", export_status_name(status));
+                return false;
+            }
+            std::printf("Owner reset challenge for revision %" PRIu64 ": %s\nExpected signature: %s\n",
+                        target->revision, files.challenge_path().c_str(), files.signature_path().c_str());
+        }
+    }
+    if (result) {
+        std::printf("Owner reset result: %s (revision %" PRIu64 ")\n",
+                    operator_reset_result_name(*result), kill_switch.revision());
+    }
+    return true;
+}
+
+int run_owner_reset(const std::filesystem::path& control_dir, std::uint32_t duration_seconds,
+                    bool drill, OwnerResetAuthority& authority, boost::asio::io_context& ioc,
+                    PrivatePipeline& pipeline, BinancePrivateRestClient& client, const KillSwitch& kill_switch) {
+    OwnerResetRequestFiles files(authority, control_dir);
+    auto io_guard = boost::asio::make_work_guard(ioc);
+    std::thread io_thread([&ioc] { ioc.run(); });
+    const auto end = duration_seconds == 0 ? std::chrono::steady_clock::time_point::max()
+                                           : std::chrono::steady_clock::now() + std::chrono::seconds(duration_seconds);
+    auto next_clock_sync = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    int exit_code = drill ? 2 : 0;
+    try {
+        while (!g_stop.load() && std::chrono::steady_clock::now() < end) {
+            if (std::chrono::steady_clock::now() >= next_clock_sync) {
+                const auto error = client.sync_clock();
+                next_clock_sync = std::chrono::steady_clock::now() +
+                                  std::chrono::seconds(error == PrivateRestError::None ? 60 : 10);
+            }
+            const auto reconcile_now = reconcile_steady_now();
+            const auto steady = reconcile_now.time_since_epoch().count();
+            const auto wall = reconcile_wall_now_ms();
+            pipeline.hot_tick(steady, wall);
+            if (pipeline.supervisor().state() == FeedState::Terminal) {
+                exit_code = 2;
+                break;
+            }
+
+            std::optional<OperatorResetResult> result;
+            if (!poll_owner_reset(files, pipeline, kill_switch, client.clock_publisher(), result)) {
+                exit_code = 2;
+                break;
+            }
+            if (result) {
+                if (drill) {
+                    exit_code = *result == OperatorResetResult::Applied ? 0 : 2;
+                    break;
+                }
+                if (!files.renew()) {
+                    std::fputs("Owner reset challenge could not be renewed.\n", stderr);
+                    exit_code = 2;
+                    break;
+                }
+            }
+
+            pipeline.reconcile_tick(reconcile_now, wall);
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "Owner reset process stopped: %s.\n", e.what());
+        exit_code = 2;
+    }
+
+    pipeline.supervisor().shutdown();
+    io_guard.reset();
+    io_thread.join();
+    if (drill && exit_code != 0) std::fputs("The scratch store did not accept an operator reset.\n", stderr);
+    return exit_code;
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -533,12 +995,66 @@ int main(int argc, char* argv[]) {
                      argv[0]);
         return 1;
     }
-    const std::string spec_path = argv[1];
-    int duration_s = argc >= 3 ? std::atoi(argv[2]) : 60;
-    if (duration_s <= 0) duration_s = 60;
+    if (std::string_view(argv[1]) == "--enroll-cancel-owner") return enroll_owner_key(argc, argv, OwnerKeyPurpose::Cancel);
+    if (std::string_view(argv[1]) == "--enroll-reset-owner") return enroll_owner_key(argc, argv, OwnerKeyPurpose::Reset);
+    if (std::string_view(argv[1]) == "--enroll-scope-owner") return enroll_owner_key(argc, argv, OwnerKeyPurpose::Scope);
+    const bool scope_run = std::string_view(argv[1]) == "--scope-run";
+    const bool cancel_only = std::string_view(argv[1]) == "--cancel-only";
+    const bool reset_drill = std::string_view(argv[1]) == "--owner-reset-drill";
+    const bool production_reset = std::string_view(argv[1]) == "--owner-reset";
+    const bool trade_preflight = !cancel_only && !reset_drill && !production_reset && !scope_run;
+    const bool use_order_feeds = trade_preflight || scope_run;
+    const auto reset_options = reset_drill ? parse_reset_drill(argc, argv) : std::nullopt;
+    if (reset_drill && !reset_options) {
+        std::fprintf(stderr, "usage: %s --owner-reset-drill <public-key.der> <control-dir> <read-only-testnet-credentials-file> [duration-seconds]\n",
+                     argv[0]);
+        std::fputs("The control directory and P-256 public key must be valid.\n", stderr);
+        return 1;
+    }
+    auto persistent_options = cancel_only || production_reset
+                                  ? parse_bound_runtime(argc, argv, production_reset ? 0u : 600u)
+                                  : std::nullopt;
+    std::optional<ScopeRuntimePolicy> scope_policy;
+    if (scope_run) {
+        if (argc == 11 || argc == 12) persistent_options = parse_bound_runtime(9, argv, 0);
+        if (!persistent_options || (argc == 12 && !scope_files::parse_number(argv[11], persistent_options->duration_seconds))) {
+            std::fprintf(stderr, "usage: %s --scope-run <TESTNET|PRODUCTION> <log> <audit-key-id> <kek-file> "
+                                 "<wrapped-key-file> <credentials-file> <control-dir> <spec> <policy-file> [duration-seconds]\n", argv[0]);
+            return 1;
+        }
+        scope_policy = read_scope_runtime_policy(argv[10]);
+        if (!scope_policy) {
+            std::fputs("FATAL: scope runtime policy is invalid.\n", stderr);
+            return 1;
+        }
+    }
+    if ((cancel_only || production_reset) &&
+        (!persistent_options || (production_reset && persistent_options->environment != StoreEnvironment::Production))) {
+        std::fprintf(stderr, "usage: %s %s %s <log> <audit-key-id> <kek-file> <wrapped-key-file> <credentials-file> <control-dir> [duration-seconds]\n",
+                     argv[0], argv[1], production_reset ? "PRODUCTION" : "<TESTNET|PRODUCTION>");
+        return 1;
+    }
+    const auto environment = persistent_options ? persistent_options->environment : StoreEnvironment::Testnet;
+    // LEDGER-01 verification aid (user_data_hold_relay.hpp), decided before anything is opened: a Testnet scope run only, never read as "off" when malformed.
+    const std::optional<std::string> user_data_hold_text = environment_text("HY_TESTNET_USER_DATA_HOLD");
+    const UserDataHoldDecision user_data_hold_decision = decide_user_data_hold(
+        user_data_hold_text.has_value(), user_data_hold_text.value_or(std::string{}), scope_run && environment == StoreEnvironment::Testnet);
+    if (user_data_hold_decision.request == UserDataHoldRequest::RefusedWrongRun) {
+        std::fputs("FATAL: HY_TESTNET_USER_DATA_HOLD delays the user-data stream on purpose and is only for a Testnet --scope-run; refusing to start.\n", stderr);
+        return 2;
+    }
+    if (user_data_hold_decision.request == UserDataHoldRequest::RefusedMalformed) {
+        std::fputs("FATAL: HY_TESTNET_USER_DATA_HOLD must be <period>:<hold_ms>, e.g. 4:5000 (every 4th fill delays the stream by 5000 ms); refusing to start.\n", stderr);
+        return 2;
+    }
+    const std::string spec_path = scope_run ? argv[9] : argv[1];
+    int preflight_duration = trade_preflight && argc >= 3 ? std::atoi(argv[2]) : 60;
+    if (preflight_duration <= 0) preflight_duration = 60;
+    const std::int64_t duration_s = scope_run ? static_cast<std::int64_t>(persistent_options->duration_seconds)
+                                               : static_cast<std::int64_t>(preflight_duration);
     // No maximum run time: the public feeds are supervised and roll their connections over before
     // Binance's 24 h connection limit on their own.
-    const std::string interval = argc >= 4 ? argv[3] : "1h";
+    const std::string interval = !scope_run && argc >= 4 ? argv[3] : "1h";
     int exit_code = 0;
 
     std::signal(SIGINT, signal_handler);
@@ -552,8 +1068,9 @@ int main(int argc, char* argv[]) {
     };
 
     // --- Load spec + fail-closed market-binding check (批次 6a-2's own established pattern) --
-    std::string toml_text;
-    {
+    SpecLoadResult load_result{};
+    StreamingEvaluator evaluator;
+    if (use_order_feeds) {
         std::ifstream f(spec_path, std::ios::binary);
         if (!f) {
             std::fprintf(stderr, "FATAL: could not open spec file: %s\n", spec_path.c_str());
@@ -561,31 +1078,75 @@ int main(int argc, char* argv[]) {
         }
         std::ostringstream ss;
         ss << f.rdbuf();
-        toml_text = ss.str();
-    }
-    const SpecLoadResult load_result = load_strategy_spec(toml_text);
-    if (!load_result.ok()) {
-        std::fprintf(stderr, "FATAL: spec load failed (status=%d): %s\n",
-                     static_cast<int>(load_result.status), spec_path.c_str());
-        return 1;
-    }
-    if (!market_binding_matches(load_result.market, ManualMarket::CryptoSpot, "BTCUSDT", interval)) {
-        std::fprintf(stderr,
-                     "FATAL: spec [market] binding (symbol=%s, timeframe=%s) does not match "
-                     "this harness's fixed BTCUSDT/%s subscription -- refusing to start.\n",
-                     load_result.market.symbol, load_result.market.timeframe, interval.c_str());
-        return 1;
-    }
-    StreamingEvaluator evaluator;
-    if (!evaluator.init(load_result.dag)) {
-        std::fprintf(stderr, "FATAL: StreamingEvaluator::init() failed (capacity exceeded).\n");
-        return 1;
+        load_result = load_strategy_spec(ss.str());
+        if (!load_result.ok()) {
+            std::fprintf(stderr, "FATAL: spec load failed (status=%d): %s\n",
+                         static_cast<int>(load_result.status), spec_path.c_str());
+            return 1;
+        }
+        if (!market_binding_matches(load_result.market, ManualMarket::CryptoSpot, "BTCUSDT", interval)) {
+            std::fprintf(stderr,
+                         "FATAL: spec [market] binding (symbol=%s, timeframe=%s) does not match "
+                         "this harness's fixed BTCUSDT/%s subscription -- refusing to start.\n",
+                         load_result.market.symbol, load_result.market.timeframe, interval.c_str());
+            return 1;
+        }
+        if (!evaluator.init(load_result.dag)) {
+            std::fprintf(stderr, "FATAL: StreamingEvaluator::init() failed (capacity exceeded).\n");
+            return 1;
+        }
     }
     HoldingStateTracker tracker;
 
     // --- The cold-start chain ------------------------------------------------------------
     SecureEnvLoader loader;
-    EnvironmentBinding binding = EnvironmentBinding::testnet();
+    const auto binding = reset_drill ? EnvironmentBinding::operator_testnet()
+                         : production_reset ? EnvironmentBinding::operator_production()
+                         : scope_run && environment == StoreEnvironment::Testnet ? EnvironmentBinding::scope_testnet()
+                         : environment == StoreEnvironment::Testnet ? EnvironmentBinding::testnet()
+                         : EnvironmentBinding::production();
+    std::optional<ScratchStoreCleanup> scratch_store_cleanup;
+    cancel_control::OpenStore store;
+    if (persistent_options) {
+        store = scope_run ? spot_owner_key_store::open_existing_store(persistent_options->store, environment, NeverSentWrites::Enabled)
+                          : cancel_control::open_existing_store(persistent_options->store, environment);
+        if (!store.sink) {
+            std::fputs("FATAL: persistent audit store could not be opened in the selected environment.\n", stderr);
+            return 1;
+        }
+    }
+
+    const bool needs_reset_key = production_reset || (scope_run && environment == StoreEnvironment::Production);
+    auto enrolled_reset = needs_reset_key ? ProductionResetKey::load(persistent_options->store.log, *store.sink) : nullptr;
+    if (needs_reset_key && !enrolled_reset) {
+        std::fputs("FATAL: production reset key registration is missing or invalid for this store.\n", stderr);
+        return 1;
+    }
+    OwnerResetAuthority* reset_authority = reset_drill ? reset_options->authority.get() : enrolled_reset.get();
+    const auto scope_owner = scope_run ? TradeScopeOwnerKey::load(persistent_options->store.log, *store.sink) : std::nullopt;
+    if (scope_run && !scope_owner) {
+        std::fputs("FATAL: scope key registration or required first-order declaration is missing or invalid.\n", stderr);
+        return 1;
+    }
+
+    std::optional<VerifiedAccountRiskPolicy> account_policy;
+    if (scope_run) {
+        bool missing = false;
+        account_policy = scope_owner->load_account_policy(argv[10], scope_policy->version, missing);
+        const auto& ledger = store.sink->account_risk();
+        const auto& previous = ledger.policy();
+        if (!account_policy && (!missing || previous || environment == StoreEnvironment::Production)) {
+            std::fputs("FATAL: the signed account policy is missing or invalid for this store.\n", stderr);
+            return 1;
+        }
+        if (account_policy) {
+            const account_risk_audit::Policy requested{account_policy->policy().limits, 0};
+            if ((!previous || *previous != requested) && !ledger.can_install(requested)) {
+                std::fputs("FATAL: the account policy cannot replace the recorded version.\n", stderr);
+                return 1;
+            }
+        }
+    }
 
     // --- The four dry-run drills, for real (批次 6 6b-0b) ------------------------------------------
     // Before the process reads a credential or touches the network (and before any io thread or feed
@@ -594,7 +1155,7 @@ int main(int argc, char* argv[]) {
     // read-only chain()).
     const std::uint32_t stamp = build_stamp();
     VerifiedDryRunEvidence verified_evidence;
-    {
+    if (use_order_feeds) {
         const DryRunReport drills = verified_evidence.run_all(stamp, drill_startup_now_ms(get_now_ms()), binding.environment(),
                                                               durable_audit_temp_path() + "_drill");
         static constexpr const char* kDrillNames[kEvidencePathCount] = {"SubmitSuccess", "SubmitReject",
@@ -612,15 +1173,20 @@ int main(int argc, char* argv[]) {
             return 1;
         }
     }
-    std::printf("Dry-run evidence earned: all_paths_exercised=%s consistent_build=%s live_ready=%s\n",
-                verified_evidence.chain().all_paths_exercised() ? "true" : "false",
-                verified_evidence.chain().consistent_build() ? "true" : "false",
-                verified_evidence.chain().live_ready() ? "true" : "false");
+    if (use_order_feeds) {
+        std::printf("Dry-run evidence earned: all_paths_exercised=%s consistent_build=%s live_ready=%s\n",
+                    verified_evidence.chain().all_paths_exercised() ? "true" : "false",
+                    verified_evidence.chain().consistent_build() ? "true" : "false",
+                    verified_evidence.chain().live_ready() ? "true" : "false");
+    }
 
     std::array<std::string_view, 2> allowed_keys{binding.api_key_env_key(), binding.secret_env_key()};
     EnvAllowlist allowlist{allowed_keys.data(), allowed_keys.size()};
 
-    const auto load_env_result = loader.load(".env", allowlist);
+    const char* credentials_file = ".env";
+    if (persistent_options) credentials_file = persistent_options->credentials.c_str();
+    if (reset_options) credentials_file = reset_options->credentials.c_str();
+    const auto load_env_result = loader.load(credentials_file, allowlist);
     if (load_env_result.status != EnvLoadStatus::Ok) {
         print_env_load_error(load_env_result.status);
         return 1;
@@ -646,23 +1212,18 @@ int main(int argc, char* argv[]) {
     {
         // Before the first account read (the uid read below, then the refresher's fetches): the declared scope, set once on the thread that owns the client.
         AccountAssetScope account_scope;
-        if (!account_scope.add(kProbeBaseAsset) || !account_scope.add(kProbeQuoteAsset) || !client.set_account_scope(account_scope)) {
+        if (!account_scope.add(kProbeBaseAsset) || !account_scope.add(kProbeQuoteAsset) ||
+            (spot_ledger_requested() && !account_scope.add(kLedgerFeeAsset)) || !client.set_account_scope(account_scope)) {
             std::fprintf(stderr, "FATAL: the account asset scope could not be declared.\n");
             return 1;
         }
     }
-    SubmitAdapterContext submit_ctx{&client, &registry};
-    // Constructed to prove H5's composite adapters still assemble against a real, freshly
-    // refreshed SymbolRegistry. NEVER assigned to ctx.submit_port below (see this file's header
-    // comment).
-    SubmitPort real_submit_port_unused = make_binance_submit_port(submit_ctx);
-
     DemoControlPlaneSink cp_sink;
     ParsedExchangeInfo parsed{};
 
     try {
-        if (client.sync_clock() != PrivateRestError::None) {
-            std::fprintf(stderr, "ERROR: sync_clock() failed.\n");
+        if (const auto clock_error = client.sync_clock(); clock_error != PrivateRestError::None) {
+            std::fprintf(stderr, "ERROR: sync_clock() failed (PrivateRestError=%s).\n", private_rest_error_name(clock_error));
             return 1;
         }
         std::array<std::string_view, 1> symbols{"BTCUSDT"};
@@ -680,13 +1241,15 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    // Read-only diagnostic: proves H5's composite adapters genuinely reach a real, freshly
-    // refreshed SymbolRegistry, and (with -Werror=unused-but-set-variable active on the GCC
-    // tier) keeps the compiler from flagging real_submit_port_unused as constructed-but-never-
-    // read. Still never assigned to ctx.submit_port anywhere below.
-    std::printf("Real SubmitPort assembled (never used for ctx.submit_port): rules_version=%u, valid=%d\n",
-                real_submit_port_unused.current_rules_version(),
-                real_submit_port_unused.is_valid() ? 1 : 0);
+    SubmitAdapterContext submit_ctx{&client, &registry};
+    const SubmitPort scope_submit_port = scope_run ? make_binance_submit_port(submit_ctx) : SubmitPort{};
+    if (!scope_run && !reset_drill) {
+        // Assemble the adapter for the diagnostic. The order preflight uses the mock.
+        const SubmitPort real_submit_port_unused = make_binance_submit_port(submit_ctx);
+        std::printf("Real SubmitPort assembled (never used for ctx.submit_port): rules_version=%u, valid=%d\n",
+                    real_submit_port_unused.current_rules_version(),
+                    real_submit_port_unused.is_valid() ? 1 : 0);
+    }
 
     // The one real, freshly-fetched SymbolRules this whole harness validates against --
     // captured once, right after refresh_from_exchange_info(), same "one snapshot, never
@@ -729,6 +1292,10 @@ int main(int argc, char* argv[]) {
                     " (scope: %.*s, %.*s; the others are counted, not converted)\n",
                     read.entries, read.represented, read.zero_balances, read.out_of_scope, static_cast<int>(kProbeBaseAsset.size()), kProbeBaseAsset.data(),
                     static_cast<int>(kProbeQuoteAsset.size()), kProbeQuoteAsset.data());
+        if (spot_ledger_requested()) {
+            std::printf("  (the spot ledger is on: %.*s is declared too, as the asset a fill's commission can be paid in)\n",
+                        static_cast<int>(kLedgerFeeAsset.size()), kLedgerFeeAsset.data());
+        }
     }
 
     boost::asio::io_context ioc;
@@ -745,6 +1312,17 @@ int main(int argc, char* argv[]) {
     // The ring every generation's session fills and the pipeline's hot tick drains, and the parser memory all
     // generations share (allocated once, here).
     UserDataWsEventRing user_data_events;
+    // LEDGER-01 verification aid, off unless HY_TESTNET_USER_DATA_HOLD is set (user_data_hold_relay.hpp): the sessions keep filling `user_data_events`, a relay
+    // forwards it late into `held_user_data_events`, and the pipeline drains that one. Off, there is one ring and no relay, exactly as before.
+    std::optional<UserDataWsEventRing> held_user_data_events;
+    std::optional<UserDataHoldRelay> user_data_hold;
+    if (user_data_hold_decision.request == UserDataHoldRequest::Active) {
+        held_user_data_events.emplace();
+        user_data_hold.emplace(user_data_events, *held_user_data_events, user_data_hold_decision.config);
+        std::printf("user_data_hold: ACTIVE (verification aid) every %u fill(s) the stream is held for %" PRId64 " ms\n",
+                    static_cast<unsigned>(user_data_hold_decision.config.period), user_data_hold_decision.config.hold_ms);
+    }
+    UserDataWsEventRing& pipeline_user_data_events = held_user_data_events ? *held_user_data_events : user_data_events;
     std::unique_ptr<WsApiCodec> ws_codec;
     try {
         ws_codec = std::make_unique<WsApiCodec>();
@@ -775,51 +1353,128 @@ int main(int argc, char* argv[]) {
     PositionTruth position_truth;
     OrderFillContext fill_context;
 
-    // --- Real KillSwitch (Normal) ---------------------------------------------------------------------------------
+    // --- Real KillSwitch; recovery below decides whether Normal may be published ---------------------------------
+    std::optional<DurableKillSwitchStore> durable_kill_store;
     KillSwitch kill_switch;
-    kill_switch.operator_reset();
 
-    // Real DurableAuditSink -- every probe writes its Intent frame here before the confirmation gate (Gate 10b), and
-    // nothing else is ever written (confirmation is never bound), so an ephemeral per-run temp file (cleaned at
-    // shutdown, and by ScratchStoreCleanup on every early return) is appropriate here, unlike a genuine production
-    // audit trail.
-    //
-    // DEMO-ONLY, and NOT a recovery path (外部复核 P0-06): the pipeline's StartupRecovery runs over this log (so the
-    // state machine and the store binding are exercised), but a fresh temp log with a fixture KEK can never contain a
-    // previous run's orders, so nothing is ever recovered -- that part of the path runs empty. Anything that may submit
-    // for real must run the same sequence over a PERSISTENT log (6b-0d builds and tests that; the 6b-2 harness wires
-    // it, once the owner has decided how the audit key is provisioned).
-    const std::string durable_audit_path = durable_audit_temp_path();
-    remove_durable_audit_files(durable_audit_path);
-    ScratchStoreCleanup scratch_store_cleanup(durable_audit_path);
-    std::array<std::byte, kKekSize> kek{};
-    for (std::size_t i = 0; i < kek.size(); ++i) kek[i] = static_cast<std::byte>(0x20 + i);
-    // unique_ptr, not stack values -- same "explicit reset() before removing the temp file,
-    // never a manual destructor call on a stack object" discipline as
-    // live_submit_evidence_harness.cpp's own Fixture (a stack DurableAuditSink would double-
-    // destruct if this file ever needed to close it before main() returns, which shutdown does).
-    auto key_ring = std::make_unique<KeyRing>(kek);
-    WrappedKeyRecord key_rec{};
-    key_ring->add_key(1, std::vector<std::byte>{std::byte{0x01}, std::byte{0x02}, std::byte{0x03}},
-                       key_rec);
-    // Q23 S6: this Testnet-only harness is one of the two processes that turn the closure writer on (the other is live_submit_evidence_harness):
-    // an order a local gate refuses after its Intent frame is closed as never sent instead of being left as an Intent orphan.
-    // test_never_sent_guard.cpp pins that no other production source names NeverSentWrites.
-    auto durable_audit_sink = std::make_unique<DurableAuditSink>(durable_audit_path, *key_ring, 1, kMaxIntentOrphans,
-                                                                 AuditSinkOpenMode::Trading, NeverSentWrites::Enabled);
+    const std::string durable_audit_path = persistent_options ? persistent_options->store.log : durable_audit_temp_path();
+    if (persistent_options) {
+        if (judge_store_binding(store.sink->read_binding(), environment, exchange_uid) != BindingJudgement::Match) {
+            std::fputs("FATAL: persistent audit store belongs to a different exchange account.\n", stderr);
+            return 1;
+        }
+    } else {
+        remove_durable_audit_files(durable_audit_path);
+        scratch_store_cleanup.emplace(durable_audit_path);
+        std::array<std::byte, kKekSize> kek{};
+        for (std::size_t i = 0; i < kek.size(); ++i) kek[i] = static_cast<std::byte>(0x20 + i);
+        store.keys = std::make_unique<KeyRing>(kek);
+        WrappedKeyRecord key_rec{};
+        store.keys->add_key(1, std::vector<std::byte>{std::byte{0x01}, std::byte{0x02}, std::byte{0x03}}, key_rec);
+        store.sink = std::make_unique<DurableAuditSink>(durable_audit_path, *store.keys, 1, kMaxIntentOrphans,
+                                                       AuditSinkOpenMode::Trading, NeverSentWrites::Enabled);
+    }
+    auto& durable_audit_sink = store.sink;
+    durable_kill_store.emplace(
+        DurableKillSwitchConfig{durable_audit_path, environment, exchange_uid,
+                                durable_audit_sink->store_uuid_lo(), durable_audit_sink->store_uuid_hi(),
+                                persistent_options ? persistent_options->store.audit_key_id : 1,
+                                trade_preflight || (scope_run && environment == StoreEnvironment::Testnet)},
+        *store.keys);
+    const bool kill_store_ready = durable_kill_store->recover(kill_switch);
+    std::printf("Kill-switch persistence: %s (authenticated=%s)\n",
+                kill_persistence_health_name(kill_switch.persistence_health()), kill_store_ready ? "yes" : "no");
+    if (!kill_store_ready) std::fputs("Kill-switch state is unavailable; remaining Latched.\n", stderr);
+    auto authority = cancel_only ? cancel_control::load_authority(durable_audit_path, *durable_audit_sink) : nullptr;
+
+    // --- Opt-in spot ledger (LEDGER-01). Declared after the scratch cleanup, so the store is closed before its files are removed. -----------------
+    std::vector<SpotSymbolIdentity> spot_ledger_symbols;
+    std::optional<DurableSpotLedgerStore> spot_ledger_store;
+    std::optional<SpotLedgerFeeder> spot_ledger_feeder;
+    UserDataFillTap spot_ledger_tap{};
+    bool spot_ledger_opening_ready = false;
+    bool spot_ledger_rotation_checked = false;
+    bool spot_ledger_session_rotation_failed = false;
+    SessionRotationOutcome last_session_rotation_outcome = SessionRotationOutcome::NotDue;
+    SpotLedgerReconcileGate spot_ledger_reconcile_gate;
+    if (spot_ledger_requested()) {
+        SpotSymbolIdentity btcusdt{};
+        if (!make_spot_symbol_identity(0, "BTCUSDT", "BTC", "USDT", btcusdt)) return 1;
+        spot_ledger_symbols.push_back(btcusdt);
+        spot_ledger_store.emplace(
+            DurableSpotLedgerConfig{durable_audit_path, environment, exchange_uid, durable_audit_sink->store_uuid_lo(),
+                                    durable_audit_sink->store_uuid_hi(), persistent_options ? persistent_options->store.audit_key_id : 1},
+            *store.keys);
+        if (!spot_ledger_store->recover()) {
+            std::fputs("FATAL: the spot ledger store could not be recovered; it was not overwritten.\n", stderr);
+            return 1;
+        }
+        spot_ledger_feeder.emplace(*spot_ledger_store, fill_context, spot_ledger_symbols);
+        spot_ledger_tap = spot_ledger_feeder->tap();
+        fill_context.set_track_tap(spot_ledger_feeder->track_tap());
+        std::printf("Spot ledger: on (wal_sequence=%" PRIu64 ")\n", spot_ledger_store->wal_sequence());
+        if (!restore_spot_ledger_opening(*spot_ledger_store, spot_ledger_opening_ready)) return 1;
+    }
+
+    std::optional<TradeScopeExecution> scope_execution;
+    std::optional<ScopeTradingRuntime> scope_runtime;
+    std::optional<OwnerResetRequestFiles> scope_reset_files;
+    if (scope_run) {
+        if (!kill_store_ready || !durable_audit_sink->trade_scope_writes_available()) return 1;
+        if (account_policy) {
+            const auto& risk = durable_audit_sink->account_risk();
+            const account_risk_audit::Policy requested{account_policy->policy().limits, 0};
+            if (!risk.policy() || *risk.policy() != requested) {
+                const auto account_policy_clock = issue_clock_ready_token(client.clock_publisher(), fetch_clock_pair());
+                if (!account_policy_clock || account_policy_clock->server_ms() <= 0) {
+                    std::fputs("FATAL: no fresh exchange UTC time for the account policy write.\n", stderr);
+                    return 1;
+                }
+                if (!durable_audit_sink->append_account_risk_policy(*account_policy, 0, account_policy_clock->server_ms()).acked()) {
+                    std::fputs("FATAL: the account policy write was not acknowledged.\n", stderr);
+                    return 1;
+                }
+            }
+            std::printf("Account risk: policy=%" PRIu64 " day=%" PRId64 " used=%" PRId64 " exit_reserved=%" PRId64 "\n",
+                        requested.limits.version, risk.latest_day(), risk.day_used(), risk.base_reserved());
+        }
+        const auto scope_binding = new_scope_binding(*scope_owner, *scope_policy);
+        const auto control_dir = scope_binding ? create_scope_request_directory(persistent_options->control_dir, *scope_binding)
+                                               : std::nullopt;
+        if (!control_dir) {
+            std::fputs("FATAL: could not create this run's scope control directory.\n", stderr);
+            return 1;
+        }
+        scope_execution.emplace(*durable_audit_sink, kill_switch, *submit_authority, client.clock_publisher(), *scope_binding);
+        scope_runtime.emplace(*scope_execution, *durable_audit_sink, *scope_owner, *scope_policy, *control_dir);
+        if (reset_authority) scope_reset_files.emplace(*reset_authority, *control_dir);
+        std::printf("Scope control directory: %s\n", control_dir->string().c_str());
+        std::printf("Scope recovery: high_water=%" PRIu64 " active=%" PRIu64 " unresolved=%zu\n",
+                    durable_audit_sink->trade_scope_high_water(), durable_audit_sink->active_trade_scope_serial(),
+                    durable_audit_sink->recovered_checkpoints().size());
+        for (const auto& scope_balance : durable_audit_sink->trade_scope_balances()) {
+            std::printf("Scope balance: serial=%" PRIu64 " used=%" PRId64 "\n",
+                        scope_balance.serial, scope_balance.usage.used_notional);
+        }
+    }
 
     // --- The private-stream pipeline (M5b-1, private_stream_pipeline.hpp) ----------------------------------------
     // Everything below is the process's and outlives it. The pipeline creates no thread and opens no connection by
     // itself: the supervisor connects on hot_tick(), through ws_factory, on this thread.
-    PipelineParts parts{*durable_audit_sink, durable_audit_path, *key_ring, make_durable_order_audit_port(*durable_audit_sink),
-                        audit, kill_switch, position_truth, in_flight, fill_context, user_data_events,
+    PipelineParts parts{*durable_audit_sink, durable_audit_path, *store.keys, make_durable_order_audit_port(*durable_audit_sink),
+                        audit, kill_switch, position_truth, in_flight, fill_context, pipeline_user_data_events,
                         client.clock_publisher(), &rate_limiter};
     parts.query_port = QueryPort{&query_order_adapter, &client};
     parts.account_port = account_fetcher.port();
     parts.rules = PipelineRulesLookup{&registry_rules_for, &registry};
+    if (spot_ledger_feeder) parts.user_data_tap = &spot_ledger_tap;
 
     PipelineConfig pipeline_cfg;
     pipeline_cfg.submit_authority = submit_authority;
+    if (authority) pipeline_cfg.automatic_cancel = authority->config();
+    if (reset_authority) pipeline_cfg.operator_reset = reset_authority->approval_port();
+    pipeline_cfg.trade_scope_required = scope_run;
+    if (scope_execution) pipeline_cfg.trade_scope = &*scope_execution;
     // The supervision the public feeds get: reconnect with backoff, a planned rollover well inside the 24 h limit of
     // a Binance connection, and an end to the run -- exit code 2, not a silent blind loop -- once ten attempts in a
     // row have failed.
@@ -828,18 +1483,19 @@ int main(int argc, char* argv[]) {
     // any real risk; they only need to not spuriously reject the notional a probe computes. The freshness window is
     // also the one startup recovery judges the account by.
     pipeline_cfg.exposure_limits.freshness_max_age_ms = 30000;
-    pipeline_cfg.exposure_limits.single_order_notional_cap = 1'000'000'000;
-    pipeline_cfg.exposure_limits.total_exposure_notional_cap = 1'000'000'000;
+    pipeline_cfg.exposure_limits.single_order_notional_cap = scope_policy ? scope_policy->approval.limits.max_order_notional : 1'000'000'000;
+    pipeline_cfg.exposure_limits.total_exposure_notional_cap = scope_policy ? scope_policy->approval.limits.max_exposure_notional : 1'000'000'000;
 
     auto private_pipeline = std::make_unique<PrivatePipeline>(
         parts, pipeline_cfg, [&ws_factory](std::uint64_t generation) { return ws_factory(generation); });
+    // The reconcile gate's order side: on a difference it asks the exchange, through the read-only order query, what each order that may still fill has
+    // filled. Same thread as the pipeline's two halves (see the loop below).
+    std::optional<SpotLedgerOrderSideProbe> spot_ledger_order_side;
+    if (spot_ledger_feeder) spot_ledger_order_side.emplace(*spot_ledger_feeder, private_pipeline->tracker(), QueryPort{&query_order_adapter, &client});
 
-    // The store binding: this run's scratch store, bound to the account the EXCHANGE says this key trades as (this
-    // harness is Testnet-only, like the binding above). The verdict gates readiness -- an unbound store never lets the
-    // process become ready -- and a refusal means the process must not run. Nothing has been started yet, so there is
-    // nothing to undo.
+    // Bind the scratch store, or recheck the existing persistent binding, against the exchange's account UID.
     const EnsureBindingStatus binding_status =
-        private_pipeline->bind_store(StoreEnvironment::Testnet, exchange_uid, reconcile_wall_now_ms());
+        private_pipeline->bind_store(environment, exchange_uid, reconcile_wall_now_ms());
     const std::string_view binding_status_text = ensure_binding_status_name(binding_status);
     std::printf("Store binding: %.*s\n", static_cast<int>(binding_status_text.size()), binding_status_text.data());
     if (!store_may_be_used(binding_status)) {
@@ -849,6 +1505,17 @@ int main(int argc, char* argv[]) {
     }
     // exchangeInfo is loaded (above) and registry_rules_for answers: recovery may scale what it recovers.
     private_pipeline->set_exchange_info_loaded(true);
+    if (cancel_only) {
+        return run_cancel_only(*persistent_options, ioc, private_pipeline, durable_audit_sink, authority.get(),
+                               client, kill_switch, in_flight, rules);
+    }
+
+    if (reset_authority && !scope_run) {
+        if (!kill_store_ready) return 1;
+        const auto& directory = reset_drill ? reset_options->control_dir : persistent_options->control_dir;
+        const auto seconds = reset_drill ? reset_options->duration_seconds : persistent_options->duration_seconds;
+        return run_owner_reset(directory, seconds, reset_drill, *reset_authority, ioc, *private_pipeline, client, kill_switch);
+    }
 
     // --- Both public feeds, supervised (批次 6b-0f) --------------------------------------------
     // The io_context needs a work guard: the sessions are created LATER, by the supervisors'
@@ -912,15 +1579,15 @@ int main(int argc, char* argv[]) {
     // (public_feed_pipeline.hpp's lifetime contract).
     std::thread io_thread([&ioc]() { ioc.run(); });
 
-    std::printf("=== Live Submit Preflight Harness (testnet) ===\n");
+    std::printf("=== %s (%s) ===\n", scope_run ? "Scope Trading Runtime" : "Live Submit Preflight Harness",
+                environment == StoreEnvironment::Testnet ? "Testnet" : "Production");
     std::printf("Real credentials, real clock sync, real exchangeInfo, real account read, real WebSocket API private "
                 "stream, real depth+kline WS.\n");
-    std::printf("ctx.submit_port is a MOCK, never the real make_binance_submit_port() result -- "
-                "no real network order write is possible from this process.\n");
+    if (trade_preflight) std::puts("Preflight observes gates with a mock submit port.");
     std::printf("Gate 2b (SubmitReadyToken) asks the REAL readiness: the private stream, its sweep, the account and "
                 "startup recovery are live objects here (store binding: %.*s).\n",
                 static_cast<int>(binding_status_text.size()), binding_status_text.data());
-    std::printf("Running for %d seconds (Ctrl+C to stop early).\n\n", duration_s);
+    if (duration_s > 0) std::printf("Running for %" PRId64 " seconds (Ctrl+C to stop early).\n\n", duration_s);
 
     std::int64_t next_clock_sync_ms = 60'000;
     const std::int64_t loop_start_ms = get_now_ms();
@@ -1020,11 +1687,13 @@ int main(int argc, char* argv[]) {
         return result.gate;
     };
 
+    bool user_data_hold_reported = false;
     while (!g_stop.load()) {
         const std::int64_t now_ms = get_now_ms();
         // The private stream's clock: milliseconds of the steady clock since ITS epoch -- what the sessions stamp
         // their activity with and what the account is stamped in. The pipeline's ticks and every probe use it.
-        const std::int64_t steady_ms = PrivateSession::steady_now_ms();
+        const auto reconcile_now = reconcile_steady_now();
+        const std::int64_t steady_ms = reconcile_now.time_since_epoch().count();
 
         if (now_ms >= next_clock_sync_ms) {
             try {
@@ -1045,8 +1714,53 @@ int main(int argc, char* argv[]) {
         // (a new generation is signed and started here), applies the account update, advances startup recovery and
         // drains the rings. Then the reconcile half: the periodic account fetch, and poll_once() with the sweep.
         const std::int64_t wall_now_ms = reconcile_wall_now_ms();
+        if (user_data_hold) {
+            user_data_hold->pump(steady_ms);
+            if (user_data_hold->holding() != user_data_hold_reported) {
+                user_data_hold_reported = user_data_hold->holding();
+                std::printf("user_data_hold: %s holds=%" PRIu64 " fills_seen=%" PRIu64 " early_releases=%" PRIu64 " pending=%zu steady_ms=%" PRId64 "\n",
+                            user_data_hold_reported ? "HOLDING" : "released", user_data_hold->holds_started(), user_data_hold->fills_seen(),
+                            user_data_hold->early_releases(), user_data_hold->pending(), steady_ms);
+            }
+        }
         private_pipeline->hot_tick(steady_ms, wall_now_ms);
-        private_pipeline->reconcile_tick(steady_ms, wall_now_ms);
+        if (spot_ledger_store && !record_spot_ledger_opening(
+                                    *spot_ledger_store,
+                                    private_pipeline->holder().has_snapshot() ? &private_pipeline->holder().view() : nullptr,
+                                    spot_ledger_opening_ready)) {
+            exit_code = 2;
+            break;
+        }
+        if (spot_ledger_store && spot_ledger_opening_ready && !spot_ledger_rotation_checked && private_pipeline->recovery_applied()) {
+            spot_ledger_rotation_checked = true;  // once per process, whatever the outcome
+            const auto rotation = rotate_spot_ledger_at_startup(*spot_ledger_store, fill_context, wall_now_ms,
+                                                                private_pipeline->recovery_result().ok());
+            print_spot_ledger_rotation(rotation);
+            if (rotation.outcome == StartupRotationOutcome::Failed) {
+                std::fputs("FATAL: the spot ledger is close to full and could not start a new epoch; refusing to continue.\n", stderr);
+                exit_code = 2;
+                break;
+            }
+        }
+        if (spot_ledger_store && spot_ledger_feeder && spot_ledger_opening_ready && spot_ledger_rotation_checked &&
+            !spot_ledger_session_rotation_failed && private_pipeline->recovery_result().ok()) {
+            // Room for a long session, after startup recovery registered every order (see spot_ledger_session_rotation.hpp). Not only at a quiet point:
+            // an order resting on the exchange is carried into the new epoch, and one that cannot be named defers the rotation.
+            const auto session = maintain_spot_ledger_in_session(*spot_ledger_store, *spot_ledger_feeder, wall_now_ms);
+            if (session.outcome != last_session_rotation_outcome) {
+                last_session_rotation_outcome = session.outcome;
+                print_spot_ledger_session_rotation(session);
+            }
+            if (session.outcome == SessionRotationOutcome::Failed) spot_ledger_session_rotation_failed = true;  // the gate closes on a Degraded store
+        }
+        if (spot_ledger_store && spot_ledger_feeder && spot_ledger_opening_ready &&
+            spot_ledger_reconcile_gate.update(*spot_ledger_store,
+                                              private_pipeline->holder().has_snapshot() ? &private_pipeline->holder().view() : nullptr,
+                                              spot_ledger_feeder->healthy(), steady_ms, spot_ledger_feeder->bounds_source(),
+                                              spot_ledger_order_side ? spot_ledger_order_side->source() : OrderSideSource{})) {
+            print_spot_ledger_reconcile_gate(spot_ledger_reconcile_gate, spot_ledger_order_side ? &*spot_ledger_order_side : nullptr);
+        }
+        private_pipeline->reconcile_tick(reconcile_now, wall_now_ms);
         watch.poll(*private_pipeline, now_ms);
 
         // A private stream whose supervisor has given up is not coming back -- nothing reconnects it -- so the run
@@ -1065,7 +1779,7 @@ int main(int argc, char* argv[]) {
             std::printf("[bar close=%" PRId64 "] signal=%.4f state=%s\n", kev.close_time_ms,
                         target_position, tracker.state() == HoldingState::Long ? "LONG" : "FLAT");
 
-            if (action == SuggestedAction::None) return;
+            if (scope_run || action == SuggestedAction::None) return;
 
             // A suggested action derived from a bar is only ever probed while the feed is currently
             // trustworthy. This runs inside tick(), before that tick's depth work, so the depth side of
@@ -1125,7 +1839,35 @@ int main(int argc, char* argv[]) {
 
         // The startup probe (see the header comment): the first moment the private stream is reconciled, startup recovery is Ready and the book
         // tracks, ask the order path once with an OPEN-shaped order, so a run proves the whole chain without waiting for the strategy to flip.
-        if (!startup_probe_done && startup_probe_attempts < kStartupProbeMaxAttempts && now_ms >= next_startup_probe_ms &&
+        if (scope_runtime) {
+            try {
+                std::optional<OperatorResetResult> reset;
+                if ((scope_reset_files && (!poll_owner_reset(*scope_reset_files, *private_pipeline, kill_switch,
+                                                             client.clock_publisher(), reset) ||
+                                           (reset && !scope_reset_files->renew()))) ||
+                    !scope_runtime->service_control(rules, 0, wall_now_ms, in_flight)) {
+                    exit_code = 2;
+                    break;
+                }
+                const auto book = pipeline->depth_manager().book().top_of_book();
+                if (book && (!spot_ledger_store || (spot_ledger_opening_ready && !spot_ledger_reconcile_gate.blocks_risk_increase())) &&
+                    feed.validity == SupervisedFeedInvalidReason::None && pipeline->depth_manager().state() == DepthState::Tracking &&
+                    private_pipeline->recovery().state() == RunState::Ready &&
+                    private_pipeline->readiness().barrier().state() == BarrierState::Reconciled) {
+                    const auto clock = issue_clock_ready_token(client.clock_publisher(), fetch_clock_pair());
+                    const PreflightEnvironment scope_environment{&verified_evidence.chain(), &rules, kProbeBaseAsset,
+                        kProbeQuoteAsset, true, true, 0, static_cast<std::uint32_t>(poll_ticks), steady_ms, scope_submit_port};
+                    if (clock && !scope_runtime->service_order(*private_pipeline, scope_environment, *book, clock->server_ms())) {
+                        exit_code = 2;
+                        break;
+                    }
+                }
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "Scope process stopped (%s).\n", e.what());
+                exit_code = 2;
+                break;
+            }
+        } else if (!startup_probe_done && startup_probe_attempts < kStartupProbeMaxAttempts && now_ms >= next_startup_probe_ms &&
             private_pipeline->readiness().barrier().state() == BarrierState::Reconciled &&
             private_pipeline->recovery().state() == RunState::Ready && pipeline->depth_manager().state() == DepthState::Tracking &&
             feed.validity == SupervisedFeedInvalidReason::None) {
@@ -1156,7 +1898,13 @@ int main(int argc, char* argv[]) {
     // One last hot pass on this thread, with no session left that could push anything: whatever the stream delivered while
     // it was stopping is drained (and made durable, or refused) before the report. No reconcile pass: it would start a REST
     // round trip nobody waits for.
+    if (user_data_hold) {
+        user_data_hold->release_all();  // what the relay still holds is late, not lost: it goes on before the last pass
+        user_data_hold->pump(PrivateSession::steady_now_ms());
+        user_data_hold->release_all();
+    }
     private_pipeline->hot_tick(PrivateSession::steady_now_ms(), reconcile_wall_now_ms());
+    fill_context.set_track_tap();
 
     std::printf("\n=== Stats ===\n");
     std::printf("Loop ticks: %" PRIu64 "  preflight probes: %" PRIu64
@@ -1198,11 +1946,16 @@ int main(int argc, char* argv[]) {
     }
 
     print_private_stream_report(*private_pipeline, ws_factory, account_fetcher, kill_switch, watch, probes);
+    if (spot_ledger_feeder) {
+        print_spot_ledger_reconcile_gate(spot_ledger_reconcile_gate, spot_ledger_order_side ? &*spot_ledger_order_side : nullptr);
+        print_spot_ledger_report(*spot_ledger_feeder, *spot_ledger_store, spot_ledger_opening_ready,
+                                 private_pipeline->holder().view(), environment == StoreEnvironment::Testnet);
+    }
 
     private_pipeline.reset();    // it points at the store: let go of it first
+    scope_runtime.reset();
+    scope_execution.reset();
     durable_audit_sink.reset();  // close before removing the temp file
-    key_ring.reset();
-    remove_durable_audit_files(durable_audit_path);
 
     return exit_code;
 }

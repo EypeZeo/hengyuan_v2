@@ -50,7 +50,9 @@
 #pragma once
 
 #include <hengyuan/audit_archive_format.hpp>
+#include <hengyuan/cancel_prepared.hpp>
 #include <hengyuan/control_plane_frame_codec.hpp>
+#include <hengyuan/durable_anchor_file.hpp>
 #include <hengyuan/durable_control_plane.hpp>
 #include <hengyuan/durable_frame_codec.hpp>
 #include <hengyuan/durable_log_store.hpp>
@@ -62,6 +64,9 @@
 #include <hengyuan/order_lifecycle.hpp>
 #include <hengyuan/position_truth.hpp>
 #include <hengyuan/secure_wipe.hpp>
+#include <hengyuan/store_binding.hpp>
+#include <hengyuan/account_risk_audit.hpp>
+#include <hengyuan/trade_scope_audit.hpp>
 
 #include <array>
 #include <cstdio>
@@ -180,6 +185,66 @@ inline bool decode_tip_anchor(std::span<const std::byte> in, std::span<const std
     out.mac = mac;
     out.key_id = key_id;
     return true;
+}
+
+// AUDIT-TIP-01: the main tip file (`<log>.tip`) comes in two layouts.
+//   Legacy:  exactly kTipAnchorSize bytes, one record, replaced whole (tmp file, flush, rename) on every append. Every store written before this
+//            change has it, and every reader below still reads it.
+//   TwoSlot: exactly DurableAnchorFile::kFileSize bytes -- two slots of DurableAnchorFile::kSlotSize bytes, each holding one record at its start
+//            (the rest zeros) -- overwritten in place, one slot per append, never the slot that holds the newest authenticated record. A write that
+//            tears can therefore only hurt the slot that was being written; the other still holds the previous record.
+// The record itself (format, MAC, key_id) is unchanged in both: kTipAnchorFormatVersion stays 1. What a reader must NOT do with a TwoSlot file is treat
+// it as one record, or pick a slot by position: the newest valid record is the authenticated one with the highest sequence number.
+enum class TipFileLayout : std::uint8_t { Legacy = 0, TwoSlot = 1 };
+
+struct SelectedTipAnchor {
+    TipFileLayout layout{TipFileLayout::Legacy};
+    DecodedTipAnchor anchor{};
+    std::size_t slot{0};                                 // TwoSlot only: the slot that holds `anchor`
+    std::array<std::byte, kTipAnchorSize> record{};      // the stored bytes of `anchor`
+};
+
+// Picks the newest authenticated record of the tip file whose whole content is `file`. False = none: the file is of neither layout's size, or no
+// record in it authenticates under a key of `ring` (the same "tampered or unreadable" every caller already maps to Corrupt / AnchorInvalid).
+// Equal sequence numbers (a re-anchor of the same frame under a new key, KEY-ROTATE-008) go to the record signed under `preferred_key_id` when
+// exactly one is, else to the lower slot.
+inline bool select_tip_anchor(std::span<const std::byte> file, const KeyRing& ring, std::uint32_t preferred_key_id,
+                              SelectedTipAnchor& out) noexcept {
+    std::size_t slots = 0;
+    std::size_t stride = 0;
+    TipFileLayout layout = TipFileLayout::Legacy;
+    if (file.size() == kTipAnchorSize) {
+        slots = 1;
+        stride = 0;
+    } else if (file.size() == DurableAnchorFile::kFileSize) {
+        slots = DurableAnchorFile::kSlots;
+        stride = DurableAnchorFile::kSlotSize;
+        layout = TipFileLayout::TwoSlot;
+    } else {
+        return false;
+    }
+    bool found = false;
+    for (std::size_t i = 0; i < slots; ++i) {
+        const std::span<const std::byte> record = file.subspan(i * stride, kTipAnchorSize);
+        std::uint32_t key_id = 0;
+        std::array<std::byte, kKeyBlockSize> key_block{};
+        ScopedSecureWipe wipe_key_block(key_block);
+        DecodedTipAnchor decoded{};
+        if (!peek_tip_anchor_key_id(record, key_id) || !ring.active_key(key_id, key_block) ||
+            !decode_tip_anchor(record, std::span<const std::byte>(key_block.data(), key_block.size()), decoded)) {
+            continue;
+        }
+        const bool better = !found || decoded.sequence_number > out.anchor.sequence_number ||
+                            (decoded.sequence_number == out.anchor.sequence_number && decoded.key_id == preferred_key_id &&
+                             out.anchor.key_id != preferred_key_id);
+        if (!better) continue;
+        found = true;
+        out.layout = layout;
+        out.anchor = decoded;
+        out.slot = i;
+        std::copy(record.begin(), record.end(), out.record.begin());
+    }
+    return found;
 }
 
 // The scan status once recovery has dealt with the bytes after the last complete frame (SAFE-03 crash-window slice,
@@ -434,6 +499,7 @@ public:
         : log_store_(path, path + ".lock", path + ".tip"),
           rotation_log_store_(path + ".keyrotations", path + ".keyrotations.lock", path + ".keyrotations.tip"),
           store_identity_store_(path + ".storeid", path + ".storeid.lock", path + ".storeid.tip"),
+          tip_file_(path + ".tip"),
           key_ring_(key_ring),
           active_key_id_(active_key_id),
           max_intent_orphans_(max_intent_orphans < kMaxIntentOrphans ? max_intent_orphans : kMaxIntentOrphans),
@@ -571,6 +637,52 @@ public:
     // Format used by append_durable(). Recovery selects v6 once it finds v6 frames or verifies an S7 migration archive.
     std::uint8_t write_format_version() const noexcept { return write_version_; }
 
+    bool trade_scope_writes_available() const noexcept {
+        return log_open_ && !fenced_ && !store_identity_degraded_ && !trade_scope_write_uncertain_ &&
+               open_mode_ == AuditSinkOpenMode::Trading && never_sent_writes_ == NeverSentWrites::Enabled;
+    }
+
+    std::uint64_t trade_scope_high_water() const noexcept { return trade_scopes_.high_water(); }
+    std::uint64_t active_trade_scope_serial() const noexcept { return trade_scopes_.active_serial(); }
+    std::span<const trade_scope_audit::Balance> trade_scope_balances() const noexcept { return trade_scopes_.balances(); }
+
+    const trade_scope_audit::Balance* trade_scope_balance(std::uint64_t serial) const noexcept {
+        return trade_scopes_.find(serial);
+    }
+
+    const account_risk_audit::Ledger& account_risk() const noexcept { return account_risk_; }
+
+    AuditAppendResult append_account_risk_policy(const VerifiedAccountRiskPolicy& verified, std::uint32_t symbol_id,
+                                                 std::int64_t now_ms) noexcept {
+        if (!trade_scope_writes_available()) return {};
+        const auto& policy = verified.policy();
+        const auto& subject = policy.store;
+        const auto binding = read_binding();
+        if (judge_store_binding(binding, subject.environment, subject.account_uid) != BindingJudgement::Match ||
+            subject.store_uuid_lo != store_uuid_lo_ || subject.store_uuid_hi != store_uuid_hi_) return {};
+        const account_risk_audit::Policy stored{policy.limits, symbol_id};
+        return append_scope_control(account_risk_audit::policy_record(stored, now_ms), now_ms);
+    }
+
+    AuditAppendResult append_trade_scope_install(const TradeScopeGrant& grant, std::uint32_t symbol_id,
+                                                std::int64_t now_ms) noexcept {
+        if (!trade_scope_writes_available() || !valid_trade_scope_grant(grant)) return {};
+        if (const auto& policy = account_risk_.policy(); policy &&
+            (grant.binding.policy_version != policy->limits.version || symbol_id != policy->symbol_id ||
+             std::string_view(grant.symbol.data()) != kAccountRiskSymbol)) return {};
+        const auto binding = read_binding();
+        const auto& subject = grant.binding.store;
+        if (judge_store_binding(binding, subject.environment, subject.account_uid) != BindingJudgement::Match ||
+            subject.store_uuid_lo != store_uuid_lo_ || subject.store_uuid_hi != store_uuid_hi_) return {};
+        return append_scope_control(trade_scope_audit::install_record(grant, symbol_id, now_ms), now_ms);
+    }
+
+    AuditAppendResult append_trade_scope_revocation(std::uint64_t serial, std::int64_t now_ms) noexcept {
+        if (!trade_scope_writes_available()) return {};
+        return append_scope_control(trade_scope_audit::control_record(AuditEventType::TradeScopeRevoked, serial, now_ms),
+                                    now_ms);
+    }
+
     // SAFE-03 crash-window slice (blueprint L-36): how many bytes of a torn tail -- the partial frame a crash in the
     // middle of an append left behind -- recovery cut off the end of the main log (and, for the second accessor, off
     // the key-rotation sidecar) before the first new append. append_durable() appends at the PHYSICAL end of the
@@ -587,10 +699,104 @@ public:
     // auto-retries. now_ms is caller-supplied (this codebase's established
     // clock-injection style, not read from a global clock here).
     AuditAppendResult append_durable(const AuditRecord& rec, std::int64_t now_ms) noexcept {
-        if (rec.event_type == AuditEventType::OrderIntentCreated) {
-            if (!attempt_watermark_.permits(rec.client_order_id)) return {};
+        const auto type = rec.event_type;
+        if (type == AuditEventType::OrderCancelPrepared || type == AuditEventType::OrderCancelNotSent ||
+            type == AuditEventType::AccountRiskPolicyInstalled || trade_scope_audit::is_control_event(type)) return {};
+        if (type == AuditEventType::OrderIntentCreated && !attempt_watermark_.permits(rec.client_order_id)) return {};
+
+        const bool legacy = rec.mode == ExecutionMode::Live && type == AuditEventType::OrderSubmitPrepared;
+        const bool account_prepared = account_risk_audit::is_account_prepared(type);
+        const bool scoped = trade_scope_audit::is_scoped_prepared(type);
+        if (account_risk_.policy() && (legacy || type == AuditEventType::OrderScopedPrepared)) return {};
+
+        std::optional<std::int64_t> charge;
+        std::optional<account_risk_audit::Debit> debit;
+        if (scoped || account_prepared) {
+            if (!trade_scope_writes_available()) return {};
+            if (scoped) {
+                charge = trade_scopes_.charge_for(rec);
+                if (!charge) return {};
+            }
+            if (account_prepared) {
+                debit = account_risk_.debit_for(rec, now_ms);
+                if (!debit) return {};
+            }
         }
-        return append_impl(rec, now_ms, write_version_);
+
+        const auto result = append_impl(rec, now_ms, write_version_);
+        if (scoped || account_prepared) {
+            if (!result.acked()) {
+                trade_scope_write_uncertain_ = true;
+                return result;
+            }
+            const auto serial = scoped ? trade_scope_audit::serial_of(rec) : 0;
+            if (charge && !trade_scopes_.charge(serial, *charge)) {
+                trade_scope_write_uncertain_ = true;
+                return {};
+            }
+            if (debit) {
+                account_risk_.charge(*debit);
+            } else {
+                debit = account_risk_.charge_legacy(now_ms, *charge);
+            }
+            last_scope_charge_ = {serial, charge.value_or(0), *debit, {}};
+            std::memcpy(last_scope_charge_.order.id, rec.client_order_id, kClientOrderIdLen + 1);
+        }
+        if (legacy && result.acked()) account_risk_.note_unmetered(now_ms);
+        return result;
+    }
+
+    // The first append after an exclusive open may prepare a recovered working order.
+    // No subsequent append can use a checkpoint that is stale relative to this store.
+    AuditAppendResult append_cancel_prepared(std::string_view coid, const ClientOrderId& alias,
+                                            const SymbolRules& rules, std::int64_t now_ms) noexcept {
+        if (open_mode_ != AuditSinkOpenMode::Trading || fenced_ || !log_open_ || appended_since_recovery_ ||
+            now_ms <= 0 || coid.empty() || alias.id[kClientOrderIdLen] != '\0' ||
+            rules.symbol[kSymbolNameLen - 1] != '\0') return {};
+        const auto alias_view = alias.view();
+        const auto symbol = rules.symbol_name();
+        if (!cancel_prepared::valid_alias(alias_view) || !cancel_prepared::valid_symbol(symbol)) return {};
+
+        auto entries = std::span(checkpoints_).first(checkpoint_count_);
+        const auto found = std::find_if(entries.begin(), entries.end(),
+                                        [coid](const auto& cp) { return cp.client_order_id.view() == coid; });
+        if (found == entries.end() || found->pending_cancel.present() || found->exchange_order_id_conflict) return {};
+        auto& cp = *found;
+        AuditRecord record{};
+        record.event_type = AuditEventType::OrderCancelPrepared;
+        record.mode = ExecutionMode::Live;
+        record.timestamp_ms = now_ms;
+        record.set_client_order_id(coid);
+        record.resulting_state = OrderState::CancelRequested;
+        record.symbol_id = cp.symbol_id;
+        record.side = cp.side;
+        record.exchange_order_id = cp.exchange_order_id;
+        record.price_ticks = cp.intended_price_ticks;
+        record.qty_ticks = cp.intended_qty_ticks;
+        record.filled_qty_ticks = cp.filled_qty_ticks;
+        record.avg_fill_price_ticks = cp.avg_fill_price_ticks;
+        static_assert(kClientOrderIdLen + kSymbolNameLen < sizeof(record.detail_msg));
+        std::memcpy(record.detail_msg, alias_view.data(), alias_view.size());
+        record.detail_msg[alias_view.size()] = '|';
+        std::memcpy(record.detail_msg + alias_view.size() + 1, symbol.data(), symbol.size());
+        record.detail_code = (static_cast<std::uint32_t>(rules.price_scale) << 16) |
+                             (static_cast<std::uint32_t>(rules.qty_scale) << 8) | rules.quote_scale;
+        const auto pending = cancel_prepared::decode(record);
+        if (!pending || !cancel_prepared::matches_working_order(
+                            record, cp.resulting_state, cp.mode, cp.symbol_id, cp.side, cp.intended_price_ticks,
+                            cp.intended_qty_ticks, cp.exchange_order_id, cp.filled_qty_ticks, cp.avg_fill_price_ticks)) return {};
+
+        const auto result = append_impl(record, now_ms, kFrameFormatVersionV6);
+        if (result.acked()) {
+            write_version_ = kFrameFormatVersionV6;
+            auto restoration = record;
+            restoration.event_type = AuditEventType::OrderCancelNotSent;
+            restoration.resulting_state = cp.resulting_state;
+            cancel_restore_ = CancelRestore{restoration, static_cast<std::size_t>(found - entries.begin()), result.sequence};
+            cp.pending_cancel = *pending;
+            cp.resulting_state = OrderState::CancelRequested;
+        }
+        return result;
     }
 
     // D5 / R3-0 (docs/OPERATOR_RESOLUTION_DESIGN.md 6 step 7): the ONLY way an OrderOperatorResolved frame gets into a log,
@@ -715,6 +921,15 @@ public:
         // A failed closure may reach disk; prevent restarting its generated identity.
         attempt_watermark_.observe(rec.client_order_id);
         out.append = append_impl(rec, now_ms, kFrameFormatVersionV6);
+        if (last_scope_charge_.order.view() == rec.client_order_id) {
+            const auto& charge = last_scope_charge_;
+            if (out.append.acked() && (charge.serial == 0 || trade_scopes_.refund(charge.serial, charge.amount)) &&
+                account_risk_.refund(charge.account)) {
+                last_scope_charge_ = {};
+            } else {
+                trade_scope_write_uncertain_ = true;
+            }
+        }
         if (!out.append.acked()) {
             out.status = NeverSentAppendStatus::AppendFailed;
             return out;
@@ -739,9 +954,90 @@ public:
     }
 
 private:
-    // The one place a frame is appended. `version` is the format version of THIS frame: append_durable() passes the
-    // store's write version, append_operator_resolution() and append_never_sent() pass 6. (test_operator_resolution_guard.cpp
-    // pins all three callers.)
+    friend class BinancePrivateRestClient;
+
+    AuditAppendResult append_scope_control(const AuditRecord& record, std::int64_t now_ms) noexcept {
+        const bool account = record.event_type == AuditEventType::AccountRiskPolicyInstalled;
+        const auto policy = account ? account_risk_audit::decode_policy(record) : std::nullopt;
+        if (account) {
+            if (!policy || !account_risk_.can_install(*policy)) return {};
+        } else {
+            try {
+                if (!trade_scopes_.stage_control(record)) return {};
+            } catch (...) {
+                return {};
+            }
+        }
+        const auto result = append_impl(record, now_ms, kFrameFormatVersionV6);
+        if (policy) {
+            if (result.acked()) {
+                account_risk_.install(*policy);
+                trade_scopes_.retire_active();
+            }
+        } else {
+            trade_scopes_.finish_control(record, result.acked());
+        }
+        if (!result.acked()) {
+            trade_scope_write_uncertain_ = true;
+            return result;
+        }
+        write_version_ = kFrameFormatVersionV6;
+        return result;
+    }
+
+    // The execution owner has quiesced the original writers and transferred the sink.
+    // Refresh the checkpoints without releasing the process lock or opening another path.
+    bool prepare_cancel_handoff() noexcept {
+        if (!log_open_ || fenced_ || open_mode_ != AuditSinkOpenMode::Trading || cancel_restore_) return false;
+        const auto expected_sequence = next_sequence_;
+        next_sequence_ = 0;
+        checkpoint_count_ = 0;
+        checkpoint_resolved_.fill(false);
+        session_resolved_count_ = 0;
+        operator_resolved_count_ = 0;
+        recovery_overflow_ = {};
+        intent_orphan_count_ = 0;
+        never_sent_count_ = 0;
+        torn_tail_bytes_ = 0;
+        attempt_watermark_ = {};
+        observed_key_id_count_ = 0;
+        interrupted_rotation_ = false;
+        recovery_status_ = run_recovery_scan(log_store_.log_path());
+        if ((recovery_status_ != RecoveryScanStatus::Clean && recovery_status_ != RecoveryScanStatus::Recovered) ||
+            next_sequence_ != expected_sequence) {
+            fenced_ = true;
+            fence_reason_ = FenceReason::IoError;
+            return false;
+        }
+        appended_since_recovery_ = false;
+        return true;
+    }
+
+    struct CancelRestore {
+        AuditRecord record;
+        std::size_t checkpoint_index;
+        std::uint64_t prepared_sequence;
+    };
+
+    // Only the transport caller can attest that its synchronous cancel never reached the write stage.
+    // A recovered preparation has no such authority, even when the order still appears to be working.
+    AuditAppendResult append_cancel_not_sent(std::int64_t now_ms) noexcept {
+        if (!cancel_restore_ || next_sequence_ == 0 ||
+            next_sequence_ - 1 != cancel_restore_->prepared_sequence) return {};
+        auto restore = *cancel_restore_;
+        cancel_restore_.reset();
+        restore.record.timestamp_ms = now_ms;
+        const auto result = append_impl(restore.record, now_ms, write_version_);
+        if (result.acked()) {
+            auto& cp = checkpoints_[restore.checkpoint_index];
+            cp.pending_cancel = {};
+            cp.resulting_state = restore.record.resulting_state;
+        }
+        return result;
+    }
+
+    // The generic writer passes the store version. The typed writers for cancel preparation,
+    // operator resolution and NeverSent pass v6.
     AuditAppendResult append_impl(const AuditRecord& rec, std::int64_t now_ms, std::uint8_t version) noexcept {
         AuditAppendResult result{};
         if (fenced_ || !log_open_) {
@@ -749,6 +1045,7 @@ private:
             return result;
         }
 
+        appended_since_recovery_ = true;
         if (next_sequence_ >= max_order_frames_) {
             fenced_ = true;
             fence_reason_ = FenceReason::LogLimit;
@@ -795,7 +1092,7 @@ private:
 
         if (!write_tip_anchor(next_sequence_, this_mac, active_key_id_, hmac_key)) {
             fenced_ = true;
-            fence_reason_ = (log_store_.last_write_status() == IoWriteStatus::DiskFull)
+            fence_reason_ = (tip_write_status() == IoWriteStatus::DiskFull)
                                  ? FenceReason::DiskFull
                                  : FenceReason::IoError;
             result.status = AuditAppendResult::Status::Failed;
@@ -929,7 +1226,7 @@ public:
         if (next_sequence_ != 0) {
             if (!write_tip_anchor(next_sequence_ - 1, tip_mac_, new_key_id, new_hmac_key)) {
                 fenced_ = true;  // genuine I/O failure -- same self-fencing discipline as append_durable()
-                fence_reason_ = (log_store_.last_write_status() == IoWriteStatus::DiskFull)
+                fence_reason_ = (tip_write_status() == IoWriteStatus::DiskFull)
                                      ? FenceReason::DiskFull
                                      : FenceReason::IoError;
                 return false;
@@ -952,6 +1249,10 @@ public:
     // "not currently established".
     std::uint64_t store_uuid_lo() const noexcept { return store_uuid_lo_; }
     std::uint64_t store_uuid_hi() const noexcept { return store_uuid_hi_; }
+
+    StoreBindingRead read_binding() const noexcept {
+        return read_store_binding(log_store_.log_path(), key_ring_, store_uuid_lo_, store_uuid_hi_);
+    }
     // True iff the store-identity sidecar could not be established/verified
     // (corrupt file, or a first-time generation whose durable write failed).
     // Never affects fenced()/append_durable()'s core correctness -- it only
@@ -995,6 +1296,10 @@ private:
     // --- Per-COID replay state, scan-local only (never persisted as
     // instance state beyond the final checkpoints_ output) ---
     struct ReplayState {
+        std::uint64_t scope_serial{0};
+        std::int64_t scope_charge{0};
+        account_risk_audit::Debit account_debit{};
+        bool intent_created{false};
         bool established{false};
         OrderState state{OrderState::Intent};
         std::int64_t intended_price_ticks{0};
@@ -1011,6 +1316,10 @@ private:
         ExecutionMode mode{ExecutionMode::DryRun};
         // D5 / R1: an OrderOperatorResolved frame was accepted for this COID. It must be that COID's last frame.
         bool operator_resolved{false};
+        PendingSpotCancel pending_cancel{};
+        bool exchange_order_id_conflict{false};
+        OrderState before_cancel{OrderState::Intent};
+        std::uint64_t cancel_prepared_sequence{0};
         // (No flag for an accepted OrderNeverSent frame: see the scan, where the state NeverSent does that job.)
         // R-10 / L-30: the header time of the FIRST frame that put this order in Submitting and in
         // Ambiguous, kept only when that frame's time is a ServerCorrectedUtc reading (anything
@@ -1145,6 +1454,9 @@ private:
     }
 
     RecoveryScanStatus run_recovery_scan_impl(const std::string& path) {
+        trade_scopes_ = {};
+        account_risk_ = {};
+        last_scope_charge_ = {};
         std::vector<std::byte> content;
         if (!read_entire_log(content)) return RecoveryScanStatus::IoError;
         std::optional<detail::DecodedTipAnchor> archive_tip;
@@ -1227,6 +1539,26 @@ private:
             }
             max_version_seen = frame.format_version;
 
+            const auto type = frame.record.event_type;
+            const auto utc_ms = frame_wall_time_ms(frame.time_kind, frame.recorded_utc_ms);
+            if (type == AuditEventType::AccountRiskPolicyInstalled || trade_scope_audit::is_control_event(type)) {
+                if (type == AuditEventType::AccountRiskPolicyInstalled) {
+                    const auto policy = account_risk_audit::decode_policy(frame.record);
+                    if (!policy || !account_risk_.can_install(*policy) || frame.record.timestamp_ms != utc_ms)
+                        return RecoveryScanStatus::Corrupt;
+                    account_risk_.install(*policy);
+                    trade_scopes_.retire_active();
+                } else {
+                    if (!trade_scopes_.stage_control(frame.record)) return RecoveryScanStatus::Corrupt;
+                    trade_scopes_.finish_control(frame.record, true);
+                }
+                macs_by_sequence.push_back(frame.mac);
+                running_prev_mac = frame.mac;
+                ++expected_seq;
+                offset += frame_size;
+                continue;
+            }
+
             std::string coid(frame.record.client_order_id);
             if (frame.record.event_type == AuditEventType::OrderNeverSent) attempt_watermark_.observe(coid);
             auto [it, inserted] = per_coid.try_emplace(coid);
@@ -1249,13 +1581,75 @@ private:
             if (!never_sent::pairing_holds(frame.record)) return RecoveryScanStatus::Corrupt;
             const bool operator_frame = frame.record.event_type == AuditEventType::OrderOperatorResolved;
             const bool never_sent_frame = frame.record.event_type == AuditEventType::OrderNeverSent;
-            if (!rs.established) {
+            const bool cancel_frame = frame.record.event_type == AuditEventType::OrderCancelPrepared;
+            if (rs.pending_cancel.present() &&
+                (frame.record.filled_qty_ticks < rs.filled_qty_ticks ||
+                 frame.record.filled_qty_ticks > rs.intended_qty_ticks)) {
+                return RecoveryScanStatus::Corrupt;
+            }
+            const bool scoped = trade_scope_audit::is_scoped_prepared(type);
+            const bool account_prepared = account_risk_audit::is_account_prepared(type);
+            const bool legacy = frame.record.mode == ExecutionMode::Live && type == AuditEventType::OrderSubmitPrepared;
+            if (account_risk_.policy() && (legacy || type == AuditEventType::OrderScopedPrepared))
+                return RecoveryScanStatus::Corrupt;
+            if (legacy) account_risk_.note_unmetered(utc_ms);
+            if (scoped || account_prepared) {
+                const auto& record = frame.record;
+                if (!rs.established || !rs.intent_created || rs.state != OrderState::Intent ||
+                    rs.exchange_order_id != 0 || rs.filled_qty_ticks != 0 ||
+                    rs.symbol_id != record.symbol_id || rs.side != record.side || rs.mode != record.mode ||
+                    rs.intended_price_ticks != record.price_ticks || rs.intended_qty_ticks != record.qty_ticks)
+                    return RecoveryScanStatus::Corrupt;
+                if (scoped) {
+                    const auto charge = trade_scopes_.charge_for(record);
+                    rs.scope_serial = trade_scope_audit::serial_of(record);
+                    if (!charge || !trade_scopes_.charge(rs.scope_serial, *charge)) return RecoveryScanStatus::Corrupt;
+                    rs.scope_charge = *charge;
+                }
+                if (account_prepared) {
+                    const auto debit = account_risk_.debit_for(record, utc_ms);
+                    if (!debit) return RecoveryScanStatus::Corrupt;
+                    account_risk_.charge(*debit);
+                    rs.account_debit = *debit;
+                } else {
+                    rs.account_debit = account_risk_.charge_legacy(utc_ms, rs.scope_charge);
+                }
+                rs.state = OrderState::Submitting;
+            } else if (rs.scope_serial != 0 && type == AuditEventType::OrderSubmitPrepared) {
+                return RecoveryScanStatus::Corrupt;
+            } else if (cancel_frame) {
+                const auto pending = cancel_prepared::decode(frame.record);
+                if (!rs.established || rs.pending_cancel.present() || rs.exchange_order_id_conflict || !pending ||
+                    !cancel_prepared::matches_working_order(
+                        frame.record, rs.state, rs.mode, rs.symbol_id, rs.side, rs.intended_price_ticks,
+                        rs.intended_qty_ticks, rs.exchange_order_id, rs.filled_qty_ticks, rs.avg_fill_price_ticks)) {
+                    return RecoveryScanStatus::Corrupt;
+                }
+                rs.pending_cancel = *pending;
+                rs.before_cancel = rs.state;
+                rs.cancel_prepared_sequence = frame.sequence_number;
+                rs.state = OrderState::CancelRequested;
+            } else if (frame.record.event_type == AuditEventType::OrderCancelNotSent) {
+                const auto restored = cancel_prepared::decode(frame.record);
+                if (!rs.pending_cancel.present() || rs.state != OrderState::CancelRequested || !restored ||
+                    frame.sequence_number == 0 || frame.sequence_number - 1 != rs.cancel_prepared_sequence ||
+                    frame.record.resulting_state != rs.before_cancel ||
+                    !cancel_prepared::same_identity(*restored, rs.pending_cancel) ||
+                    !cancel_prepared::matches_working_order(
+                        frame.record, rs.before_cancel, rs.mode, rs.symbol_id, rs.side, rs.intended_price_ticks,
+                        rs.intended_qty_ticks, rs.exchange_order_id, rs.filled_qty_ticks, rs.avg_fill_price_ticks)) {
+                    return RecoveryScanStatus::Corrupt;
+                }
+                rs.state = rs.before_cancel;
+                rs.pending_cancel = {};
+            } else if (!rs.established) {
                 // A COID starts with its Intent frame. The operator event is never one: refused even when it
                 // claims resulting_state Intent. (The OrderNeverSent event is refused by the pairing rule above and the
                 // Intent requirement below: it cannot carry the state Intent, and the state NeverSent is not Intent.)
                 if (operator_frame) return RecoveryScanStatus::Corrupt;
                 if (frame.record.resulting_state != OrderState::Intent) return RecoveryScanStatus::Corrupt;
                 rs.established = true;
+                rs.intent_created = frame.record.event_type == AuditEventType::OrderIntentCreated;
                 rs.state = OrderState::Intent;
                 rs.intended_price_ticks = frame.record.price_ticks;
                 rs.intended_qty_ticks = frame.record.qty_ticks;
@@ -1287,6 +1681,9 @@ private:
                 if (never_sent::check_closure(closure_target_of(rs), frame.record) != never_sent::ClosureCheck::Ok) {
                     return RecoveryScanStatus::Corrupt;
                 }
+                if (rs.scope_serial != 0 && !trade_scopes_.refund(rs.scope_serial, rs.scope_charge))
+                    return RecoveryScanStatus::Corrupt;
+                if (!account_risk_.refund(rs.account_debit)) return RecoveryScanStatus::Corrupt;
                 rs.state = OrderState::NeverSent;
                 ++never_sent_count_;
             } else if (frame.record.resulting_state == rs.state) {
@@ -1302,7 +1699,12 @@ private:
                 rs.filled_qty_ticks = frame.record.filled_qty_ticks;
                 rs.avg_fill_price_ticks = frame.record.avg_fill_price_ticks;
             }
-            if (frame.record.exchange_order_id != 0) rs.exchange_order_id = frame.record.exchange_order_id;
+            if (frame.record.exchange_order_id != 0) {
+                const bool conflict = rs.exchange_order_id != 0 && frame.record.exchange_order_id != rs.exchange_order_id;
+                if (conflict && rs.pending_cancel.present()) return RecoveryScanStatus::Corrupt;
+                rs.exchange_order_id_conflict |= conflict;
+                rs.exchange_order_id = frame.record.exchange_order_id;
+            }
 
             // R-10 / L-30: remember when the order first entered Submitting and Ambiguous -- the
             // MAC-verified header time, and only if it is a wall time (frame_wall_time_ms(): any
@@ -1350,6 +1752,7 @@ private:
 
         next_sequence_ = expected_seq;
         tip_mac_ = macs_by_sequence.back();
+        trade_scopes_.retire_active();
         // D5 / R1: from here on this sink writes the version its store's tip already has -- 5 for every store that
         // exists today, 6 only once a v6 frame is in the log. That is what keeps the "versions never go back" rule
         // above consistent with this class's own appends: the first v6 frame (the operator tool's) followed by the
@@ -1415,12 +1818,15 @@ private:
             // outcome ever landed" order means genuinely uncertain, not safely
             // still-in-progress.
             cp.resulting_state = (rs.state == OrderState::Submitting) ? OrderState::Ambiguous : rs.state;
+            cp.pending_cancel = rs.pending_cancel;
+            if (cp.pending_cancel.present()) cp.resulting_state = OrderState::CancelRequested;
             cp.intended_price_ticks = rs.intended_price_ticks;
             cp.intended_qty_ticks = rs.intended_qty_ticks;
             cp.filled_qty_ticks = rs.filled_qty_ticks;
             cp.avg_fill_price_ticks = rs.avg_fill_price_ticks;
             cp.symbol_id = rs.symbol_id;
             cp.exchange_order_id = rs.exchange_order_id;
+            cp.exchange_order_id_conflict = rs.exchange_order_id_conflict;
             cp.side = rs.side;
             // D5 / R3-0: two facts the scan already holds and used to drop (OrderRecoveryCheckpoint's own comment says why
             // the offline operator tool needs them). submitting_utc_ms is the first Submitting frame's time, kept only
@@ -1467,24 +1873,15 @@ private:
             return RecoveryScanStatus::Corrupt;  // anchor claims a tip; log has none
         }
 
-        // Peek the anchor's OWN key_id (Phase 2, docs/SPEC_INVARIANTS.md) --
-        // do not assume it must be active_key_id_. A tip-anchor is always
-        // atomically replaced whole, so a peek failure here is unconditionally
-        // Corrupt (unlike a log frame's torn tail, there is no legal partial-
-        // write state to be lenient about).
-        std::uint32_t anchor_key_id = 0;
-        if (!detail::peek_tip_anchor_key_id(anchor_bytes, anchor_key_id)) return RecoveryScanStatus::Corrupt;
-
-        std::array<std::byte, kKeyBlockSize> anchor_key_block{};
-        ScopedSecureWipe wipe_anchor_key_block(anchor_key_block);
-        if (!key_ring_.active_key(anchor_key_id, anchor_key_block)) return RecoveryScanStatus::Corrupt;
-
-        detail::DecodedTipAnchor anchor{};
-        if (!detail::decode_tip_anchor(
-                anchor_bytes, std::span<const std::byte>(anchor_key_block.data(), anchor_key_block.size()),
-                anchor)) {
-            return RecoveryScanStatus::Corrupt;
-        }
+        // Pick the newest authenticated record (AUDIT-TIP-01): the whole file in a Legacy store, the better of two slots in a TwoSlot one. Each
+        // record's OWN key_id is peeked to choose its key (Phase 2, docs/SPEC_INVARIANTS.md) -- never assumed to be active_key_id_. No record that
+        // authenticates, a file of neither size, an unknown key: unconditionally Corrupt. A torn SLOT is not that: the other slot still holds the
+        // previous record, and the late-fsync rule below takes it from there.
+        detail::SelectedTipAnchor selected{};
+        if (!detail::select_tip_anchor(anchor_bytes, key_ring_, active_key_id_, selected)) return RecoveryScanStatus::Corrupt;
+        tip_on_disk_ = selected.layout == detail::TipFileLayout::TwoSlot ? TipOnDisk::TwoSlot : TipOnDisk::Legacy;
+        tip_newest_slot_ = selected.slot;
+        const detail::DecodedTipAnchor anchor = selected.anchor;
 
         // Consistency check: the anchor's own (now MAC-verified) key_id must
         // match what this instance was configured with. A mismatch means the
@@ -1782,12 +2179,31 @@ private:
     // comment for why this ordering matters. append_durable() passes
     // active_key_id_ explicitly; this is a zero-behavior-change signature
     // extension for that existing call site.
+    //
+    // AUDIT-TIP-01: the main tip is overwritten in place, two slots, one per call, never the slot holding the newest record (see
+    // detail::TipFileLayout). The first write of a store whose tip does not exist yet, or is still the older single-record file, publishes the
+    // two-slot file instead (DurableAnchorFile::replace_with: a temporary file, a flush, a rename, a directory flush), once. Every write after
+    // that is one pwrite and one fdatasync (FlushFileBuffers on Windows).
     bool write_tip_anchor(std::uint64_t sequence_number, std::array<std::byte, kMacLen> mac, std::uint32_t key_id,
                           std::span<const std::byte> hmac_key) noexcept {
         std::array<std::byte, kTipAnchorSize> buf{};
         detail::encode_tip_anchor(buf, sequence_number, mac, key_id, hmac_key);
-        return log_store_.write_tip_anchor(buf);
+        if (tip_on_disk_ != TipOnDisk::TwoSlot) {
+            if (!tip_file_.replace_with(buf)) return false;
+            tip_on_disk_ = TipOnDisk::TwoSlot;
+            tip_newest_slot_ = 0;
+            return true;
+        }
+        // Opened at the first write, not at recovery: a store that fails recovery keeps no handle on its tip.
+        if (!tip_file_.is_open() && !tip_file_.open_existing()) return false;
+        const std::size_t slot = (tip_newest_slot_ + 1) % DurableAnchorFile::kSlots;
+        if (!tip_file_.write_slot(slot, buf)) return false;
+        tip_newest_slot_ = slot;
+        return true;
     }
+    // Why the most recent write_tip_anchor() failed: DiskFull or not. (open_existing() failing leaves the previous status: a missing or resized
+    // tip is not a full disk.)
+    IoWriteStatus tip_write_status() const noexcept { return tip_file_.last_write_status(); }
     bool read_tip_anchor(std::vector<std::byte>& out) noexcept { return log_store_.read_tip_anchor(out); }
 
     DurableLogStore log_store_;
@@ -1800,6 +2216,12 @@ private:
     // durability domain" treatment as rotation_log_store_ above; see
     // establish_store_identity()'s doc comment.
     DurableLogStore store_identity_store_;
+    // AUDIT-TIP-01: the main tip (path+".tip"), overwritten in place. log_store_ still owns that path for reading it (read_tip_anchor) and for
+    // nothing else: it no longer writes it.
+    DurableAnchorFile tip_file_;
+    enum class TipOnDisk : std::uint8_t { Absent = 0, Legacy = 1, TwoSlot = 2 };
+    TipOnDisk tip_on_disk_{TipOnDisk::Absent};  // what recovery found, then what the last write left
+    std::size_t tip_newest_slot_{0};            // TwoSlot: the slot holding the newest record. Never the one write_tip_anchor() writes next.
     KeyRing& key_ring_;
     // Phase 4: no longer const -- rotate_active_key() is the one and only
     // place this is ever reassigned, always after durably confirming the
@@ -1814,6 +2236,17 @@ private:
     std::uint64_t next_sequence_{0};
     OrderAttemptWatermark attempt_watermark_{};
     std::array<std::byte, kMacLen> tip_mac_{};
+
+    struct ScopeCharge {
+        std::uint64_t serial{0};
+        std::int64_t amount{0};
+        account_risk_audit::Debit account{};
+        ClientOrderId order{};
+    };
+    trade_scope_audit::Ledger trade_scopes_;
+    account_risk_audit::Ledger account_risk_;
+    ScopeCharge last_scope_charge_{};
+    bool trade_scope_write_uncertain_{false};
 
     std::array<OrderRecoveryCheckpoint, kMaxInFlight> checkpoints_{};
     std::size_t checkpoint_count_{0};
@@ -1837,6 +2270,8 @@ private:
     std::size_t operator_resolved_count_{0};
     RecoveryOverflow recovery_overflow_{};
     std::size_t intent_orphan_count_{0};
+    bool appended_since_recovery_{false};
+    std::optional<CancelRestore> cancel_restore_;
     std::size_t never_sent_count_{0};  // Q23 S2/S3: orders an OrderNeverSent frame closed (see recovered_never_sent())
     std::uint64_t torn_tail_bytes_{0};
     std::uint64_t rotation_torn_tail_bytes_{0};
@@ -1922,6 +2357,8 @@ inline OrderRecord checkpoint_to_order_record(const OrderRecoveryCheckpoint& cp,
     // regardless of the real side -- a minimal PositionTruth folding recovered
     // orders (seed_position_truth(), below) needs the real direction.
     rec.side = cp.side;
+    rec.pending_cancel = cp.pending_cancel;
+    if (cp.pending_cancel.present()) cp.pending_cancel.apply_rules(rec.rules_snapshot_at_submit);
     if (cp.resulting_state == OrderState::Ambiguous) {
         rec.unknown_since_wall_ms = recovered_wall_anchor(cp.unknown_since_utc_ms, now_wall_ms);
         rec.wall_anchor_recovered = (rec.unknown_since_wall_ms != OrderRecord::kClockUnset);

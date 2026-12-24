@@ -172,7 +172,7 @@ python tools/spec_xref_check.py is_exchange_final AuditAppendResult
   - **未接线 = 拒单**（`ctx.readiness == nullptr` → `NotReadyReason::Unwired`），与周围所有可空字段的“未接线 = 行为不变”
     相反，这是刻意的反向：一个忘了接就绪门的调用点不能是静默放行。拒绝落审计环为 `PreflightFailed`，`detail_code` =
     `NotReadyReason`，`detail_msg` = 原因名；先于任何 durable 写入（没有 Intent 帧）、先于任何发送。
-  - 原因的优先级是固定的（`NoProbe` > `KillSwitchNotNormal` > `StartupNotReady` > `FeedDown` / `BarrierSweeping` >
+  - 原因的优先级是固定的（`NoProbe` > `KillSwitchNotNormal` > `TradeScopeInvalidated` > `StartupNotReady` > `FeedDown` / `BarrierSweeping` >
     `ClockNotReady`），`authorize()` 每次决定前先用新读到的 `FeedObservation` 刷新屏障，所以正确性不依赖主循环有没有跑过。
     `GenerationMismatch` 是屏障 `observe()` 之后结构上不可达的防御分支（保留是为了屏障将来被改动时令牌不会悄悄变弱）。
   - 两个 `gate_name()` 穷举 switch（`live_submit_evidence_harness.cpp`、`live_submit_preflight_harness.cpp`）补了 `NotReady` 的
@@ -217,8 +217,25 @@ python tools/spec_xref_check.py is_exchange_final AuditAppendResult
     就会破坏回放或自相矛盾，拒绝）。前缀只在它为真的地方给：`Submitting` 到只有 `Ambiguous` 才到得了的状态，或恢复订单中两种可能末帧不都合法的目标；
     `Accepted`/`PartialFill` 永不补（`→ Ambiguous` 不是边，也不是事实）；影子仍为 `Intent` = 有写者漏了 ACK 点，一律拒绝。**写者侧对每一帧都检查成交量**
     （不降、不超 `intended_qty_ticks`、无意图量则拒绝任何成交），比恢复扫描严——扫描只对“同状态重复帧”检查，状态转移帧只看 `validate_transition()`，所以
-    转移帧上的超量或回退会被它静默接受（蓝图附录 D 的 L-51，随 M4 合入后的文档同步登记；收紧扫描是格式兼容性决定，不在 M4）。已知局限（L-52）：
-    `CancelRequested` 之后的 `PARTIALLY_FILLED` 是 Unreachable（没有这条边），树里还没有撤单路径，有了那天再决定。
+    转移帧上的超量或回退会被它静默接受（蓝图附录 D 的 L-51，随 M4 合入后的文档同步登记；收紧扫描是格式兼容性决定，不在 M4）。任务 1A.7-C0 已补
+    `CancelRequested → Accepted / PartialFill`（L4 §6.6 的撤单未赢观察），同状态累计成交增长也会写帧；REST 的当前快照允许双向收敛，
+    WS 则把无新增成交量的迟到 `NEW/PARTIALLY_FILLED` 判为 Stale，只有更大累计量能证明撤单中的新成交，避免旧报告把状态倒退。
+  - **持久撤单准备**：`OrderCancelPrepared` 属于 v6 订单帧，记录工作单的数字订单号、撤单别名、标的和精度。写入限定为独占打开后对恢复出的实际工作单的首个追加。
+    Testnet 执行入口核对绑定账户和交易所工作状态，收到准备帧 ACK 才发出一次 DELETE。重启查询使用保存的数字订单号和精度。查询仍为工作状态时可持久化累计成交的增长，
+    订单留在撤单待确认状态。终态未写入时保留恢复记录和在途资源。已有的交易所 `PENDING_CANCEL` 观察仍遵循其原有状态转换规则。
+  - **撤单请求未发送**：同步调用确认未进入请求写入阶段后，可在同一独占打开期间追加 v6 的 `OrderCancelNotSent`。该帧必须紧随同一撤单准备帧，并匹配订单身份、
+    撤单别名、原工作状态和累计成交。收到该帧的 ACK 才清除待确认撤单，保留原订单及在途资源。重开日志后可发起新撤单。写入阶段及之后的错误、进程中断或该帧未获确认，
+    均沿用只读恢复流程。
+  - **主进程撤单请求**：`PrivateStreamPipeline::hot_tick()` 在排空订单事件后检查 `Triggered` 或 `Latched`，每次最多暂存一个请求。候选须为日志已确认的实单，
+    处于 `Accepted` 或 `PartialFill`，且具备一致的数字订单号。原撤单尚待确认的订单、模拟订单和身份冲突订单不参与选择。
+    `take_automatic_cancel()` 领取前复查在途代次、熔断修订号和预验授权。授权须匹配环境、账户、存储身份、运行身份和品种，且交易所时间上界在有效期内。
+    同一个在途代次最多领取一次。调用发生在主线程，网络发送由撤单执行器负责。
+  - **Owner 撤单授权**：`OwnerCancelAuthority` 使用预置的环境专用 P-256 公钥验证二进制撤单授权。签名绑定账户、日志身份、进程启动标识、标的、序号与到期时间。
+    安装须使用新鲜的交易所时钟。新授权须使用更高序号，撤销的序号在本次启动期间不可重装。持久执行器重新核对熔断状态与版本、日志身份、交易所账户和已恢复工作单。
+    撤单准备帧获得写盘确认后才可发送。TLS 握手完成后、HTTP 写入前再次检查熔断状态和当前授权。此时失去授权按 `OrderCancelNotSent` 处理。
+  - **撤单日志交接**：主循环领取撤单请求后，停止私有数据流、等待生产者退出并排空剩余事件。随后销毁流水线，将日志对象移交执行器。
+    执行器在原有独占锁内重扫日志并核对最新流水序号。重启时，已有准备帧且结果未知的订单由恢复循环按数字订单号查询，仍在工作的响应保留待确认状态。
+    本地公钥登记绑定已经核验的环境、账户和日志身份，登记文件只可新建。运行时从该文件加载验签公钥。
   - **`UserDataDurablePublisher`**（`binance_user_data_event.hpp`）+ `drain_user_data_events(..., durable)`：一份报告被解析、与本次排空里同一订单的其他报告合并
     （最新的胜出：较新的替换、较旧的丢弃、互相矛盾的拒绝后者；一串成交只落一帧）、按影子规划、写入、ACK 之后才 `consume_delta()`/`apply_fill()` 并写环记录
     （持久模式下环里的记录就是落盘的帧，带**累计**成交量；旧的内存优先路径仍写增量记录）。队头阻塞与对账发布者一致：有观察未持久时排空**什么也不弹**（环满、
@@ -503,10 +520,9 @@ python tools/spec_xref_check.py is_exchange_final AuditAppendResult
       时钟域，生产接线必须先把它定为服务器校正后的 UTC。
     - **仍未覆盖**：路径 ③ `drain_user_data_events()`（同样只写内存审计环；Owner 2026-10-13 决定并入“私网流迁移”
       一起设计，其持久帧同样必须满足回放合法性）；同步 POST 路径（路径 ①）的逐分支复核已补齐（测试
-      LiveSubmitOutcomeAckTest）；读代码时发现的既有缺口，本片不动：
-      `poll_once()` 不再轮询 `CancelRequested` 状态的订单（只轮询 `Ambiguous` 与 `Accepted`/`PartialFill`），
-      所以一旦观察到 `PENDING_CANCEL`，该订单的槽位要等重启才会重新被对账（Binance 现货文档把该状态标为
-      目前未使用）。
+      LiveSubmitOutcomeAckTest）。**后续任务 1A.7-C0 已处理当时的另一个缺口**：`poll_once()` 现在轮询
+      `CancelRequested`，支持其回到 `Accepted`/`PartialFill` 或进入终态；同状态累计成交增长、环满重试和 sweep answered
+      都走统一事件路径。真实 DELETE、撤单结果未知及 Testnet 验收仍不属于该切片。
   - **[SAFE-03 切片 2 已落地：只有 Intent 的孤儿不再是未决订单；重复单在写 Intent 帧之前就被拒]**（SUBMITPORT 规格
     第 9 轮“Intent-only orphans”——规格里写了、代码里从未实现的那一条）：`orchestrate_submit()` 在 Gate 10b 把
     `Intent` 帧持久确认**在** CONFIRM、端口校验、在途登记、真实限流扣费**之前**，所以这些本地拒绝
@@ -1003,8 +1019,16 @@ python tools/spec_xref_check.py is_exchange_final AuditAppendResult
     - 回归范围：六种拒绝原因、关闭返回状态、追加失败、恢复结果、重复订单号、无动态分配，以及 Q19 的拒绝写入成本。发送前最终授权与 Prepared 之后的类 B 拒绝由 S5 实现。
     - 验证（2026-11-14）：MSVC Release 完整构建通过，CTest 登记 3718 项，执行 3715 项、零失败，其中 1 项跳过，另外 3 项禁用；Q19 成本用例显式运行通过。GCC-14 普通构建与 ASan/UBSan 的相关回归通过，规格引用、枚举对应和并发目标检查通过。32 次拒绝的平均耗时：Windows 禁用关闭写入时 4.06 ms，启用时 7.90 ms；WSL2 对应为 6.02 ms 与 11.63 ms。每次日志增长分别为 256 与 512 字节；测量反映该主机的同步文件写入。
 
+  - **SAFE-04 持久熔断**：限制先在内存中生效，收到持久写入确认后才发布已确认状态。写入期间拒绝新增提交授权，撤单循环等待写入结束。操作员重置只有在写入确认后才发布正常状态。持久模式启动时，缺失记录或历史正常记录均转为锁存。无法读取、无法独占或临时文件尚未收敛时，保持锁存并保留原有文件。最终提交授权与状态发布按同一把短锁排序，已经领取最终授权的请求按在途请求处理。
+    - 子进程测试分别在限制写入确认后及限制发布、写入之前异常退出。新进程恢复相同的已确认限制，或从历史正常记录恢复为锁存，并拒绝旧版本的提交授权。TLC 检查 1,348 个不同状态，四项故障变体和两项可达性检查均返回预期结果。参见 [SAFE-04 模型](../formal/README.md#safe-04-persistent-kill-switch-and-final-submit-claim)。
+    - 操作员重置由私有流进程在恢复完成、账户新鲜且当前订阅已对账后消费。重置授权签名绑定环境、账户、存储身份、当前熔断修订号、有效期及本次运行生成的随机值。签名核验后在持久写入的临界区复查修订号、恢复条件和保守估计的交易所时间。持久化失败时保留锁存并推进修订号。原生程序的 `--owner-reset-drill` 使用独立 Testnet 临时存储，参数依次为 P-256 公钥 DER 文件、控制目录、Testnet 只读操作员凭据文件和可选的运行秒数。
+    - 生产重置公钥由 `--enroll-reset-owner PRODUCTION` 登记。命令独占打开已绑定的订单存储，并从该存储读取账户与 UUID。登记文件使用重置专用格式，已有文件时拒绝登记。生产验签实例只为与登记相同的环境、账户和存储签发挑战。
+    - `--owner-reset PRODUCTION` 对已绑定的现有订单存储独占运行，使用本账户只读凭据。程序只接受当前挑战的签名。挑战由本次随机标识、当前熔断修订号和绝对有效期限定，同一挑战只处理一次。状态变化、过期或拒绝后重新生成挑战，持久重置成功后继续处理私有流。
+    - `Triggered` 和 `Latched` 推进 `scope_epoch`，熔断记录把状态与代次一起写入。重置继承限制后的代次，`Armed` 在本次运行中只暂停新的提交。持久模式的冷启动以恢复后的修订号使已签发范围失效，包括中断时只来得及写入 `Armed` 的情况。v1 熔断记录以修订号恢复代次。
+    - 2026-11-21，Windows 原生程序在 Spot Testnet 使用只读凭据和临时软件 P-256 密钥完成签名重置演练。存储绑定返回 BoundNew，重置返回 Applied，修订号由 0 变为 1，进程退出码为 0。
   - **Q23 S5：发送前最终授权与类 B 拒绝。** `orchestrate_submit()` 在 `Prepared` 持久确认之后调用 `SubmitReadiness::claim()`。就绪状态与原令牌的签发者、订阅代次、屏障 epoch、熔断 revision 必须相符；最终检查包含授权期限、原确认的有效期、原在途句柄、限流预留、账户和规则，以及审计、签名与深度状态。期限采用单调时钟，默认 5000 ms，在就绪状态读取完成后检查。提交、Prepared 和内存审计使用同一份原订单参数。
-    - `SubmitAuthority` 的 epoch 使用 acquire/release 原子操作，claim 和 revoke 在同一原子值上排序。撤销使此前签发的令牌失效；一次成功的 claim 消费该 epoch。WebSocket 会话在停止请求、错误与结束事件时公布停止状态并撤销；预检程序为会话与 `PrivateStreamPipeline` 传入同一个 authority。`KillSwitch` 保持热线程所有权，通过递增 revision 记录触发及重置。
+    - `SubmitAuthority` 的 epoch 使用 acquire/release 原子操作，claim 和 revoke 在同一原子值上排序。撤销使此前签发的令牌失效；一次成功的 claim 消费该 epoch。WebSocket 会话在停止请求、错误与结束事件时公布停止状态并撤销；预检程序为会话与 `PrivateStreamPipeline` 传入同一个 authority。`KillSwitch` 的发布锁按顺序仲裁最终提交授权和状态变化。写盘与发布使用独立的锁，状态读取无需等待磁盘同步。
+    - 有范围代次的提交在 `authorize()` 检查代次，最终 `claim()` 在熔断发布的同一临界区重新核对它并消费提交令牌。范围模式使用 `TradeScopeExecution`，先按本次运行身份安装已验签的范围，再在最终临界区复查范围有效期与熔断代次并消费同一份提交权。
     - `FinalAuthorizationRefused` 返回具体 `final_refusal`。仅 `ClosureAppendStatus::Appended` 将订单变为 `NeverSent`，按原槽位代次释放在途登记，并移除对应成交上下文、退回仍有效的原限流窗口额度。其他关闭结果保留 `Submitting` 和资源。成功 claim 之后不写关闭帧；恢复时，仅有 Prepared 的订单继续进入不确定结果处理。
     - `OrderReservation` 不可复制、不可直接构造，绑定所属限流器、配置代次与窗口截止。过期、重新配置或消费后的票据不能授权发送；旧票据不能退回新窗口的额度。全部新增发送检查保持无动态内存分配。
     - 回归包括撤销与 claim 的两种次序、同 epoch 单次消费、发布可见性、断流与代次变化、熔断触发后重置、授权与确认期限、槽位复用、限流配置变更、追加失败及实际文件恢复。`test_submit_authority_concurrency.cpp` 同时加入本地 TSan 和 ARM64 CI 的重复测试；`tsan_control_relaxed_submit_authority.cpp` 将发布所需的内存序降为 relaxed，验证 TSan 能报告数据竞争。
@@ -1013,6 +1037,9 @@ python tools/spec_xref_check.py is_exchange_final AuditAppendResult
     - Linux 验证在 tokyo-vps 的独立临时目录运行。ASan/UBSan 串行构建使用 -O2 -g1 -DNDEBUG -fno-var-tracking-assignments，并启用 -fsanitize=address,undefined、-fno-sanitize-recover=all 与 -fno-omit-frame-pointer；运行时启用内存泄漏、返回后的栈访问和严格字符串检查，检测到错误时立即终止。
 
 ### durable 审计日志（`DurableAuditSink`，轨道 A 第四项，最小闭环切片）
+
+- 范围模式在同一日志追加安装、撤销和 `OrderScopedPrepared` 帧。后者用原订单的价格、数量和保存的精度计费。扫描重建最大序号与各范围占用，拒绝同一订单重复扣款、未安装序号和参数不匹配。已确认的 `NeverSent` 归还对应占用。重启后需要本次运行身份的签名重新安装范围。
+- 已登记账户政策的存储使用 `OrderAccountScopedPrepared` 同时扣减范围额度和账户日额度。两者与 `OrderRestrictedExitPrepared` 经同一日志恢复。退出仅允许已签署的 BTCUSDT 限价卖出，总量受已登记数量和新鲜可用余额限制。交易所 UTC 日期由确认的时钟区间确定，并在最终取得提交授权前复查。扣款只在持久确认的 `NeverSent` 后归还。
 
 上一条提到的"`OrderTracker` 仍是纯内存态"就是这一项要关闭的缺口：进程一崩，`InFlightRegistry`/
 `OrderTracker` 的在途订单追踪全部丢失。两份 spec 里"durable 审计日志"字面上是一整套很大的子系统

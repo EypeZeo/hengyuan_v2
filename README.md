@@ -42,7 +42,8 @@ without v1's task-packet/ADR process. See `CLAUDE.md` for why and for the engine
   `binance_private_rest.hpp`; next milestone is wiring them into a real running process with
   real credentials, not implementing the adapters themselves.
 - `.github/workflows/` — CI: `ci-native.yml` (GCC-14 build + tests), `ci-native-sanitizers.yml`
-  (weekly ASan+UBSan, TSan and an ARM64 weak-memory job), `ci-python.yml` (`py_core`),
+  (ASan+UBSan, TSan and ARM64 weak-memory checks on relevant pushes to `master`, on
+  a weekly schedule, and on manual dispatch), `ci-python.yml` (`py_core`),
   `ci-recorder.yml`, `ci-spec-verification.yml` (invariant cross-reference, enum diff, TLA+ models)
   and `main-merge-guard.yml`. `ci-native.yml`, `ci-python.yml`, `ci-recorder.yml` and
   `ci-spec-verification.yml` run on every pull request and end in a `gate` job; `master` is
@@ -93,15 +94,14 @@ POST adapter (`docs/SUBMITPORT_REAL_IMPLEMENTATION_SPEC.md`, rev 73) are both im
 specs are accepted as implementation blueprints; implementation-level acceptance is their
 fault-injection matrices passing against real code.
 
-Current operating state (2026-11-15, through PR #256): native orchestrator harnesses still
-use a mock submit port. The preflight harness assembles the real adapter without invoking it.
-The 2026-11-07 Testnet run covered reads, the signed private stream and reconciliation.
-On 2026-11-15 the operator completed the R6 synthetic-Prepared resolution drill. A separate
-visibility sampler submitted one Testnet LIMIT_MAKER order; this does not validate the
-native SubmitPort order path. No production credentials or production funds were used.
-S5/S6 final authorization and NeverSent callers are implemented. Scope approval, persistent
-kill state, cancellation, minimum accounting and production integration remain unfinished.
-See docs/NATIVE_EXIT_SAFETY_RUNBOOK.md for the recorded scope and remaining checks.
+Execution status reviewed through PR #324 (2026-11-29). Testnet verification covered
+authenticated reads, the private stream, reconciliation, the R6 synthetic-Prepared
+resolution drill, and a separate LIMIT_MAKER submission by the Python visibility sampler.
+The native preflight harness uses a mock submit port for its submit checks.
+The native code includes durable cancellation, a persistent kill switch, signed trade
+scopes, and account-period limits. Target-host recovery and production operation remain
+unverified. See [the exit safety runbook](docs/NATIVE_EXIT_SAFETY_RUNBOOK.md) and [the audit ledger](docs/AUDIT_CLOSURE_LEDGER.md)
+for the scope of each completed check and what remains open.
 
 Creating real API keys, configuring IP allowlists, and the go/no-go for the first live order
 remain the account owner's own actions. See `CLAUDE.md`'s "Live-trading direction & boundary"

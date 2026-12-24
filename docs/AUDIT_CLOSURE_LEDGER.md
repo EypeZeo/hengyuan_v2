@@ -120,17 +120,17 @@ Code 与 Contract 两段永不可 `NA`。仓库至今没有任何真实或测试
 | **P1-001** | HIGH | lib | CLOSED | 真实网络调用 | CLEARED | — |
 | **P1-002** | HIGH | live | PARTIAL | 订单生命周期 | BLOCKED | runtime, budget |
 | **P1-003** | HIGH | lib | CLOSED | 账户数据解析 | CLEARED | — |
-| **P1-004** | HIGH | lib | PARTIAL | 策略回测准入 | BLOCKED | contract |
-| **P1-005** | HIGH | lib | REMEDIATING | 数据质量门禁 | BLOCKED | code, fault, test, runtime, budget |
+| **P1-004** | HIGH | lib | CLOSED | 策略回测准入 | CLEARED | — |
+| **P1-005** | HIGH | lib | CLOSED | 数据质量门禁 | CLEARED | — |
 | **P2-001** | MEDIUM | lib | CLOSED | REST 通信门禁 | CLEARED | — |
 | **P2-002** | MEDIUM | lib | CLOSED | REST 通信门禁 | CLEARED | — |
-| **P2-003** | MEDIUM | lib | REMEDIATING | 下单状态转换 | BLOCKED | code, fault, test, runtime |
-| **P2-004** | MEDIUM | live | REMEDIATING | 实盘发单风控 | BLOCKED | code, fault, test, runtime, budget |
-| **P2-005** | MEDIUM | lib | REMEDIATING | 订单跟踪器 | BLOCKED | code, fault, test, runtime |
+| **P2-003** | MEDIUM | lib | CLOSED | 下单状态转换 | CLEARED | — |
+| **P2-004** | MEDIUM | live | REMEDIATING | 实盘发单风控 | BLOCKED | fault, runtime, budget |
+| **P2-005** | MEDIUM | lib | CLOSED | 订单跟踪器 | CLEARED | — |
 | **P2-006** | MEDIUM | lib | DEFERRED | 鲁棒性优化 | DEFERRED | code, contract, fault, test, runtime, budget |
-| **P2-007** | MEDIUM | build | PARTIAL | CI 增强 | BLOCKED | code, test |
-| **P2-008** | MEDIUM | lib | PARTIAL | 平台安全测试 | BLOCKED | test, runtime |
-| **P2-009** | MEDIUM | build | REMEDIATING | 全项目研发准入 | BLOCKED | code, test, runtime |
+| **P2-007** | MEDIUM | build | CLOSED | CI 增强 | CLEARED | — |
+| **P2-008** | MEDIUM | lib | CLOSED | 平台安全测试 | CLEARED | — |
+| **P2-009** | MEDIUM | build | REMEDIATING | 全项目研发准入 | BLOCKED | code, test |
 | **P3-001** | LOW | lib | DEFERRED | 日志健壮性 | DEFERRED | code, contract, fault, test, runtime, budget |
 | **P3-002** | LOW | build | DEFERRED | 供应链安全 | DEFERRED | code, contract, test, runtime |
 | **SUPP-001** | MEDIUM | build | CLOSED | 无（蓝图 4.3 不登记阻塞门禁） | CLEARED | — |
@@ -149,21 +149,21 @@ Code 与 Contract 两段永不可 `NA`。仓库至今没有任何真实或测试
 | 真实网络调用 | CLEARED | — |
 | 订单生命周期 | BLOCKED | P1-002 |
 | 账户数据解析 | CLEARED | — |
-| 策略回测准入 | BLOCKED | P1-004 |
-| 数据质量门禁 | BLOCKED | P1-005 |
+| 策略回测准入 | CLEARED | — |
+| 数据质量门禁 | CLEARED | — |
 | REST 通信门禁 | CLEARED | — |
-| 下单状态转换 | BLOCKED | P2-003 |
+| 下单状态转换 | CLEARED | — |
 | 实盘发单风控 | BLOCKED | P2-004 |
-| 订单跟踪器 | BLOCKED | P2-005 |
+| 订单跟踪器 | CLEARED | — |
 | 鲁棒性优化 | DEFERRED | P2-006 |
-| CI 增强 | BLOCKED | P2-007 |
-| 平台安全测试 | BLOCKED | P2-008 |
+| CI 增强 | CLEARED | — |
+| 平台安全测试 | CLEARED | — |
 | 全项目研发准入 | BLOCKED | P2-009 |
 | 日志健壮性 | DEFERRED | P3-001 |
 | 供应链安全 | DEFERRED | P3-002 |
 | 无（蓝图 4.3 不登记阻塞门禁） | CLEARED | — |
 
-状态计数：REMEDIATING 6，DEFERRED 3，PARTIAL 4，CLOSED 13，合计 26。
+状态计数：REMEDIATING 3，DEFERRED 3，PARTIAL 1，CLOSED 19，合计 26。
 
 | 故障用例 | 门禁标签 | 级别 | 实装状态 | 结果 | 门禁结果 | 基线 |
 | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -174,7 +174,7 @@ Code 与 Contract 两段永不可 `NA`。仓库至今没有任何真实或测试
 | **FI-005** | PRE_D3 | L1 | PARTIAL | NOT_RUN | BLOCKED | 6cb56bd |
 | **FI-006** | PRE_D3 | L1 | PARTIAL | NOT_RUN | BLOCKED | 6cb56bd |
 | **FI-007** | PRE_D3 | L1 | PARTIAL | NOT_RUN | BLOCKED | 6cb56bd |
-| **FI-008** | PRE_D3 | L1 | PARTIAL | NOT_RUN | BLOCKED | 6cb56bd |
+| **FI-008** | PRE_D3 | L1 | PARTIAL | NOT_RUN | BLOCKED | 35d6319 |
 | **FI-009** | PRE_D3 | L1 | PARTIAL | NOT_RUN | BLOCKED | ca6ac64 |
 | **FI-010** | PRE_OWNER_LIVE | L1 | PARTIAL | NOT_RUN | BLOCKED | 6cb56bd |
 | **FI-011** | PRE_OWNER_LIVE | L2 | PARTIAL | NOT_RUN | BLOCKED | ca6ac64 |
@@ -189,7 +189,7 @@ Code 与 Contract 两段永不可 `NA`。仓库至今没有任何真实或测试
 | **FI-020** | PRE_OWNER_LIVE | L2 | PARTIAL | NOT_RUN | BLOCKED | 62c4647 |
 | **FI-021** | PRE_OWNER_LIVE | L1 | NOT_TESTABLE_YET | NOT_RUN | BLOCKED | 6cb56bd |
 | **FI-022** | PRE_D3 | L1 | PARTIAL | NOT_RUN | BLOCKED | 6cb56bd |
-| **FI-023** | PRE_D3 | L1 | NOT_TESTABLE_YET | NOT_RUN | BLOCKED | 6cb56bd |
+| **FI-023** | PRE_D3 | L1 | PARTIAL | NOT_RUN | BLOCKED | 6cb56bd |
 | **FI-024** | PRE_D3 | L1 | PARTIAL | NOT_RUN | BLOCKED | 6cb56bd |
 | **FI-025** | CANARY | L4 | NOT_TESTABLE_YET | NOT_RUN | BLOCKED | 6cb56bd |
 | **FI-026** | CANARY | L4 | NOT_TESTABLE_YET | NOT_RUN | BLOCKED | 6cb56bd |
@@ -201,8 +201,8 @@ Code 与 Contract 两段永不可 `NA`。仓库至今没有任何真实或测试
 | **FI-032** | PRE_D3 | L0 | IMPLEMENTED | PASS | PASS | 8c616a4 |
 | **FI-033** | PRE_D3 | L0 | IMPLEMENTED | PASS | PASS | 2a7e383 |
 | **FI-034** | PRE_D3 | L1 | PARTIAL | NOT_RUN | BLOCKED | 6cb56bd |
-| **FI-035** | PRE_OWNER_LIVE | L1 与 L2 | NOT_TESTABLE_YET | NOT_RUN | BLOCKED | 6cb56bd |
-| **FI-036** | PRE_D3 | L0 | NOT_TESTABLE_YET | NOT_RUN | BLOCKED | 6cb56bd |
+| **FI-035** | PRE_OWNER_LIVE | L1 与 L2 | PARTIAL | NOT_RUN | BLOCKED | 35d6319 |
+| **FI-036** | PRE_D3 | L0 | IMPLEMENTED | PASS | PASS | a9a20e4 |
 | **FI-037** | PRE_D3 | L0 | IMPLEMENTED | PASS | PASS | 8de0dad |
 | **FI-038** | PRE_D3 | L1 | PARTIAL | NOT_RUN | BLOCKED | 6cb56bd |
 | **FI-039** | PRE_D3 | L1 | NOT_TESTABLE_YET | NOT_RUN | BLOCKED | 6cb56bd |
@@ -225,14 +225,16 @@ Code 与 Contract 两段永不可 `NA`。仓库至今没有任何真实或测试
 | **FI-056** | PRE_D3 | L1 | PARTIAL | NOT_RUN | BLOCKED | 58b60d0 |
 | **FI-057** | PRE_D3 | L2 | PARTIAL | NOT_RUN | BLOCKED | 58b60d0 |
 | **FI-058** | PRE_D3 | L1 | PARTIAL | NOT_RUN | BLOCKED | 1e104d7 |
+| **FI-059** | PRE_OWNER_LIVE | L1 | PARTIAL | NOT_RUN | BLOCKED | 01043c3 |
+| **FI-060** | PRE_OWNER_LIVE | L1 | PARTIAL | NOT_RUN | BLOCKED | 01043c3 |
 
 | 门禁标签 | 适用用例 | IMPLEMENTED | PARTIAL | NOT_TESTABLE_YET | 门禁结果 |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| PRE_D3 | 38 | 4 | 23 | 11 | BLOCKED |
-| PRE_OWNER_LIVE | 14 | 0 | 3 | 11 | BLOCKED |
+| PRE_D3 | 38 | 5 | 24 | 9 | BLOCKED |
+| PRE_OWNER_LIVE | 16 | 0 | 6 | 10 | BLOCKED |
 | CANARY | 6 | 0 | 0 | 6 | BLOCKED |
 
-故障用例计数：NOT_TESTABLE_YET 28，PARTIAL 26，IMPLEMENTED 4，合计 58，其中门禁 PASS 4 条。
+故障用例计数：NOT_TESTABLE_YET 25，PARTIAL 30，IMPLEMENTED 5，合计 60，其中门禁 PASS 5 条。
 <!-- overview:end -->
 
 ## 3 复验发现（与蓝图原文不一致之处）
@@ -344,19 +346,17 @@ legacy: P1-004
 title: 回测命令行与滚动验证放行未来函数策略
 severity: HIGH
 kind: lib
-status: PARTIAL
+status: CLOSED
 task: SAFE-05
 gate: 策略回测准入
-gate_result: BLOCKED
-open: open:py_core/backtests/vectorized_engine.py#'causal_check = "index_only"' open:py_core/strategies/base.py#"experiment_id: str | None = None"
-refs: pr:146@68c393a07 code:py_core/strategies/base.py#CausalEvidence test:py_core/tests/test_safe05_causal_gate.py#test_cli_run_labels_a_precomputed_signals_file_index_only
-seg.code: PRESENT code:py_core/strategies/base.py#checked_signals code:py_core/strategies/base.py#LookaheadBiasError code:py_core/backtests/vectorized_engine.py#validate_inputs -- 6 个取信号入口全部改走受检入口，引擎在重排之前校验原始索引，解析期拒绝 lag.n < 1
-seg.contract: MISSING doc:docs/STRATEGY_SPEC.md#checked_signals bp:"任务 SAFE-05" -- STRATEGY_SPEC 2.3 定义了门禁与覆盖边界；但“实验登记必须带 causal_check == prefix_differential、预计算信号不得入登记”的准入合同属于 D1，尚不存在，所以预计算信号仍能以 index_only 跑完回测
-seg.fault: PRESENT:UT test:py_core/tests/test_safe05_causal_gate.py#test_gate_rejects_each_realistic_leak test:py_core/tests/test_safe05_causal_gate.py#test_cli_run_refuses_a_peeking_strategy test:py_core/tests/test_safe05_causal_gate.py#test_walk_forward_rejects_a_peeking_strategy_and_accepts_an_honest_one -- 偷看下一根收盘、全样本归一化等泄露在每个入口都被拒；变异检查 17 个杀死 16 个，唯一幸存者是等价变异（PR #146 正文）
-seg.test: PRESENT test:py_core/tests/test_safe05_causal_gate.py#test_no_production_code_calls_generate_signals_outside_the_gate test:py_core/tests/test_safe05_causal_gate.py#test_engine_rejects_a_signal_index_shifted_by_a_day test:py_core/tests/test_safe05_causal_gate.py#test_schema_rejects_a_lag_that_does_not_look_back -- 37 个用例（含一条 AST 测试钉死“生产代码不绕过受检入口”），py_core 全量 691 → 728 通过，ruff 为零
-seg.runtime: PRESENT run:37618152776@68c393a07/ci-python.yml -- 合并提交上的 CI Python 全绿；同一探针在 2000 根小时线上的前后对比见 PR #146 正文（前：偷看策略夏普 49.67 且 is_valid=True；后：LookaheadBiasError）
-seg.budget: PRESENT pr:146@68c393a07 -- 实测开销见 PR #146 正文：20000 根 K 线下单次求值 157 ms，门禁 k=8 为 0.80 s（5.1 倍）、k=16 为 1.44 s（9.2 倍）；流水线 walk-forward 0.83 → 1.00 s，PBO 35.6 → 36.4 s，CPCV 4.8 → 5.0 s
-closure: D1 的实验登记强制 causal_check == prefix_differential（预计算信号不得入登记）；覆盖边界（仅采样 bar、0/1 信号可能漏检）写入准入合同
+gate_result: CLEARED
+refs: pr:146@68c393a07 pr:391@c3ffcbad7 code:py_core/strategies/base.py#CausalEvidence test:py_core/tests/test_safe05_causal_gate.py#test_cli_run_labels_a_precomputed_signals_file_index_only
+seg.code: PRESENT code:py_core/strategies/base.py#checked_signals code:py_core/strategies/base.py#LookaheadBiasError code:py_core/backtests/vectorized_engine.py#validate_inputs code:py_core/research/admission.py#evaluate_admission code:py_core/backtests/cli.py#cmd_check_admission -- 6 个取信号入口全部改走受检入口，引擎在重排之前校验原始索引，解析期拒绝 lag.n < 1；PR #391 补齐准入门禁 evaluate_admission()/assert_admission_eligible()、CLI check-admission 子命令，并在 precheck_blind_set() 事前拒绝 --signals（index_only）消耗一次性盲测库
+seg.contract: PRESENT doc:docs/STRATEGY_SPEC.md#checked_signals doc:docs/RESEARCH_EXECUTION_PLAN.md#"准入拦截已由 PR #391" code:py_core/research/admission.py#CAUSAL_COVERAGE_BOUNDARY_NOTICE code:py_core/research/admission.py#AdmissionRejectionCode bp:"任务 SAFE-05" -- STRATEGY_SPEC 2.3 与研究执行计划 4.3 定义的登记侧准入下限（COMPLETED、prefix_differential、训练窗口、盲测库访问纪律）已由 PR #391 强制执行：诊断性 --signals 仍可如实登记为 index_only，但不能消耗盲测库且在 check-admission / assert_admission_eligible 中以确定性拒绝码失败关闭；采样覆盖边界与 0/1 信号局限固化于 CAUSAL_COVERAGE_BOUNDARY_NOTICE 并随每次裁定输出
+seg.fault: PRESENT:UT test:py_core/tests/test_safe05_causal_gate.py#test_gate_rejects_each_realistic_leak test:py_core/tests/test_safe05_causal_gate.py#test_cli_run_refuses_a_peeking_strategy test:py_core/tests/test_safe05_causal_gate.py#test_walk_forward_rejects_a_peeking_strategy_and_accepts_an_honest_one test:py_core/tests/test_research_admission.py#test_weaker_causal_check_is_denied_by_admission_gate test:py_core/tests/test_cli_experiment_registry.py#test_precomputed_signals_are_refused_from_spending_a_blind_set -- 偷看下一根收盘、全样本归一化等泄露在每个入口都被拒；index_only / not_run、无训练窗口、盲测库污染/未记账/复用均在准入门禁或盲测事前检查被拒；PR #146 变异检查 17 个杀死 16 个（唯一幸存者为等价变异）
+seg.test: PRESENT test:py_core/tests/test_safe05_causal_gate.py#test_no_production_code_calls_generate_signals_outside_the_gate test:py_core/tests/test_safe05_causal_gate.py#test_engine_rejects_a_signal_index_shifted_by_a_day test:py_core/tests/test_safe05_causal_gate.py#test_schema_rejects_a_lag_that_does_not_look_back test:py_core/tests/test_research_admission.py#test_admitted_when_all_floor_and_blind_set_conditions_hold test:py_core/tests/test_research_admission.py#test_cli_check_admission_admitted_and_denied_human_and_json -- PR #146 的 37 个因果门用例（含 AST 防绕过测试）叠加 PR #391 新增准入门禁与 CLI 回归测试，research/admission.py 100% 语句与分支覆盖，py_core 全量 1208 通过、总分支覆盖 93.12%、ruff 与 mypy 为零
+seg.runtime: PRESENT run:37618152776@68c393a07/ci-python.yml run:"50046805721@c3ffcbad7/ci-python.yml[py_core: pytest]" -- PR #146 与 PR #391 合并提交上的主干 CI Python（pytest + 分支覆盖率门禁 + ruff + mypy）均真实运行全绿
+seg.budget: PRESENT pr:146@68c393a07 -- 实测开销见 PR #146 正文：20000 根 K 线下单次求值 157 ms，门禁 k=8 为 0.80 s（5.1 倍）、k=16 为 1.44 s（9.2 倍）；流水线 walk-forward 0.83 → 1.00 s，PBO 35.6 → 36.4 s，CPCV 4.8 → 5.0 s；PR #391 的准入裁定仅作台账内存/JSONL 线性核验，无额外回测运行期开销
 ```
 
 ```ledger
@@ -365,19 +365,17 @@ legacy: P1-005
 title: 公共 REST 行情客户端跨页连续性与请求起点过滤、回填报告缺连续性字段
 severity: HIGH
 kind: lib
-status: REMEDIATING
+status: CLOSED
 task: SAFE-06
 gate: 数据质量门禁
-gate_result: BLOCKED
-open: open:py_core/market_data/binance_public_rest.py#"if last_accumulated_open_time_ms is not None:" absent:py_core/market_data/binance_public_rest.py#"open_time_ms < start_ms" absent:py_core/market_data/warehouse_backfill.py#is_contiguous
-refs: code:py_core/market_data/warehouse.py#is_contiguous
-seg.code: MISSING code:py_core/market_data/binance_public_rest.py#BinanceKlineGapError -- 跨页连续性只在已累积过上一页时校验，返回前没有按请求起点过滤，早于游标的首页会被整体接受；BackfillReport 没有连续性字段（覆盖度报告 warehouse.py 已有 is_contiguous）
+gate_result: CLEARED
+refs: pr:303@83ddc64 code:py_core/market_data/warehouse.py#is_contiguous
+seg.code: PRESENT code:py_core/market_data/binance_public_rest.py#"页首 K 线早于请求游标" code:py_core/market_data/warehouse_backfill.py#BackfillContinuityError code:py_core/market_data/warehouse_backfill.py#"is_contiguous: bool" -- 每一页（含首页）的第一根 open_time 不得早于该页请求的游标，否则整页拒绝（BinanceKlineGapError），所以返回的每一根都不早于请求起点；已有覆盖时，首根拉取 bar 必须恰好等于覆盖终点，否则在写入前抛 BackfillContinuityError；BackfillReport 增加 is_contiguous，名称与语义同 warehouse.py 的 Coverage.is_contiguous。新标的（无已存数据）不做衔接断言：交易所可能在上市日之前没有数据，没有已存端点可留洞
 seg.contract: PRESENT bp:"任务 SAFE-06" -- 任务已定义请求窗口与游标语义
-seg.fault: MISSING -- 没有对应的故障注入用例编号；也没有“首页早于游标”的负向测试
-seg.test: MISSING test:py_core/tests/test_binance_public_rest.py#test_gap_between_pages_raises_gap_error test:py_core/tests/test_binance_public_rest.py#test_pagination_advances_cursor_and_stitches_pages -- 现有测试覆盖页间与页内缺口，不覆盖起点之前的页
-seg.runtime: MISSING -- 无 CI run 可引：修复尚未落地
-seg.budget: MISSING -- 未测量
-closure: SAFE-06 完成：首页按起点过滤并校验、回填报告带连续性字段、请求窗口与游标单测通过
+seg.fault: PRESENT:UT test:py_core/tests/test_binance_public_rest.py#test_first_page_that_starts_before_the_request_start_is_rejected_whole test:py_core/tests/test_warehouse_backfill.py#test_fetched_head_that_leaves_a_hole_after_the_stored_tail_is_refused_before_any_write -- 注入起点之前的首页和存量尾部之后留洞的拉取头，核对整页拒绝、写入前拒绝且磁盘不变；5 个变异体全部被杀死
+seg.test: PRESENT test:py_core/tests/test_binance_public_rest.py#test_first_page_starting_exactly_at_the_request_start_is_accepted test:py_core/tests/test_binance_public_rest.py#test_later_page_that_starts_before_its_cursor_is_rejected test:py_core/tests/test_warehouse_backfill.py#test_fresh_identity_may_start_later_than_start_utc_and_is_contiguous test:py_core/tests/test_warehouse_backfill.py#test_report_is_not_contiguous_when_the_stored_data_already_had_a_gap test:py_core/tests/test_market_data_cli.py#test_cmd_backfill_prints_continuity_and_reports_a_hole_as_an_error -- 起点边界（等于通过、早于拒绝）、新标的、存量已有缺口时报告为否、命令行输出与退出码
+seg.runtime: PRESENT run:"45181346243@83ddc6428/ci-python.yml[py_core: pytest]" -- 主分支合并提交上的 py_core 全量测试真实运行并通过（作业未被路径过滤跳过）。
+seg.budget: NA -- 每页一次整数比较，回填一次时间戳比较，不增加可测的运行期成本
 ```
 
 ```ledger
@@ -421,21 +419,20 @@ seg.budget: NA -- 一次指针判空，不增加可测的运行期成本
 ```ledger
 id: P2-003
 legacy: P2-003
-title: 发单状态转换缺少缺省分支，已接受分支未校验交易所订单号为正
+title: 发单结果处理与交易所订单号校验
 severity: MEDIUM
 kind: lib
-status: REMEDIATING
+status: CLOSED
 task: SAFE-06
 gate: 下单状态转换
-gate_result: BLOCKED
-open: open:native/include/hengyuan/live_submit_orchestrator.hpp#"switch (resp.outcome) {" absent:native/include/hengyuan/live_submit_orchestrator.hpp#"default:" absent:native/include/hengyuan/live_submit_orchestrator.hpp#"exchange_order_id > 0"
-seg.code: MISSING code:native/include/hengyuan/live_submit_orchestrator.hpp#SubmitOutcome code:native/include/hengyuan/live_submit_orchestrator.hpp#"= 5, not 4" -- 转换开关没有 default 分支，Accepted 分支不校验 exchange_order_id 为正；当前 5 个枚举值（0 至 3 与 5）均被显式覆盖，无现存未定义行为；规格另定义了 RateLimited（值 4，代码里留空），加入时若漏改开关就会静默落空
-seg.contract: PRESENT doc:docs/SUBMITPORT_REAL_IMPLEMENTATION_SPEC.md#StaleRulesVersion bp:"任务 SAFE-06" -- 规格与任务已定义状态完备性
-seg.fault: MISSING -- 没有对应的 FI 编号
-seg.test: MISSING test:native/tests/test_live_submit_orchestrator.cpp#SubmitRejectedRouting test:native/tests/test_live_submit_orchestrator.cpp#SubmitTimeoutAmbiguous -- 现有测试逐个覆盖已有枚举值，没有“未知枚举值失败即关闭”的用例
-seg.runtime: MISSING -- 无 CI run 可引：修复尚未落地
-seg.budget: NA -- 分支完备性不增加热路径成本
-closure: SAFE-06 完成：加 default 失败即关闭与订单号校验，转换完备性测试通过
+gate_result: CLEARED
+refs: pr:298@5558830
+seg.code: PRESENT code:native/include/hengyuan/live_submit_orchestrator.hpp#"switch (resp.outcome) {" code:native/include/hengyuan/live_submit_orchestrator.hpp#"resp.exchange_order_id <= 0" code:native/include/hengyuan/binance_private_rest.hpp#parse_submit_order_response -- 受理回执须包含正的交易所订单号和有效状态。未知结果及无效受理回执写为 Ambiguous，保留在途槽位和预留额度，持久写入确认后交给对账。新增枚举成员必须显式处理。
+seg.contract: PRESENT doc:docs/SUBMITPORT_REAL_IMPLEMENTATION_SPEC.md#"Post-send result validation" bp:"任务 SAFE-06" -- 规定异常发单回执的持久化与对账顺序。
+seg.fault: PRESENT:UT test:native/tests/test_live_submit_orchestrator.cpp#UnknownOutcomeValuesBecomeAmbiguousAndAreReconciled test:native/tests/test_live_submit_orchestrator.cpp#AnUnacknowledgedUnknownOutcomeIsPublishedNowhere -- 模拟未知结果及结果帧写入未确认，核对在途状态和对账发布。
+seg.test: PRESENT test:native/tests/test_binance_private_rest.cpp#NonPositiveExchangeOrderIdIsNetworkError test:native/tests/test_live_submit_orchestrator.cpp#UnknownOutcomePersistsAmbiguousAsTheThirdFrameAndReopensWithoutNeverSent test:native/tests/test_account_risk_submit.cpp#FilledReplyWithoutExchangeOrderIdStaysAmbiguousAndKeepsExitReservation -- 核对订单号校验、重启恢复及受限退出的预留数量。
+seg.runtime: PRESENT run:"45013300448@5558830ab/ci-native.yml[native-build-test]" -- 主分支合并提交上的 GCC-14 Release 构建及完整回归通过。
+seg.budget: NA -- 回执校验使用整数和枚举比较，沿用已有的结果帧写入与对账发布。
 ```
 
 ```ledger
@@ -448,14 +445,14 @@ status: REMEDIATING
 task: SAFE-04
 gate: 实盘发单风控
 gate_result: BLOCKED
-open: open:native/include/hengyuan/kill_switch.hpp#"KillState state_{KillState::Normal};" absent:native/include/hengyuan/kill_switch.hpp#std::atomic
+open: open:docs/HengYuan_v2_全自动量化实盘系统实施指南与TODOLIST.md#"目标主机的进程与主机重启验证待完成"
 refs: code:native/include/hengyuan/kill_switch.hpp#KillSwitch test:native/tests/test_kill_switch.cpp#OnlyOperatorResetClears
-seg.code: MISSING -- state_ 是普通字段，风控写与下单读之间存在数据竞争；内存锁存已实现且仅由操作员重置解除，缺的是跨重启持久化与“持久确认后发布”的次序
+seg.code: PRESENT code:native/include/hengyuan/durable_kill_switch.hpp#DurableKillSwitchStore -- 已接入持久状态恢复、限制发布与最终提交授权的排序
 seg.contract: PRESENT doc:docs/SPEC_INVARIANTS.md#KillSwitch bp:"任务 SAFE-04" -- 任务已定义持久锁存与线性化次序
-seg.fault: MISSING fi:FI-023=NOT_TESTABLE_YET fi:FI-036=NOT_TESTABLE_YET -- 持久锁存与跨线程次序均无可执行用例
-seg.test: MISSING test:native/tests/test_kill_switch.cpp#LatchedIsTerminal_NoAutoRearm -- 现有 7 个用例是单线程状态机测试，没有线程检测压力用例
-seg.runtime: MISSING -- 无线程检测压力日志，无重启后保持锁定的运行日志
-seg.budget: MISSING -- 持久确认进入风控路径的时延未测量
+seg.fault: MISSING fi:FI-023=PARTIAL fi:FI-036=IMPLEMENTED -- 子进程恢复与形式化检查已通过，FI-036 已有 CI 线程检测运行记录；FI-023 的验证机重启记录已有（见演练记录），目标主机的重启保持锁定记录待补充
+seg.test: PRESENT test:native/tests/test_durable_kill_switch.cpp#RestrictiveWriteKeepsReadersAvailableAndBlocksNormalClaims -- 覆盖写入未返回时的读与授权、重置发布和恢复
+seg.runtime: MISSING doc:docs/drills/2026-11-29-safe-04-host-restart.md#"不能证明什么" -- 验证机（2 核，非目标主机）上一次真实主机重启后，锁存保持已验证；目标主机重启后的锁存验证待完成
+seg.budget: MISSING code:native/tests/helpers/kill_switch_latency_probe.cpp#"write.trigger_us" -- 测量程序已有（kill_switch_latency_probe：真实同步落盘下 reset_persistent 与 trigger 的 p50/p95/p99/最大值，以及读线程在写入期间与空闲时读快照和最终授权的延迟分布），冒烟测试进 ctest；目标主机上的实测数据尚无，延迟预算的数字由 Owner 确定。2026-11-29 在 Windows 开发机上手动跑过一次作程序自检（写入 p50 约 3.4 ms），不是目标主机数据；2026-12-03 在远程 Linux 验证机（2 核虚拟机，ext4，非目标主机）上跑 5000 次、1 个读线程：reset 写入 p50 约 2.3 ms、p99 约 25.9 ms、最大约 33 ms，trigger 写入 p50 约 2.3 ms、p99 约 25.2 ms、最大约 31 ms；写入期间读快照 p99 不超过 119 ns、读最终授权 p99 不超过 111 ns，但这两项的最大值都约 27 ms，与写入的最大值同量级，原因未查明（2 核机器上写线程、读线程与主线程竞争核心时的调度延迟也会造成这种尾部，需要在目标主机上复核），同样不是目标主机数据
 closure: SAFE-04 完成；FI-036 的线程检测压力日志与 FI-023 的重启保持锁定日志取得
 ```
 
@@ -465,19 +462,17 @@ legacy: P2-005
 title: 订单跟踪器的轮询与超时计时接口不强制单调时钟
 severity: MEDIUM
 kind: lib
-status: REMEDIATING
+status: CLOSED
 task: SAFE-06
 gate: 订单跟踪器
-gate_result: BLOCKED
-open: open:native/include/hengyuan/order_tracker.hpp#"std::int64_t now_ms," open:native/include/hengyuan/order_tracker.hpp#"void note_polled(std::string_view coid, std::int64_t now_ms) noexcept {"
-refs: code:native/include/hengyuan/order_tracker.hpp#reconcile_wall_now_ms test:native/tests/test_order_tracker.cpp#WallClockSteppingBackwardsNeverPostponesQuarantine
-seg.code: MISSING -- 计时参数仍是普通 int64 毫秒，接口不强制单调时钟；下溢已有哨兵值保护，现有调用者均传单调时钟，缺口是时钟回拨会静默延迟轮询而不是报错（R-10 已为隔离判据加入挂钟，不改变这一点）
+gate_result: CLEARED
+refs: pr:300@03004d8 code:native/include/hengyuan/order_tracker.hpp#reconcile_wall_now_ms test:native/tests/test_order_tracker.cpp#WallClockSteppingBackwardsNeverPostponesQuarantine
+seg.code: PRESENT code:native/include/hengyuan/order_tracker.hpp#ReconcileTime code:native/include/hengyuan/order_tracker.hpp#"void note_polled(std::string_view coid, ReconcileTime now) noexcept {" -- track、note_polled、poll_once 的计时参数改为 steady_clock 毫秒时间点，传入挂钟或裸整数无法编译；poll_gate_closed 用 elapsed_since_ms 计算间隔。类型约束止于 poll_once：内部辅助函数 poll_gate_closed 等仍以 int64 毫秒接收其换算值（R-10 的 wall_now_ms 隔离判据不变）
 seg.contract: PRESENT doc:docs/SPEC_INVARIANTS.md#OrderTracker bp:"任务 SAFE-06" -- 任务已定义单调时钟约束
-seg.fault: MISSING -- 没有对应的 FI 编号
-seg.test: MISSING test:native/tests/test_order_tracker.cpp#WallClockSteppingBackwardsNeverPostponesQuarantine -- 现有用例覆盖隔离判据的挂钟回拨，不覆盖轮询与退避计时的单调性
-seg.runtime: MISSING -- 无 CI run 可引：修复尚未落地
+seg.fault: PRESENT:UT test:native/tests/test_order_tracker.cpp#RetryWaitUsesSteadyTimeAcrossClockReversalAndWallClockSteps test:native/tests/test_order_tracker.cpp#RetryWaitDoesNotOverflowAcrossTimePointExtremes -- 注入时钟回拨与挂钟跳变，以及时间点取极值，核对重试等待不被延后也不溢出
+seg.test: PRESENT test:native/tests/test_order_tracker.cpp#RetryWaitUsesSteadyTimeAcrossClockReversalAndWallClockSteps test:native/tests/test_order_tracker.cpp#RetryWaitDoesNotOverflowAcrossTimePointExtremes -- 轮询与退避计时的单调性与溢出边界
+seg.runtime: PRESENT run:"45030024077@03004d8b4/ci-native.yml[native-build-test]" -- 主分支合并提交上的 GCC-14 Release 构建及完整回归通过。
 seg.budget: NA -- 类型层面的约束，不增加运行期成本
-closure: SAFE-06 完成：计时接口强制单调时钟类型，单调时钟超时测试通过
 ```
 
 ```ledger
@@ -507,20 +502,18 @@ legacy: P2-007
 title: 代码扫描曾被短路空绿；Python 通道缺综合覆盖率门禁
 severity: MEDIUM
 kind: build
-status: PARTIAL
+status: CLOSED
 gate: CI 增强
-gate_result: BLOCKED
+gate_result: CLEARED
 bkl: BKL-002
 trigger: 仓库转为公开或获得高级安全授权时激活——条件已满足（仓库 2026-09-30 公开，默认配置 CodeQL 2026-10-01 启用）；剩余 Python 综合覆盖率门禁
-open: absent:.github/workflows/ci-python.yml#--cov absent:py_core/requirements.txt#pytest-cov absent:py_core/pyproject.toml#pytest-cov
-refs: pr:132@826f7f36f pr:127@819844e19 pr:128@eb0250f19 pr:137@e75316caf
-seg.code: MISSING code:.github/workflows/ci-python.yml#"python -m pytest" -- 代码扫描部分已落地（默认配置 CodeQL，自带高级配置已于 PR #132 移除）；Python 通道没有覆盖率工具与门禁
-seg.contract: PRESENT doc:docs/REQUIRED_CHECKS_RUNBOOK.md#CodeQL -- 必需检查与 CodeQL 的契约见 runbook 与蓝图 2.2.3；覆盖率门禁的阈值合同尚未定义
+refs: pr:310@015d17c pr:132@826f7f36f pr:127@819844e19 pr:128@eb0250f19 pr:137@e75316caf
+seg.code: PRESENT code:.github/workflows/ci-python.yml#"--cov" code:py_core/pyproject.toml#fail_under code:py_core/requirements.txt#pytest-cov -- 代码扫描部分已落地（默认配置 CodeQL，自带高级配置已于 PR #132 移除）；Python 通道现在测量分支覆盖率并在低于 fail_under 时失败
+seg.contract: PRESENT doc:docs/REQUIRED_CHECKS_RUNBOOK.md#CodeQL code:py_core/pyproject.toml#fail_under -- 必需检查与 CodeQL 的契约见 runbook 与蓝图 2.2.3；覆盖率阈值合同在 pyproject.toml 的 fail_under（Owner 于 2026-11-25 定为 90，口径：库代码，排除 tests/ 与 tools/）
 seg.fault: NA -- 构建与 CI 配置缺陷，没有运行期故障路径
-seg.test: MISSING -- 无覆盖率测量，谈不上覆盖率回归
-seg.runtime: PRESENT run:37618152776@68c393a07/ci-python.yml -- CI Python 在主干上真实运行并全绿；仅代表通道本身可用，不代表覆盖率门禁存在
-seg.budget: NA -- 覆盖率门禁尚未引入，没有可量化的成本
-closure: 引入覆盖率工具与阈值并列为必需检查
+seg.test: PRESENT test:py_core/tests/test_coverage_gate_config.py#test_fail_under_is_not_below_the_floor_the_owner_set test:py_core/tests/test_coverage_gate_config.py#test_ci_python_workflow_runs_pytest_with_cov -- 配置回归保护：fail_under 不得低于 90、--cov 必须在 CI 命令里且不得被 --cov-fail-under 或 --no-cov 覆盖、分支覆盖与 source 保持整个目录、omit 只能是 tests/tools/环境目录、coverage 与 pytest-cov 在锁文件里带哈希；六种破坏（降阈值、去 --cov、命令行覆盖阈值、扩大 omit、收窄 source、删 pin）都被抓到
+seg.runtime: PRESENT run:"45615056999@015d17c08/ci-python.yml[py_core: pytest]" -- 主分支合并提交上的 py_core: pytest 带覆盖率门禁通过：Required test coverage of 90.0% reached，总覆盖率 92.79%（库代码，排除 tests/ 与 tools/）。
+seg.budget: NA -- 覆盖率运行使测试步骤增加约 10 秒，不构成预算问题
 ```
 
 ```ledger
@@ -529,20 +522,18 @@ legacy: P2-008
 title: Windows 平台缺少目录联接与重解析点防穿透专项测试
 severity: MEDIUM
 kind: lib
-status: PARTIAL
+status: CLOSED
+task: REM-0.1
 gate: 平台安全测试
-gate_result: BLOCKED
+gate_result: CLEARED
 bkl: BKL-003
-trigger: 开展 Windows 平台生产部署合规专项测试时激活
-open: absent:.github/workflows/*.yml#windows- absent:native/tests/test_compaction_lease.cpp#junction
-refs: code:native/include/hengyuan/windows_native_io.hpp#open_directory code:native/include/hengyuan/compaction_lease.hpp#RejectedSymlinkOrReparse
+refs: pr:306@82f4351 code:native/include/hengyuan/windows_native_io.hpp#open_directory code:native/include/hengyuan/compaction_lease.hpp#RejectedSymlinkOrReparse
 seg.code: PRESENT code:native/include/hengyuan/windows_native_io.hpp#open_directory code:native/include/hengyuan/compaction_lease.hpp#RejectedSymlinkOrReparse code:native/include/hengyuan/env_loader.hpp#FILE_ATTRIBUTE_REPARSE_POINT -- 原语层与租约层都拒绝重解析点
 seg.contract: PRESENT code:native/include/hengyuan/windows_native_io.hpp#RejectedReparsePoint -- 原语的返回值即合同；租约层把它映射为 RejectedSymlinkOrReparse
-seg.fault: PRESENT:UT test:native/tests/test_windows_native_io.cpp#RejectsDirectoryJunction -- 真实 NTFS 目录联接，断言 open_directory 返回 RejectedReparsePoint；仅原语层
-seg.test: MISSING test:native/tests/test_windows_native_io.cpp#RejectsDirectoryJunction -- 该文件整体在 #ifdef _WIN32 之内；租约层与控制面层没有端到端的联接或重解析点测试
-seg.runtime: MISSING -- CI 没有任何 Windows 作业（absent: 引用），该测试只在本机 MSVC 构建里执行，没有 CI run 可引
+seg.fault: PRESENT:UT test:native/tests/test_windows_native_io.cpp#RejectsDirectoryJunction test:native/tests/test_compaction_lease.cpp#AcquireRejectsALinkedCandidateDirectoryAndTouchesNothingBehindIt -- 真实 NTFS 目录联接：原语层断言 open_directory 返回 RejectedReparsePoint，租约层断言 acquire 返回 RejectedSymlinkOrReparse 且链接指向的目录里没有被创建任何文件；租约层用例在 POSIX 上用符号链接走同一断言；两个变异体被杀死
+seg.test: PRESENT test:native/tests/test_windows_native_io.cpp#RejectsDirectoryJunction test:native/tests/test_compaction_lease.cpp#AcquireRejectsALinkedCandidateDirectoryAndTouchesNothingBehindIt -- 原语层与租约层各有端到端的联接用例；创建链接失败是断言失败而不是跳过；控制面层没有单独的联接用例
+seg.runtime: PRESENT run:"45400328252@82f435174/ci-native.yml[native: windows-msvc]" -- 主分支合并提交上的 MSVC Release 构建（/W4 /WX /permissive-）与完整回归通过，其中两个联接用例各通过一次，且防跳过步骤确认它们没有被 GTEST_SKIP 放过。
 seg.budget: NA -- 测试覆盖项，不改变运行期路径
-closure: REM-0.1 新增 Windows 与 MSVC 作业，并补租约层联接测试
 ```
 
 ```ledger
@@ -555,13 +546,13 @@ status: REMEDIATING
 task: REM-0.1
 gate: 全项目研发准入
 gate_result: BLOCKED
-open: absent:.github/workflows/ci-native.yml#windows- open:.github/workflows/ci-native-sanitizers.yml#"- cron: '0 3 * * 1'"
+open: open:.github/workflows/ci-native.yml#"needs: [changes, native-build-test]"
 refs: pr:110@5aa42428d pr:137@e75316caf pr:126@a6739fa1a pr:129@d401ed78e
-seg.code: MISSING code:.github/workflows/ci-native.yml#"runs-on: ubuntu-24.04" code:.github/workflows/ci-native-sanitizers.yml#"timeout-minutes: 90" -- 没有任何 MSVC 或 Windows 作业；Sanitizer 通道只在每周一定时触发，不是必需检查（native: gate 只汇总 GCC-14 的 ci-native 作业）
+seg.code: MISSING code:.github/workflows/ci-native.yml#"windows-msvc" code:.github/workflows/ci-native-sanitizers.yml#"branches: [master]" -- 已新增 native: windows-msvc 作业（REM-0.1），它不在 native: gate 的 needs 里，也不是必需检查：Owner 于 2026-11-28 认为每个 PR 都等它会让等待翻倍，改为关键节点再确认；Sanitizer 通道现在在合入 master 且改动 native/** 之后自动触发，不在 PR 上、不是必需检查
 seg.contract: PRESENT doc:docs/REQUIRED_CHECKS_RUNBOOK.md#gate bp:"任务 REM-0.1" -- 必需检查与 gate 汇总的契约见 runbook；REM-0.1 定义了覆盖矩阵
 seg.fault: NA -- 构建与 CI 配置缺陷，没有运行期故障路径；Sanitizer 作业内的两个负控另行证明检测有效
-seg.test: MISSING -- 缺少 MSVC 构建测试作业；Sanitizer 不是每次提交触发
-seg.runtime: MISSING run:37586509738@e75316caf/ci-native.yml run:"37258555091@d401ed78e/ci-native-sanitizers.yml[ASan+UBSan: full suite]" -- 已有真实成功的 CI Native 与 Sanitizer run（见引用），但它们只覆盖 GCC-14 与周更，达不到 REM-0.1 的覆盖矩阵
+seg.test: MISSING -- MSVC 构建测试作业已在主分支上成功运行（见 seg.runtime），但它不在 native: gate 内，也不是必需检查；Sanitizer 不是每次提交触发
+seg.runtime: PRESENT run:37586509738@e75316caf/ci-native.yml run:"45400328252@82f435174/ci-native.yml[native: windows-msvc]" run:"37258555091@d401ed78e/ci-native-sanitizers.yml[ASan+UBSan: full suite]" run:"46150177240@a9a20e4e4/ci-native-sanitizers.yml[ASan+UBSan: full suite]" -- 已有真实成功的 CI Native、Windows 与 Sanitizer run（见引用）；合入 master 后由 push 自动触发的第一次 Sanitizer 主干运行（a9a20e4）三个作业（ARM64、TSan、ASan+UBSan）均 success
 seg.budget: PRESENT run:"37258555091@d401ed78e/ci-native-sanitizers.yml[ASan+UBSan: full suite]" -- 实测：ASan+UBSan 28.5 分钟（上限 90）、TSan 1.0 分钟（上限 25，只构建并发目标）、ARM64 1.4 分钟；每次提交触发的预算前提尚待评估
 closure: REM-0.1 新增 Windows 与 MSVC 必需作业，Sanitizer 在预算前提下改为每次提交触发
 ```
@@ -835,9 +826,9 @@ status: PARTIAL
 result: NOT_RUN
 gate_result: BLOCKED
 baseline: 0758969
-open: open:native/src/live_submit_preflight_harness.cpp#"const std::string durable_audit_path = durable_audit_temp_path();"
+open: open:native/src/live_submit_preflight_harness.cpp#"scratch_store_cleanup.emplace(durable_audit_path);"
 refs: test:native/tests/test_durable_audit_sink.cpp#TornTailWriteDiscardsOnlyTheIncompleteRecord test:native/tests/test_durable_audit_sink.cpp#TornTailUnderSixBytesIsRecoveredNotCorrupt test:native/tests/test_durable_audit_sink.cpp#AnchorAheadOfTruncatedLogIsCorruptTailDeletion test:native/tests/test_startup_recovery.cpp#EachUnhealthyDurableLogConditionDegradesWithItsOwnReason test:native/tests/test_durable_audit_sink.cpp#EveryTornPrefixLengthIsCutAndTheLogKeepsGrowing test:native/tests/test_durable_audit_sink.cpp#ACompleteButWrongFrameIsCorruptAndNothingBehindItIsCut test:native/tests/test_durable_audit_sink.cpp#AnAnchorAheadOfTheLogTogetherWithATornTailIsCorruptAndNothingIsCut test:native/tests/test_control_plane_log_sink.cpp#EveryTornPrefixLengthIsCutAndTheLogKeepsGrowing test:native/tests/test_durable_log_store.cpp#DiscardTornTailRefusesATailOfAWholeFrameOrMoreAndLeavesTheBytes pr:177@0758969
-note: 撕裂尾部与尾部被删能被恢复扫描区分并拒绝，不健康的日志状态在恢复状态机里各有降级原因；PR #177 起撕裂尾部在锚点校验通过之后被物理截断（真实日志上验证第二帧的每个撕裂前缀长度：截断后下一次追加落在帧边界，再重启仍可回放），完整但错误的帧与锚点超前于日志的尾部删除一字节不动、整本日志 Corrupt，截断被操作系统拒绝则围栏；缺口是“拒绝启动并禁止增仓”要由在持久存储上运行启动恢复的进程才成立（M5b-1 起预检线束经流水线运行启动恢复，但存储是每次新建的临时存储，不会有撕裂尾部），且没有恢复报告产物（运行期也没有人读取 recovered_torn_tail_bytes）。
+note: 撕裂尾部与尾部被删能被恢复扫描区分并拒绝，不健康的日志状态在恢复状态机里各有降级原因；PR #177 起撕裂尾部在锚点校验通过之后被物理截断（真实日志上验证第二帧的每个撕裂前缀长度：截断后下一次追加落在帧边界，再重启仍可回放），完整但错误的帧与锚点超前于日志的尾部删除一字节不动、整本日志 Corrupt，截断被操作系统拒绝则围栏；撤单专用模式拒绝被围栏的持久日志。常规交易的增仓限制与恢复报告仍需运行验证。
 ```
 
 ```ledger
@@ -868,8 +859,8 @@ result: NOT_RUN
 gate_result: BLOCKED
 baseline: 6cb56bd
 open: absent:native/include/hengyuan/binance_private_rest.hpp#-1007
-refs: test:native/tests/test_live_submit_orchestrator.cpp#SubmitTimeoutAmbiguous test:native/tests/test_live_submit_orchestrator.cpp#TimeoutPushesToReconcileRing test:native/tests/test_binance_private_rest.cpp#MalformedJsonIsNetworkError code:native/include/hengyuan/binance_private_rest.hpp#"Any non-2xx HTTP status collapses to SubmitOutcome::NetworkError"
-note: 任何非 2xx 与解析失败都折叠为 NetworkError，进入 Ambiguous 并推入对账环，不会重发——偏保守；代码里没有对 5xx 与 -1007 的显式区分，也没有“定向查询调度”的端到端测试。
+refs: test:native/tests/test_live_submit_orchestrator.cpp#SubmitTimeoutAmbiguous test:native/tests/test_live_submit_orchestrator.cpp#TimeoutPushesToReconcileRing test:native/tests/test_binance_private_rest.cpp#MalformedJsonIsNetworkError code:native/include/hengyuan/binance_private_rest.hpp#"Any non-2xx HTTP status is NetworkError"
+note: 任何非 2xx 与解析失败都折叠为 NetworkError，进入 Ambiguous 并推入对账环，不会重发——偏保守；唯一的例外是 HTTP 400 加 SUBMITPORT 规格 §4.4.1 白名单里的码（PR #382），那是确定的 Rejected，5xx 与 -1007 不在其内；代码里没有对 5xx 与 -1007 的显式区分，也没有“定向查询调度”的端到端测试。
 ```
 
 ```ledger
@@ -898,10 +889,10 @@ level: L1
 status: PARTIAL
 result: NOT_RUN
 gate_result: BLOCKED
-baseline: 6cb56bd
-open: absent:native/tests/test_ws_loopback_sessions.cpp#executionReport
-refs: test:native/tests/test_binance_user_data_event.cpp#DuplicateFillEventDoesNotDoubleApply test:native/tests/test_order_fill_context.cpp#DedupSafetyWorkedNumericScenario
-note: 复验改判（NOT_TESTABLE_YET → PARTIAL）：去重由累计成交差分承担（OrderFillContext），重复成交事件不会重复累计的单测已存在；还没有让真实会话重复投递同一事件的回环测试，也没有“去重轨迹”产物。
+baseline: 35d6319
+open: absent:native/include/hengyuan/*.hpp#dedup_trace
+refs: test:native/tests/test_binance_user_data_event.cpp#DuplicateFillEventDoesNotDoubleApply test:native/tests/test_order_fill_context.cpp#DedupSafetyWorkedNumericScenario test:native/tests/test_spot_ledger_projection.cpp#DuplicateAndConflictingEventsNeverReachTheWalTwice test:native/tests/test_spot_ledger_projection.cpp#SameTradeIdWithDifferentContentIsAConflictNotASecondFill test:native/tests/test_spot_ledger_feeder.cpp#RedeliveryIsRecognisedAndAGapIsRefusedAndCounted test:native/tests/test_private_stream_pipeline_loopback.cpp#AFillRedeliveredOnTheWireIsPostedToTheSpotLedgerOnce
+note: 复验改判（NOT_TESTABLE_YET → PARTIAL）：去重由累计成交差分承担（OrderFillContext），重复成交事件不会重复累计的单测已存在；回环测试已有（PR #334：同一成交经真实 TLS 会话投递两遍，账务只入账一次，佣金只记一次）；但没有“去重轨迹”产物，也没有对真实或 Testnet 回报的证据。LEDGER-01（PR #326）在账务一侧增加了第二道去重：成交号加累计成交差分，重复事件返回已应用且不进 WAL，同一成交号内容不同按冲突拒绝；这道去重现在接到了用户数据流事件上：转换与观察者（PR #329、#331、#332）让每条成交报告逐笔进入账务，喂入器的单测用真实的环与排空覆盖重复投递和缺口；但只接了预检线束且默认关闭，所以仍是 PARTIAL。
 ```
 
 ```ledger
@@ -1026,9 +1017,9 @@ status: PARTIAL
 result: NOT_RUN
 gate_result: BLOCKED
 baseline: 6cb56bd
-open: open:native/include/hengyuan/binance_private_rest.hpp#'rules.is_trading = (status_sv == "TRADING");' absent:native/include/hengyuan/binance_private_rest.hpp#cancel_order
-refs: test:native/tests/test_account_truth.cpp#SymbolNotTrading
-note: 复验改判（NOT_TESTABLE_YET → PARTIAL）：非 TRADING 的标的一律不是 is_trading，预检拒绝任何新订单（含平仓新单）已有单测；“允许撤单与改单”一半无从测试——全树没有撤单路径，CANCEL_ONLY 也没有被单独区分。
+open: open:native/include/hengyuan/binance_private_rest.hpp#'rules.is_trading = (status_sv == "TRADING");' open:native/include/hengyuan/binance_private_rest.hpp#'binding_.environment() != BinanceEnvironment::Testnet'
+refs: test:native/tests/test_account_truth.cpp#SymbolNotTrading test:native/tests/test_binance_private_rest.cpp#CancelTestnetSpotOrderUsesEmergencyDeleteWithBothIdentities
+note: 非 TRADING 标的的新增订单由预检拒绝。Testnet 单笔撤单适配器已验证，交易进程尚未接入 CANCEL_ONLY 下的撤单与改单执行。
 ```
 
 ```ledger
@@ -1119,9 +1110,9 @@ status: PARTIAL
 result: NOT_RUN
 gate_result: BLOCKED
 baseline: 6cb56bd
-open: open:native/src/live_submit_preflight_harness.cpp#"const std::string durable_audit_path = durable_audit_temp_path();"
+open: open:native/src/live_submit_preflight_harness.cpp#"scratch_store_cleanup.emplace(durable_audit_path);"
 refs: test:native/tests/test_startup_recovery.cpp#BootstrapsUntilClockAndExchangeInfoAreReady test:native/tests/test_durable_audit_sink.cpp#RepopulateInFlightRegistryHelperRegistersEveryCheckpoint test:native/tests/test_durable_audit_sink.cpp#SeedPositionTruthFoldsEachRecoveredCheckpointsFilledAmount
-note: 恢复状态机与日志回放辅助函数有单测；启动恢复自 M5b-1 起由预检线束经流水线运行，但该线束自述“不是恢复路径”：存储是每次运行新建的临时存储、固定测试密钥，永远没有上一次运行的订单。
+note: 恢复状态机和日志回放已有单元测试。原生撤单模式可加载持久订单日志，对待确认撤单按数字订单号恢复。策略主进程的崩溃注入仍待验证。
 ```
 
 ```ledger
@@ -1131,12 +1122,13 @@ gate_tag: PRE_D3
 scope: 全部
 stage: 0 与 1A
 level: L1
-status: NOT_TESTABLE_YET
+status: PARTIAL
 result: NOT_RUN
 gate_result: BLOCKED
 baseline: 6cb56bd
-open: open:native/include/hengyuan/kill_switch.hpp#"KillState state_{KillState::Normal};" absent:native/include/hengyuan/kill_switch.hpp#std::atomic
-note: 内存锁存已具备（见 P2-004），持久化与线性化次序都不存在。
+open: open:docs/HengYuan_v2_全自动量化实盘系统实施指南与TODOLIST.md#"目标主机的进程与主机重启验证待完成"
+refs: doc:docs/drills/2026-11-29-safe-04-host-restart.md#"不能证明什么" test:native/tests/test_durable_kill_switch.cpp#NonNormalStateAndRevisionSurviveRestartWithoutAutomaticReset test:native/tests/test_durable_kill_switch.cpp#PreviouslyPersistedNormalStateIsLatchedOnDefaultRestart test:native/CMakeLists.txt#KillSwitchProcessRecovery
+note: 已验证限制写入前后异常退出时的新进程恢复，以及 Spot Testnet 上绑定当前存储和修订号的签名重置；2026-11-29 在远程 Linux 验证机（2 核）上完成一次真实主机重启，重启后全新进程仍恢复到限制状态并拒绝最终授权（记录见 docs/drills/2026-11-29-safe-04-host-restart.md，该记录写明它不是目标主机、不区分 fsync）。目标主机的进程与主机重启验证待完成。
 ```
 
 ```ledger
@@ -1166,8 +1158,8 @@ status: NOT_TESTABLE_YET
 result: NOT_RUN
 gate_result: BLOCKED
 baseline: 6cb56bd
-open: nofile:docs/drills/*
-note: L4 演练尚未开始，没有演练日志。
+open: nofile:docs/drills/*l4*
+note: L4 演练尚未开始，没有 L4 演练日志（docs/drills/ 下目前只有 SAFE-04 的 L1 主机重启记录，文件名不含 l4）。
 ```
 
 ```ledger
@@ -1181,8 +1173,8 @@ status: NOT_TESTABLE_YET
 result: NOT_RUN
 gate_result: BLOCKED
 baseline: 6cb56bd
-open: nofile:docs/drills/*
-note: L4 演练尚未开始，没有演练日志。
+open: nofile:docs/drills/*l4*
+note: L4 演练尚未开始，没有 L4 演练日志（docs/drills/ 下目前只有 SAFE-04 的 L1 主机重启记录，文件名不含 l4）。
 ```
 
 ```ledger
@@ -1196,8 +1188,8 @@ status: NOT_TESTABLE_YET
 result: NOT_RUN
 gate_result: BLOCKED
 baseline: 6cb56bd
-open: nofile:docs/drills/*
-note: L4 演练尚未开始，没有演练日志。
+open: nofile:docs/drills/*l4*
+note: L4 演练尚未开始，没有 L4 演练日志（docs/drills/ 下目前只有 SAFE-04 的 L1 主机重启记录，文件名不含 l4）。
 ```
 
 ```ledger
@@ -1211,8 +1203,8 @@ status: NOT_TESTABLE_YET
 result: NOT_RUN
 gate_result: BLOCKED
 baseline: 6cb56bd
-open: nofile:docs/drills/*
-note: L4 演练尚未开始，没有演练日志。
+open: nofile:docs/drills/*l4*
+note: L4 演练尚未开始，没有 L4 演练日志（docs/drills/ 下目前只有 SAFE-04 的 L1 主机重启记录，文件名不含 l4）。
 ```
 
 ```ledger
@@ -1257,9 +1249,9 @@ status: PARTIAL
 result: NOT_RUN
 gate_result: BLOCKED
 baseline: 38d59cf
-open: open:native/src/live_submit_preflight_harness.cpp#"const std::string durable_audit_path = durable_audit_temp_path();"
+open: open:native/src/live_submit_preflight_harness.cpp#"scratch_store_cleanup.emplace(durable_audit_path);"
 refs: test:native/tests/test_startup_recovery.cpp#ACrashBetweenTheExchangeAnswerAndTheDurableAckLeavesTheOrderRecoverableAndItConvergesOnce test:native/tests/test_startup_recovery.cpp#AnAcknowledgedResolutionIsNotReconciledAgainAfterACrash test:native/tests/test_startup_recovery.cpp#ARecoveredSubmittingOrderResolvedToCancelledLeavesALogThatReplaysClean test:native/tests/test_order_tracker.cpp#TheDurableAckComesBeforeEveryMemoryEffect test:native/tests/test_order_tracker.cpp#AnUnacknowledgedAppendPublishesNothingAndTheNextDrainRetriesTheSameResolution code:native/include/hengyuan/order_tracker.hpp#ReconcileDurablePublisher pr:169@38d59cf
-note: PR #169 之后对账路径的前置阻塞已解除：每个解决事件先取得持久确认再发布到内存并释放槽位，崩溃的两个位置都在真实 DurableAuditSink 日志上注入——交易所已答、持久端口未确认时崩溃，订单仍按未知恢复并恰好一次地落定；确认之后、内存发布之前崩溃，日志已终态、重启不再对账。用户数据流排空函数的同形缺口由 M4 补上（PR #224，9675b6c：先持久确认再折进持仓真值，规划器保证写出的日志可回放，单元测试级）。仍缺：启动恢复状态机自 M5b-1 起只由预检线束运行，存储是临时存储、没有上一次运行的订单，所以没有端到端的重启运行日志，判定信号是单元测试。
+note: PR #169 之后对账路径的前置阻塞已解除：每个解决事件先取得持久确认再发布到内存并释放槽位，崩溃的两个位置都在真实 DurableAuditSink 日志上注入——交易所已答、持久端口未确认时崩溃，订单仍按未知恢复并恰好一次地落定；确认之后、内存发布之前崩溃，日志已终态、重启不再对账。用户数据流排空函数的同形缺口由 M4 补上（PR #224，9675b6c：先持久确认再折进持仓真值，规划器保证写出的日志可回放，单元测试级）。撤单专用模式可用同一持久日志启动恢复。对账终态持久确认前的主进程崩溃注入与重启验证仍待完成。
 ```
 
 ```ledger
@@ -1303,9 +1295,9 @@ status: PARTIAL
 result: NOT_RUN
 gate_result: BLOCKED
 baseline: 6cb56bd
-open: absent:native/include/hengyuan/binance_private_rest.hpp#cancel_order
-refs: test:native/tests/test_order_lifecycle.cpp#CancelRequestedToFilled test:native/tests/test_order_lifecycle.cpp#InvalidTransitionDoesNotChangeState test:native/tests/test_order_tracker.cpp#AcceptedOrderDiscoversCancelRequestedViaLivePoll
-note: 复验改判（NOT_TESTABLE_YET → PARTIAL）：生命周期允许撤单中直接转为成交且禁止非法回退，对账轮询能发现撤单中状态的单测已存在；撤单路径本身不存在，所以“并发竞争”只能在状态机层面验证。
+open: absent:native/include/hengyuan/*.hpp#CancelUnknown
+refs: test:native/tests/test_order_lifecycle.cpp#CancelRequestedToFilled test:native/tests/test_order_lifecycle.cpp#InvalidTransitionDoesNotChangeState test:native/tests/test_order_tracker.cpp#AcceptedOrderDiscoversCancelRequestedViaLivePoll test:native/tests/test_binance_private_rest.cpp#QuerySpotCancelOrderUsesNumericIdAndValidatesCanceledIdentity
+note: 本地测试覆盖撤单期间的状态变化、累计成交和数字订单号复查。独立 Testnet 样本验证了零成交撤单。交易进程中的撤单与成交并发及结果未知的恢复仍待验证。
 ```
 
 ```ledger
@@ -1315,12 +1307,13 @@ gate_tag: PRE_OWNER_LIVE
 scope: 现货
 stage: 1A 与 5
 level: L1 与 L2
-status: NOT_TESTABLE_YET
+status: PARTIAL
 result: NOT_RUN
 gate_result: BLOCKED
-baseline: 6cb56bd
+baseline: 35d6319
 open: absent:native/include/hengyuan/*.hpp#fee_rate absent:native/include/hengyuan/*.hpp#fee_estimate
-note: 私网流迁移 M1 起，新的 WS API 编解码（WsApiCodec）读出成交回报里的佣金、佣金资产和成交号，并随 UserDataWsEvent 携带；但没有任何代码消费它们——没有费用账务、没有费率预估、没有余额耗尽的告警。
+refs: test:native/tests/test_spot_ledger_projection.cpp#CommissionUsesTheReportedAssetNotAFeeRateAssumption test:native/tests/test_spot_ledger_feeder.cpp#EveryFillOfABurstIsPostedEvenThoughNoOrderIsInFlight
+note: 私网流迁移 M1 起，新的 WS API 编解码（WsApiCodec）读出成交回报里的佣金、佣金资产和成交号，并随 UserDataWsEvent 携带；但没有任何生产代码消费它们。复验改判（NOT_TESTABLE_YET → PARTIAL）：LEDGER-01（PR #326）的账务投影只以成交回报里的实际佣金和佣金资产入账，不取费率预估，由直接断言这一点的单测覆盖（费用记在回报所报资产上，不是假定的 BNB）。用户数据流事件到规范成交的转换与进程接线已完成（PR #329、#331、#332），成交报告的佣金经喂入器进入账务；但只接了预检线束且默认关闭。仍缺：余额耗尽的告警、费率预估的更新、对真实或 Testnet 回报的运行证据。
 ```
 
 ```ledger
@@ -1330,12 +1323,12 @@ gate_tag: PRE_D3
 scope: 全部
 stage: 0
 level: L0
-status: NOT_TESTABLE_YET
-result: NOT_RUN
-gate_result: BLOCKED
-baseline: 6cb56bd
-open: open:native/include/hengyuan/kill_switch.hpp#"KillState state_{KillState::Normal};" absent:native/include/hengyuan/kill_switch.hpp#std::atomic
-note: 没有线程检测压力用例；熔断状态仍是普通字段（P2-004）。
+status: IMPLEMENTED
+result: PASS
+gate_result: PASS
+baseline: a9a20e4
+refs: test:native/tests/test_durable_kill_switch.cpp#SnapshotsRemainConsistentWhileTheSwitchEscalates test:native/tests/test_submit_readiness.cpp#KillPublishedDuringFinalCheckPreventsClaim code:formal/kill_switch.tla#ClaimMatchesPublication run:"46150177240@a9a20e4e4/ci-native-sanitizers.yml[TSan: concurrency tests + negative control]"
+note: 主干 push 触发的 Sanitizer 运行（a9a20e4）里，TSan 作业以 halt_on_error=1 跑 ctest -L concurrency，239 项全部通过，其中 KillSwitchConcurrency.SnapshotsRemainConsistentWhileTheSwitchEscalates（四个读线程对 1000 次 trigger 加一次 latch）零数据竞争，同一作业的两个负控仍然被 TSan 报出竞争，所以这个“零竞争”不是检测失效。发布与授权的先后由 SubmitReadyToken.KillPublishedDuringFinalCheckPreventsClaim（单线程确定性交错，不带 concurrency 标签，TSan 不会增加信息）与 formal/kill_switch.tla 的 ClaimMatchesPublication 覆盖。压力量级不大（四读线程、千次升级），不是长时间 soak；本条不代表 P2-004 的主机重启验证已完成。
 ```
 
 ```ledger
@@ -1597,8 +1590,9 @@ status: NOT_TESTABLE_YET
 result: NOT_RUN
 gate_result: BLOCKED
 baseline: 58b60d0
-open: absent:native/include/hengyuan/*.hpp#cancel_order absent:native/include/hengyuan/*.hpp#CancelUnknown
-note: 全树没有撤单路径（蓝图 L-42）；撤单与成交竞态的收敛属 FI-034，仅可撤单时禁止新单属 FI-016。
+open: absent:native/include/hengyuan/*.hpp#CancelUnknown
+refs: test:native/tests/test_binance_private_rest.cpp#CancelTestnetSpotOrderPreservesInconclusiveAfterHttpFailure
+note: 已绑定的独占 Testnet 日志保存撤单意图，并支持按数字订单号恢复。能够确认请求未进入写入阶段时，可用 OrderCancelNotSent 恢复原工作状态。交易主进程仍需只减风险状态下的自动触发，以及超时与部分成交的 Testnet 组合验证。
 ```
 
 ```ledger
@@ -1627,7 +1621,7 @@ status: PARTIAL
 result: NOT_RUN
 gate_result: BLOCKED
 baseline: 58b60d0
-open: open:native/tests/test_never_sent_guard.cpp#"A production trading process is not one of them yet" open:docs/NOTSENT_CLOSURE_DESIGN.md#"真实进程的完整持久化延迟注入待执行"
+open: open:docs/NOTSENT_CLOSURE_DESIGN.md#"真实进程的完整持久化延迟注入待执行"
 refs: code:native/include/hengyuan/submit_authority.hpp#SubmitAuthority test:native/tests/test_submit_readiness.cpp#RevocationDuringFinalCheckWinsTheClaimCompareExchange test:native/tests/test_submit_final_gate.cpp#RevokedAuthorityRefusesThePreparedOrder test:native/tests/test_submit_final_gate.cpp#KillTriggerAfterPreparedWritesClassBClosureAndReleasesResources test:native/tests/test_submit_final_gate.cpp#AuthorizationTtlExpiresAtTheInclusiveBoundary test:native/tests/test_submit_authority_concurrency.cpp#RevokeThenClaimRejectsTheOldEpoch
 note: S5 在 Prepared 持久确认后复核发送条件并一次性消费授权。测试覆盖撤销竞争、熔断后的持久拒绝及资源释放、授权到期边界。待对真实进程注入完整的日志、anchor 与目录同步延迟，验证目标主机时效并记录从签发到发送决定的时间线。
 ```
@@ -1678,4 +1672,36 @@ baseline: 1e104d7
 open: absent:native/tests/*.cpp#SIGKILL
 refs: test:native/tests/test_binance_private_rest.cpp#AReplysStatusAndExecutedQuantityMustAgreeWithEachOtherAndWithWhatWasSent test:native/tests/test_live_submit_orchestrator.cpp#AReplyThatNamesAStateNoNewOrderCanBeInIsAnUnknownResultNotADurableFrame test:native/tests/test_live_submit_orchestrator.cpp#AnExpiredInMatchReplyLeavesALogTheNextStartCanRecoverFrom pr:241@1e104d7
 note: PARTIAL：解析器只认 NEW（成交为零）、PARTIALLY_FILLED（严格居中）、FILLED（等于发出量），编排器另有守卫把不是 Submitting 合法后继的回复按未知结果处理，真实日志上一份过期回复之后重开恢复为 Recovered（均为单测，PR #241）；没有任何测试强杀进程，也从未对真实交易所观察过这类回复。
+```
+
+```ledger
+id: FI-059
+title: 交易范围签名或执行身份不符
+gate_tag: PRE_OWNER_LIVE
+scope: 现货
+stage: 1A
+level: L1
+status: PARTIAL
+result: NOT_RUN
+gate_result: BLOCKED
+baseline: 01043c3
+open: open:docs/SCOPE_APPROVAL_DESIGN.md#"生产账户与 YubiKey 实机签名仍待验证"
+refs: code:native/include/hengyuan/trade_scope_grant.hpp#VerifiedTradeScope test:native/tests/test_trade_scope_approval.cpp#TradeScopeGrant test:native/tests/test_trade_scope_approval.cpp#AccountRiskPolicySignatureBindsStoreVersionAndLimits
+note: 规范载荷、P-256 签名、执行身份与生产安装检查已有实现。生产设备与账户验证待完成。
+```
+
+```ledger
+id: FI-060
+title: 交易范围额度确认与恢复
+gate_tag: PRE_OWNER_LIVE
+scope: 现货
+stage: 1A
+level: L1
+status: PARTIAL
+result: NOT_RUN
+gate_result: BLOCKED
+baseline: 01043c3
+open: open:docs/SCOPE_APPROVAL_DESIGN.md#"生产账户与 YubiKey 实机签名仍待验证"
+refs: code:native/include/hengyuan/durable_audit_sink.hpp#trade_scope_balance test:native/tests/test_durable_audit_sink.cpp#MixedLegacyAndScopedPreparedReplayChargesQuoteAndRequiresReactivation test:native/tests/test_trade_scope_approval.cpp#AccountPeriodCapSurvivesScopeReplacementAndResetsAtUtcDayBoundary
+note: Prepared 同时记录范围额度和账户 UTC 日额度。持久确认的 NeverSent 归还对应扣款。订单日志恢复范围序号、已用日额度和受限退出保留量。
 ```

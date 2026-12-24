@@ -53,7 +53,7 @@ cmd /c "native\build-msvc\Release\live_submit_preflight_harness.exe native\tests
 | :-- | :-- |
 | `Dry-run drill ... PASSED`（四行）与 `Dry-run evidence earned: ... live_ready=true` | 四个演练都通过 |
 | `Exchange account uid read (N digits; ...)` | N 约 19（R6 探针量过：Testnet 的 uid 是 19 位）；**值不打印** |
-| `Exchange account read: entries=… represented=… zero_in_scope=… out_of_scope=… (scope: BTC, USDT; ...)` | `represented=2`（BTC 与 USDT 都在账户里）。`entries` 是账户答复的条目总数：Testnet 给每个账户发了所有资产（首次联调是 517 个，全部非零），线束只声明 BTC 与 USDT，其余条目只计数、不转换（L4 规范 §4.3.1）；`entries = represented + zero_in_scope + out_of_scope` |
+| `Exchange account read: entries=… represented=… zero_in_scope=… out_of_scope=… (scope: BTC, USDT; ...)` | `represented=2`（BTC 与 USDT 都在账户里）。`entries` 是账户答复的条目总数：Testnet 给每个账户发了所有资产（首次联调是 517 个，全部非零），线束只声明 BTC 与 USDT，其余条目只计数、不转换（L4 规范 §4.3.1）；`entries = represented + zero_in_scope + out_of_scope`。设了 `HY_SPOT_LEDGER=1` 时再多声明一个 BNB（成交手续费可能用 BNB 抵扣），这一行下面会多打一行说明，`represented` 相应是 3 |
 | `Symbol rules (as the exchange reports them): price_scale=… qty_scale=… \| tick=… min_price=… max_price=… \| step=… min_qty=… max_qty=… \| min_notional=… (balance scale 8)` | 交易所对 BTCUSDT 的过滤器，已换成整数 tick（公开数据，没有凭据）。价格 = `price_ticks / 10^price_scale`，数量 = `qty_ticks / 10^qty_scale`，`min_notional` 在余额刻度（8 位小数）上。首次联调的 Testnet：`price_scale=2 qty_scale=5`，`min_qty=1`（0.00001 BTC），`min_notional=500000000`（5.0 USDT） |
 | `Store binding: BoundNew` | 新的临时存储第一次绑定 |
 | `[t=... ms] private stream: supervisor=... generation=... verified=... \| barrier=... \| recovery=...` | 每次状态变化一行。顺序应是：`supervisor=Connecting` → `Connected ... verified=yes` → `barrier=Sweeping` → `barrier=Reconciled`，`recovery=Reconciling` → `Ready` |

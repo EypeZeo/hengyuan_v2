@@ -110,7 +110,7 @@ jobs:
       # -q, not -v: a green run should be one line. Failures print in full either way.
       - name: Run tests
         working-directory: py_core
-        run: python -m pytest tests/ -q
+        run: python -m pytest tests/ -q --cov
 
       # Promoted from advisory (continue-on-error) to a hard gate once the
       # pre-existing 70-finding backlog this comment used to describe was fully
@@ -122,6 +122,13 @@ jobs:
         run: |
           pip install ruff
           ruff check .
+
+      # Type gate: every library module and the tools/ scripts under py_core/ (tests/ is not checked). mypy and
+      # pandas-stubs come from the hashed requirements.txt, so a new release cannot add findings on its own.
+      # Configuration lives in py_core/pyproject.toml [tool.mypy]; tests/test_mypy_gate_config.py pins it.
+      - name: Type check
+        working-directory: py_core
+        run: python -m mypy
 
   # Always runs and is the only check of this workflow meant to be a required status check: it passes only if
   # the path decision succeeded and every guarded job ended exactly as that decision calls for (success when

@@ -58,6 +58,7 @@
 #include <hengyuan/live_submit_orchestrator.hpp>
 #include <hengyuan/order_lifecycle.hpp>
 #include <hengyuan/order_tracker.hpp>
+#include <hengyuan/owner_cancel_approval.hpp>
 #include <hengyuan/rest_test_seam.hpp>
 #include <hengyuan/spot_rate_limit_budget.hpp>
 
@@ -84,6 +85,7 @@
 #endif
 
 #include <array>
+#include <charconv>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -175,6 +177,7 @@ enum class PrivateRestError : std::uint8_t {
     ClockSkewTooLarge = 13,  // §2.2: the fetched offset exceeds the transport policy's recv window --
                               // not published (a broken local clock or a wrong serverTime)
     RateLimitExhausted = 14, // the local rate-limit budget refused this request: nothing was sent (L4 §7.4)
+    CancelNotAuthorized = 15,
 };
 
 enum class TlsHandshakeFailure : std::uint8_t {
@@ -379,6 +382,85 @@ struct RawHttpAnswer {
     std::string body;
 };
 
+// What a POST /api/v3/order said when it did NOT come back HTTP 200: the status and the exchange's own error code, for display only. The
+// classification is untouched by it (spec §4.4: every one of these is NetworkError -> Ambiguous, and only the GET reconciliation decides); it
+// exists because that path used to drop everything, and the reason (a key without trading permission is 401 / -2015) was invisible. The message
+// text is deliberately not kept: it can carry the caller's own address (-2015 says "request ip: ..."). `exchange_code` 0 = no code found. It plays
+// no part in the classification: classify_submit_http_failure() reads the captured body itself, strictly (spec §4.4.1).
+struct SubmitErrorDetail {
+    std::uint16_t http_status{0};
+    std::int32_t exchange_code{0};
+};
+
+// Where fetch_signed_body_coro() leaves the first bytes of a non-200 answer when a caller asks (nullptr = nobody asked: nothing is copied and the
+// behaviour is exactly what it was). Bounded and heap-free; a body longer than the buffer is cut, which for an error body ({"code":..,"msg":..})
+// only ever loses the end of the message.
+struct HttpFailureCapture {
+    static constexpr std::size_t kBodyCapacity = 512;
+    std::uint16_t http_status{0};
+    std::size_t body_len{0};
+    char body[kBodyCapacity]{};
+};
+
+// SUBMITPORT_REAL_IMPLEMENTATION_SPEC.md §4.4.1: the ONLY exchange error codes a POST /api/v3/order answer may be classified Rejected by, and only
+// together with HTTP 400 (§4.4). Every one is an input-validation answer: the order was refused before it could exist. The list is closed and is
+// the spec's, not a range: -2010 (it also answers a duplicate clientOrderId, where the order may already be live), -1021, -1003 and every code
+// the spec does not name are NOT here and stay NetworkError -> Ambiguous. Misclassifying one of these as Ambiguous costs a GET; the other way
+// round releases the in-flight slot of an order that may be resting, so this list is only ever shortened with the spec's own review.
+[[nodiscard]] constexpr bool is_pre_engine_rejection_code(std::int32_t code) noexcept {
+    switch (code) {
+        case -1013:  // filter failure (LOT_SIZE / PRICE_FILTER / MIN_NOTIONAL ...)
+        case -1100:  // illegal characters in a parameter
+        case -1101:  // too many parameters
+        case -1102:  // mandatory parameter missing or malformed
+        case -1103:  // unknown parameter
+        case -1104:  // not all sent parameters were read
+        case -1105:  // a parameter was empty
+        case -1106:  // a parameter was sent when not required
+        case -1111:  // precision beyond what the symbol allows
+        case -1116:  // invalid order type
+        case -1117:  // invalid side
+        case -1118:  // empty newClientOrderId
+        case -1121:  // invalid symbol
+            return true;
+        default:
+            return false;
+    }
+}
+
+// The exchange's error code, read STRICTLY: the body must start with {"code": (Binance's error documents are compact and put the code first), then a
+// plain integer of at most six digits without a leading zero or a '+', ended by ',' or '}'. Anything else -- a code after the message, whitespace
+// before it, a fraction, a nested or quoted code, an empty body, HTML -- gives 0, which is on no list. This is deliberately stricter than the display
+// reader sanitize_error() (which finds "code": anywhere): a classification must not be steerable by text inside the message.
+[[nodiscard]] constexpr std::int32_t leading_error_code(std::string_view body) noexcept {
+    constexpr std::string_view kPrefix = R"({"code":)";
+    if (body.size() < kPrefix.size() || body.substr(0, kPrefix.size()) != kPrefix) return 0;
+    std::size_t i = kPrefix.size();
+    bool negative = false;
+    if (i < body.size() && body[i] == '-') {
+        negative = true;
+        ++i;
+    }
+    const std::size_t first_digit = i;
+    std::int32_t value = 0;
+    while (i < body.size() && body[i] >= '0' && body[i] <= '9') {
+        if (i - first_digit >= 6) return 0;
+        value = value * 10 + static_cast<std::int32_t>(body[i] - '0');
+        ++i;
+    }
+    const std::size_t digits = i - first_digit;
+    if (digits == 0) return 0;
+    if (digits > 1 && body[first_digit] == '0') return 0;
+    if (i >= body.size() || (body[i] != ',' && body[i] != '}')) return 0;
+    return negative ? -value : value;
+}
+
+// §4.4 / §4.4.1 for an answer that was not HTTP 200: Rejected only for HTTP 400 carrying an allowlisted code; every other status and every other
+// code (401, 403, 404, 405, 409, 429, the other 4xx, 5xx, -2010, -1021, an unreadable body ...) is NetworkError, which the orchestrator routes to Ambiguous.
+[[nodiscard]] constexpr SubmitOutcome classify_submit_http_failure(std::uint16_t http_status, std::string_view body) noexcept {
+    return (http_status == 400 && is_pre_engine_rejection_code(leading_error_code(body))) ? SubmitOutcome::Rejected : SubmitOutcome::NetworkError;
+}
+
 // L4 §5: real Binance symbols are uppercase alphanumeric only (e.g. "BTCUSDT") -- rejecting
 // anything else here means build_exchange_info_target() never has to build a request target
 // from unvalidated caller input.
@@ -388,6 +470,65 @@ inline bool is_valid_exchange_info_symbol(std::string_view s) noexcept {
         if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))) return false;
     }
     return true;
+}
+
+struct SpotCancelIdentity {
+    std::int64_t exchange_order_id{0};
+    ClientOrderId cancel_client_order_id{};
+};
+
+struct SpotCancelResult {
+    QueryResult observation;
+    PrivateRestError error{PrivateRestError::None};
+};
+
+struct DurableSpotCancelResult {
+    AuditAppendResult prepared;
+    AuditAppendResult terminal;
+    SpotCancelResult exchange{QueryResult::not_sent(), PrivateRestError::None};
+    AuditAppendResult not_sent;
+};
+
+// Reserve the advertised weight before transport, including when the outcome is unknown.
+inline constexpr std::uint32_t kSpotCancelCallWeight = 1;
+
+namespace detail {
+
+inline bool valid_spot_cancel_identity(const OrderExpectation& expected, const SpotCancelIdentity& cancel) noexcept {
+    const auto& original = expected.client_order_id;
+    const auto& alias = cancel.cancel_client_order_id;
+    const auto& rules = expected.rules_snapshot_at_submit;
+    return cancel.exchange_order_id > 0 && !original.empty() && !alias.empty() &&
+           original.id[kClientOrderIdLen] == '\0' && alias.id[kClientOrderIdLen] == '\0' &&
+           original.view() != alias.view() && rules.symbol[kSymbolNameLen - 1] == '\0' &&
+           is_valid_exchange_info_symbol(rules.symbol_name()) && expected.order_type == OrderType::Limit &&
+           expected.intended_qty_ticks > 0 && expected.intended_price_ticks > 0 &&
+           (expected.side == OrderSide::Buy || expected.side == OrderSide::Sell);
+}
+
+}  // namespace detail
+
+// The signed DELETE uses both order identifiers and supplies a distinct, caller-owned alias.
+inline std::optional<CanonicalUnsignedQuery> build_spot_cancel_query(
+    const OrderExpectation& expected, const SpotCancelIdentity& cancel, std::int64_t recv_window_ms) noexcept {
+    if (!detail::valid_spot_cancel_identity(expected, cancel) || recv_window_ms <= 0 || recv_window_ms > 60'000) {
+        return std::nullopt;
+    }
+    std::array<char, 24> order_id{};
+    std::array<char, 8> window{};
+    const auto order_text = std::to_chars(order_id.data(), order_id.data() + order_id.size(), cancel.exchange_order_id);
+    const auto window_text = std::to_chars(window.data(), window.data() + window.size(), recv_window_ms);
+    if (order_text.ec != std::errc{} || window_text.ec != std::errc{}) return std::nullopt;
+    const std::pair<std::string_view, std::string_view> params[] = {
+        {"symbol", expected.rules_snapshot_at_submit.symbol_name()},
+        {"orderId", {order_id.data(), static_cast<std::size_t>(order_text.ptr - order_id.data())}},
+        {"origClientOrderId", expected.client_order_id.view()},
+        {"newClientOrderId", cancel.cancel_client_order_id.view()},
+        {"recvWindow", {window.data(), static_cast<std::size_t>(window_text.ptr - window.data())}},
+    };
+    auto [error, query] = build_canonical_query(params);
+    if (error != QuerySigningError::Ok) return std::nullopt;
+    return query;
 }
 
 // RFC 3986 percent-encoding, used only for the `symbols` JSON-array query parameter below --
@@ -639,8 +780,11 @@ inline PrivateRestError parse_exchange_info_response(std::string_view body,
 // QueryOutcome::Inconclusive. A richer error channel would be dead code; the caller
 // (query_order() below) never distinguishes any of these cases from one another, matching
 // §6.1.2's own "every one of the following collapses to Inconclusive" framing.
-inline QueryResult parse_order_query_response(std::string_view body,
-                                               const OrderExpectation& expected) noexcept {
+namespace detail {
+
+inline QueryResult parse_spot_order_observation(std::string_view body, const OrderExpectation& expected,
+                                                const SpotCancelIdentity* cancel,
+                                                bool cancel_response = false) noexcept {
     auto padded = simdjson::padded_string(body);
     simdjson::ondemand::parser parser;
     simdjson::ondemand::document doc;
@@ -670,7 +814,28 @@ inline QueryResult parse_order_query_response(std::string_view body,
     // lookup. Any mismatch is exactly as untrustworthy as a schema failure -- a response that
     // identifies itself by clientOrderId but disagrees on symbol/side/price/qty/timeInForce is
     // not evidence about THIS order.
-    if (client_order_id_sv != expected.client_order_id.view()) return {};
+    if (cancel) {
+        std::int64_t order_list_id = 0;
+        if (doc["orderListId"].get_int64().get(order_list_id) != simdjson::SUCCESS ||
+            order_list_id != -1 || order_id != cancel->exchange_order_id) {
+            return {};
+        }
+        const bool original_match = client_order_id_sv == expected.client_order_id.view();
+        const bool canceled_with_alias = client_order_id_sv == cancel->cancel_client_order_id.view() &&
+                                         status_sv == "CANCELED";
+        if (cancel_response) {
+            std::string_view original_id;
+            if (!canceled_with_alias ||
+                doc["origClientOrderId"].get_string().get(original_id) != simdjson::SUCCESS ||
+                original_id != expected.client_order_id.view()) {
+                return {};
+            }
+        } else if (!original_match && !canceled_with_alias) {
+            return {};
+        }
+    } else if (client_order_id_sv != expected.client_order_id.view()) {
+        return {};
+    }
     if (symbol_sv != expected.rules_snapshot_at_submit.symbol_name()) return {};
     if (side_sv != std::string_view(order_side_name(expected.side))) return {};
     // OrderType is frozen to exactly one member (Limit, ADR-019 D7 M7) -- no parser needed,
@@ -704,6 +869,12 @@ inline QueryResult parse_order_query_response(std::string_view body,
                                             executed_qty_ticks)) {
         return {};
     }
+    if (cancel) {
+        if (executed_qty_ticks < 0 || executed_qty_ticks > expected.intended_qty_ticks) return {};
+        if ((confirmed_state == OrderState::Filled) != (executed_qty_ticks == expected.intended_qty_ticks)) return {};
+        if (confirmed_state == OrderState::Accepted && executed_qty_ticks != 0) return {};
+        if (confirmed_state == OrderState::PartialFill && executed_qty_ticks == 0) return {};
+    }
 
     QueryResult result{};
     result.outcome = QueryOutcome::Found;
@@ -711,6 +882,11 @@ inline QueryResult parse_order_query_response(std::string_view body,
     result.exchange_order_id = order_id;
 
     if (executed_qty_ticks == 0) {
+        std::int64_t quote_ticks = 0;
+        if (cancel && (!parse_decimal_to_ticks_with_scale(cumulative_quote_qty_sv,
+                              expected.rules_snapshot_at_submit.quote_scale, quote_ticks) || quote_ticks != 0)) {
+            return {};
+        }
         result.filled_qty_ticks = 0;
         result.avg_fill_price_ticks = 0;
         return result;
@@ -730,10 +906,24 @@ inline QueryResult parse_order_query_response(std::string_view body,
                                  avg_fill_price_ticks)) {
         return {};  // overflow, or a scale combination too extreme to represent -- Inconclusive
     }
+    if (cancel && avg_fill_price_ticks <= 0) return {};
 
     result.filled_qty_ticks = executed_qty_ticks;
     result.avg_fill_price_ticks = avg_fill_price_ticks;
     return result;
+}
+
+}  // namespace detail
+
+inline QueryResult parse_order_query_response(std::string_view body, const OrderExpectation& expected) noexcept {
+    return detail::parse_spot_order_observation(body, expected, nullptr);
+}
+
+// Only the success body of a single ordinary order cancel can become a Canceled observation.
+inline QueryResult parse_spot_cancel_response(std::string_view body, const OrderExpectation& expected,
+                                               const SpotCancelIdentity& cancel) noexcept {
+    if (!detail::valid_spot_cancel_identity(expected, cancel)) return {};
+    return detail::parse_spot_order_observation(body, expected, &cancel, true);
 }
 
 // SUBMITPORT_REAL_IMPLEMENTATION_SPEC.md §4.2: schema + field-match validation for a
@@ -806,7 +996,7 @@ inline SubmitResponse parse_submit_order_response(std::string_view body,
     if (doc["side"].get_string().get(side_sv) != simdjson::SUCCESS) {
         return {SubmitOutcome::NetworkError, 0, -1};
     }
-    if (order_id < 0 || transact_time_ms < 0) {
+    if (order_id <= 0 || transact_time_ms < 0) {
         return {SubmitOutcome::NetworkError, 0, -1};
     }
 
@@ -1084,9 +1274,15 @@ fetch_server_time_coro(EndpointPermit permit, RateLimitPermit budget, PrivateRes
 // passes http::verb::post -- Binance's POST /api/v3/order accepts the fully-signed query
 // string exactly like GET does (no request body needed), so this is the only change a POST
 // caller needs; the body stays http::empty_body for both verbs.
+struct CancelWriteCheck {
+    bool (*permits)(const void*) noexcept{nullptr};
+    const void* context{nullptr};
+};
+
 inline net::awaitable<std::variant<std::string, PrivateRestError>> fetch_signed_body_coro(
     EndpointPermit permit, RateLimitPermit budget, std::string target, std::string api_key,
-    PrivateRestConfig cfg, RestTestSeam seam, http::verb verb = http::verb::get) {
+    PrivateRestConfig cfg, RestTestSeam seam, http::verb verb = http::verb::get,
+    CancelWriteCheck cancel_check = {}, HttpFailureCapture* failure = nullptr) {
     static_cast<void>(budget);  // the proof is the parameter itself: see RateLimitPermit
     using namespace boost::asio::experimental::awaitable_operators;
 
@@ -1145,6 +1341,9 @@ inline net::awaitable<std::variant<std::string, PrivateRestError>> fetch_signed_
         // there is no decompression-bomb surface to bound in the first place.
         req.set("X-MBX-APIKEY", api_key);
 
+        if (cancel_check.permits && !cancel_check.permits(cancel_check.context)) {
+            co_return PrivateRestError::CancelNotAuthorized;
+        }
         current_stage = PrivateRestError::Write;
         beast::get_lowest_layer(stream).expires_after(std::chrono::milliseconds(cfg.effective_write_timeout_ms()));
         co_await http::async_write(stream, req, net::use_awaitable);
@@ -1163,6 +1362,11 @@ inline net::awaitable<std::variant<std::string, PrivateRestError>> fetch_signed_
         beast::get_lowest_layer(stream).close();
 
         if (res.result() != http::status::ok) {
+            if (failure != nullptr) {
+                failure->http_status = static_cast<std::uint16_t>(res.result_int());
+                failure->body_len = std::min(res.body().size(), sizeof(failure->body));
+                std::memcpy(failure->body, res.body().data(), failure->body_len);
+            }
             co_return PrivateRestError::HttpStatus;
         }
         co_return res.body();
@@ -1722,6 +1926,23 @@ public:
     // the fail-closed direction is the one that counts.
     QueryResult query_order(const OrderExpectation& expected,
                              const PrivateRestConfig& cfg) noexcept {
+        if (expected.pending_cancel.present()) {
+            return query_spot_cancel_order(
+                expected, {expected.cancel_exchange_order_id, expected.pending_cancel.alias}, cfg);
+        }
+        return query_order_impl(expected, cfg, nullptr);
+    }
+
+    // Query by the immutable exchange ID after a cancel might have replaced the original client ID.
+    QueryResult query_spot_cancel_order(const OrderExpectation& expected, const SpotCancelIdentity& cancel,
+                                       const PrivateRestConfig& cfg) noexcept {
+        if (!detail::valid_spot_cancel_identity(expected, cancel)) return QueryResult::not_sent();
+        return query_order_impl(expected, cfg, &cancel);
+    }
+
+private:
+    QueryResult query_order_impl(const OrderExpectation& expected, const PrivateRestConfig& cfg,
+                                 const SpotCancelIdentity* cancel) noexcept {
         if (!creds_) return QueryResult::not_sent();
         const auto permit = endpoint_permit(ResponseKind::SignedJson);
         if (!permit) return QueryResult::not_sent();  // nothing sent (R-10)
@@ -1758,8 +1979,17 @@ public:
             if (n <= 0 || static_cast<std::size_t>(n) >= sizeof(recv_window_buf)) {
                 return QueryResult::not_sent();
             }
+            std::array<char, 24> order_id{};
+            std::pair<std::string_view, std::string_view> order_param{
+                "origClientOrderId", expected.client_order_id.view()};
+            if (cancel) {
+                const auto id = std::to_chars(order_id.data(), order_id.data() + order_id.size(),
+                                              cancel->exchange_order_id);
+                if (id.ec != std::errc{}) return QueryResult::not_sent();
+                order_param = {"orderId", {order_id.data(), static_cast<std::size_t>(id.ptr - order_id.data())}};
+            }
             const std::pair<std::string_view, std::string_view> params[] = {
-                {"origClientOrderId", expected.client_order_id.view()},
+                order_param,
                 {"recvWindow", std::string_view(recv_window_buf, static_cast<std::size_t>(n))},
                 {"symbol", expected.rules_snapshot_at_submit.symbol_name()},
             };
@@ -1794,11 +2024,241 @@ public:
                 return {};  // network/HTTP-status/JSON-transport failure -> Inconclusive
             }
 
-            return parse_order_query_response(std::get<std::string>(outcome), expected);
+            return detail::parse_spot_order_observation(std::get<std::string>(outcome), expected, cancel);
         } catch (...) {
             return {};  // see the noexcept note above -- never let this method throw
         }
     }
+
+public:
+    // One Testnet attempt. The caller retains the immutable order identity and alias for reconciliation.
+    SpotCancelResult cancel_testnet_spot_order(const OrderExpectation& expected, const SpotCancelIdentity& cancel,
+                                              const PrivateRestConfig& cfg) noexcept {
+        return cancel_spot_order_once(expected, cancel, cfg, nullptr);
+    }
+
+    DurableSpotCancelResult cancel_recovered_testnet_order(
+        DurableAuditSink& sink, std::string_view coid, const ClientOrderId& alias, const SymbolRules& rules,
+        std::int64_t now_ms, const PrivateRestConfig& cfg) noexcept {
+        return cancel_recovered_order(sink, coid, alias, rules, now_ms, cfg, nullptr);
+    }
+
+    // Runs on the execution owner after it obtains a fresh, exclusive open of the order log.
+    // The authority and kill switch are owned by that same caller for the duration of the send.
+    DurableSpotCancelResult cancel_authorized_recovered_order(
+        DurableAuditSink& sink, const AutomaticCancelRequest& request, const OwnerCancelAuthority& authority,
+        const KillSwitch& kill_switch, const ClientOrderId& alias, const SymbolRules& rules,
+        std::int64_t now_ms, const PrivateRestConfig& cfg) noexcept {
+        if (!request.handle.valid() || request.handle.generation == 0 ||
+            request.client_order_id.id[kClientOrderIdLen] != '\0') {
+            return {{}, {}, {QueryResult::not_sent(), PrivateRestError::InvalidConfig}, {}};
+        }
+        const CancelAuthorization authorization{request, authority, kill_switch, clock_pub_};
+        return cancel_recovered_order(sink, request.client_order_id.view(), alias, rules, now_ms, cfg, &authorization);
+    }
+
+    // Ownership transfers only after the trading loop and its producers have stopped.
+    DurableSpotCancelResult cancel_handed_off_order(
+        std::unique_ptr<DurableAuditSink> sink, const AutomaticCancelRequest& request, const OwnerCancelAuthority& authority,
+        const KillSwitch& kill_switch, const ClientOrderId& alias, const SymbolRules& rules,
+        std::int64_t now_ms, const PrivateRestConfig& cfg) noexcept {
+        if (!sink || !sink->prepare_cancel_handoff()) {
+            return {{}, {}, {QueryResult::not_sent(), PrivateRestError::InvalidConfig}, {}};
+        }
+        return cancel_authorized_recovered_order(*sink, request, authority, kill_switch, alias, rules, now_ms, cfg);
+    }
+
+private:
+    struct CancelAuthorization {
+        const AutomaticCancelRequest& request;
+        const OwnerCancelAuthority& authority;
+        const KillSwitch& kill_switch;
+        const ClockOffsetPublisher& clock;
+
+        bool permits() const noexcept {
+            const auto kill = kill_switch.cancel_snapshot();
+            return kill && emergency_cancel_requested(kill->state) &&
+                   request.kill_revision == kill->revision &&
+                   authority.permits(request, clock, fetch_clock_pair());
+        }
+
+        static bool check_write(const void* context) noexcept {
+            return static_cast<const CancelAuthorization*>(context)->permits();
+        }
+    };
+
+    SpotCancelResult cancel_spot_order_once(const OrderExpectation& expected, const SpotCancelIdentity& cancel,
+                                           const PrivateRestConfig& cfg,
+                                           const CancelAuthorization* authorization) noexcept {
+        const auto not_sent = [](PrivateRestError error) {
+            return SpotCancelResult{QueryResult::not_sent(), error};
+        };
+        if (!rate_limiter_ || (!authorization && binding_.environment() != BinanceEnvironment::Testnet)) {
+            return not_sent(PrivateRestError::InvalidConfig);
+        }
+        if (authorization && !authorization->permits()) return not_sent(PrivateRestError::CancelNotAuthorized);
+        const auto permit = endpoint_permit(ResponseKind::SignedJson);
+        if (!permit) return not_sent(PrivateRestError::InvalidConfig);
+        if (!creds_) return not_sent(PrivateRestError::SigningFailed);
+
+        bool started = false;
+        try {
+            const auto query = build_spot_cancel_query(expected, cancel, cfg.recv_window_ms);
+            if (!query) return not_sent(PrivateRestError::InvalidConfig);
+            const auto clock_token = issue_clock_ready_token(clock_pub_, fetch_clock_pair());
+            if (!clock_token) return not_sent(PrivateRestError::ClockNotFresh);
+
+            auto [sign_error, signed_query] = build_signed_query(*creds_, *query, *clock_token);
+            if (sign_error != QuerySigningError::Ok) return not_sent(PrivateRestError::SigningFailed);
+
+            std::array<char, kApiKeyLen> key_buf{};
+            std::size_t key_len = 0;
+            if (!creds_->copy_api_key(key_buf, key_len) || key_len == 0) {
+                return not_sent(PrivateRestError::SigningFailed);
+            }
+
+            const std::string target = "/api/v3/order?" + std::string(signed_query.wire_bytes());
+            const auto budget = rate_limiter_->reserve_weight_only_explicit(RateLimitLane::Emergency,
+                                                                            kSpotCancelCallWeight);
+            if (!budget) return not_sent(PrivateRestError::RateLimitExhausted);
+
+            net::io_context ioc;
+            std::variant<std::string, PrivateRestError> outcome = PrivateRestError::Read;
+            const detail::CancelWriteCheck final_check = authorization
+                ? detail::CancelWriteCheck{&CancelAuthorization::check_write, authorization} : detail::CancelWriteCheck{};
+            net::co_spawn(
+                ioc,
+                detail::fetch_signed_body_coro(*permit, *budget, target, std::string(key_buf.data(), key_len),
+                                               cfg, test_seam_, http::verb::delete_, final_check),
+                [&outcome](std::exception_ptr eptr, std::variant<std::string, PrivateRestError> answer) {
+                    if (eptr) std::rethrow_exception(eptr);
+                    outcome = std::move(answer);
+                });
+            started = true;
+            ioc.run();
+
+            if (const auto* error = std::get_if<PrivateRestError>(&outcome)) {
+                if (*error == PrivateRestError::Resolve || *error == PrivateRestError::Connect ||
+                    *error == PrivateRestError::TlsHandshake || *error == PrivateRestError::CancelNotAuthorized) {
+                    return not_sent(*error);
+                }
+                return {{}, *error};
+            }
+
+            const auto observation = parse_spot_cancel_response(std::get<std::string>(outcome), expected, cancel);
+            const auto error = observation.outcome == QueryOutcome::Found
+                                   ? PrivateRestError::None : PrivateRestError::MalformedResponse;
+            return {observation, error};
+        } catch (...) {
+            return started ? SpotCancelResult{{}, PrivateRestError::Read}
+                           : not_sent(PrivateRestError::InvalidConfig);
+        }
+    }
+
+    // Verify the account and the recovered working order under the exclusive store open.
+    // A durable preparation prevents a second DELETE, even if the first result is unknown.
+    DurableSpotCancelResult cancel_recovered_order(
+        DurableAuditSink& sink, std::string_view coid, const ClientOrderId& alias, const SymbolRules& rules,
+        std::int64_t now_ms, const PrivateRestConfig& cfg, const CancelAuthorization* authorization) noexcept {
+        DurableSpotCancelResult out{};
+        out.exchange = {QueryResult::not_sent(), PrivateRestError::InvalidConfig};
+        const auto environment = binding_.environment() == BinanceEnvironment::Testnet
+                                 ? StoreEnvironment::Testnet : StoreEnvironment::Production;
+        if ((!authorization && environment != StoreEnvironment::Testnet) || !rate_limiter_ || !sink.is_open() ||
+            sink.open_mode() != AuditSinkOpenMode::Trading || sink.fenced() || sink.appended_since_recovery_ ||
+            rules.symbol[kSymbolNameLen - 1] != '\0' || now_ms <= 0) return out;
+        if (sink.recovery_status() != RecoveryScanStatus::Recovered) return out;
+        const auto store_binding = sink.read_binding();
+        if (store_binding.status != StoreBindingStatus::Bound ||
+            store_binding.binding.environment != environment) return out;
+        if (authorization) {
+            const auto& request = authorization->request;
+            if (request.subject.environment != environment ||
+                request.subject.account_uid != store_binding.binding.account_uid ||
+                request.subject.store_uuid_lo != sink.store_uuid_lo() ||
+                request.subject.store_uuid_hi != sink.store_uuid_hi()) return out;
+            if (!authorization->permits()) {
+                out.exchange.error = PrivateRestError::CancelNotAuthorized;
+                return out;
+            }
+            if (rules.symbol_name() != std::string_view(request.symbol)) return out;
+        }
+        const auto entries = sink.recovered_checkpoints();
+        const auto found = std::find_if(entries.begin(), entries.end(),
+                                        [coid](const auto& cp) { return cp.client_order_id.view() == coid; });
+        if (found == entries.end() || found->pending_cancel.present() || found->exchange_order_id_conflict ||
+            !cancel_prepared::working(found->resulting_state) || found->mode != ExecutionMode::Live) return out;
+
+        if (authorization && (found->exchange_order_id != authorization->request.exchange_order_id ||
+                              found->symbol_id != authorization->request.symbol_id)) return out;
+
+        OrderExpectation expected = OrderExpectation::from(checkpoint_to_order_record(*found));
+        expected.rules_snapshot_at_submit = rules;
+        const SpotCancelIdentity identity{found->exchange_order_id, alias};
+        if (!detail::valid_spot_cancel_identity(expected, identity) ||
+            !cancel_prepared::valid_alias(alias.view())) return out;
+        try {
+            AccountSnapshot account;
+            std::uint64_t uid = 0;
+            const auto account_error = fetch_account(account, uid, cfg);
+            if (account_error != PrivateRestError::None) {
+                out.exchange.error = account_error;
+                return out;
+            }
+            if (!account.can_trade() || judge_store_binding(store_binding, environment, uid) !=
+                                           BindingJudgement::Match) return out;
+
+            const auto working = query_spot_cancel_order(expected, identity, cfg);
+            if (working.outcome != QueryOutcome::Found || working.confirmed_state != found->resulting_state ||
+                working.filled_qty_ticks != found->filled_qty_ticks ||
+                working.avg_fill_price_ticks != found->avg_fill_price_ticks) return out;
+
+            if (authorization && !authorization->permits()) {
+                out.exchange.error = PrivateRestError::CancelNotAuthorized;
+                return out;
+            }
+            out.prepared = sink.append_cancel_prepared(coid, alias, rules, now_ms);
+            if (!out.prepared.acked()) return out;
+
+            out.exchange = cancel_spot_order_once(expected, identity, cfg, authorization);
+            const auto& observation = out.exchange.observation;
+            if (observation.outcome == QueryOutcome::NotSent) {
+                out.not_sent = sink.append_cancel_not_sent(now_ms);
+                return out;
+            }
+            if (observation.outcome != QueryOutcome::Found) return out;
+            if (observation.filled_qty_ticks < working.filled_qty_ticks) {
+                out.exchange = {{}, PrivateRestError::MalformedResponse};
+                return out;
+            }
+
+            AuditRecord terminal{};
+            terminal.timestamp_ms = now_ms;
+            terminal.event_type = AuditEventType::OrderCancelled;
+            terminal.mode = ExecutionMode::Live;
+            terminal.symbol_id = expected.symbol_id;
+            terminal.set_client_order_id(coid);
+            terminal.exchange_order_id = identity.exchange_order_id;
+            terminal.price_ticks = expected.intended_price_ticks;
+            terminal.qty_ticks = expected.intended_qty_ticks;
+            terminal.resulting_state = observation.confirmed_state;
+            terminal.filled_qty_ticks = observation.filled_qty_ticks;
+            terminal.avg_fill_price_ticks = observation.avg_fill_price_ticks;
+            terminal.side = expected.side;
+            out.terminal = sink.append_durable(terminal, now_ms);
+            return out;
+        } catch (...) {
+            out.exchange = {out.prepared.acked() ? QueryResult{} : QueryResult::not_sent(), PrivateRestError::Read};
+            return out;
+        }
+    }
+
+public:
+    // What the latest submit_order() call was answered when that answer was not HTTP 200 (zeros otherwise: an accepted order, a transport failure,
+    // a call refused before anything was sent). DISPLAY ONLY -- the call's return value does not depend on it, and nothing may decide on it
+    // (SubmitErrorDetail): the Rejected classification below reads the captured body with leading_error_code(), not this field.
+    // Read it on the thread that called submit_order(): it is not synchronised, like the rest of this client's per-call state.
+    [[nodiscard]] SubmitErrorDetail last_submit_error() const noexcept { return last_submit_error_; }
 
     // SUBMITPORT_REAL_IMPLEMENTATION_SPEC.md §2: signed, single attempt -- no internal retry
     // (the same "retry loop lives in the caller, not here" discipline query_order() already
@@ -1816,15 +2276,12 @@ public:
     // format_ticks_to_decimal() (binance_decimal.hpp) -- the reverse of the parsing this file
     // already does everywhere else.
     //
-    // Any non-2xx HTTP status collapses to SubmitOutcome::NetworkError (routes into the
-    // orchestrator's existing Ambiguous handling) -- this batch deliberately does not
-    // implement spec §4.4.1's HTTP-400-error-code allowlist that would let some responses be
-    // classified as a definite Rejected directly from the POST response: misclassifying a
-    // genuine Rejected as Ambiguous only costs one extra (already fully working) GET
-    // /api/v3/order round trip before query_order() correctly resolves it to Rejected; the
-    // reverse mistake -- misclassifying an ambiguous response as a confident Rejected -- is
-    // the one that actually risks a wrong conclusion, so this batch never attempts that
-    // classification at all.
+    // Any non-2xx HTTP status is NetworkError (routes into the orchestrator's existing Ambiguous handling; last_submit_error() keeps the status
+    // and the exchange's code for display) EXCEPT HTTP 400 whose body starts with an error code on spec §4.4.1's closed allowlist
+    // (is_pre_engine_rejection_code), which is a definite Rejected: the order was refused by input validation before it could exist, so the
+    // orchestrator releases its in-flight slot. The reverse mistake -- an ambiguous answer taken for a Rejected -- is the one that risks a wrong
+    // conclusion (a resting order left untracked), so the code is read strictly (leading_error_code) and anything not positively on the list,
+    // including -2010 and -1021, stays Ambiguous: a misclassified Rejected only costs one GET /api/v3/order before query_order() resolves it.
     // No-cfg overload -- Batch H, H2 (see sync_clock()'s own overload comment above and
     // query_order()'s: submit_order_adapter() below is the intended real caller, and
     // SubmitPort::SubmitFn's fixed C-ABI signature has no PrivateRestConfig parameter
@@ -1841,6 +2298,7 @@ public:
                                  OrderSide side, OrderType type, std::int64_t price_ticks,
                                  std::int64_t qty_ticks, const SymbolRules& rules_snapshot,
                                  const PrivateRestConfig& cfg) noexcept {
+        last_submit_error_ = SubmitErrorDetail{};  // describes the latest call only
         // symbol_id is part of SubmitPort::SubmitFn's ABI (matches how the orchestrator's
         // OrchestratorContext/OrderRecord carry it), but the wire request is built from
         // rules_snapshot.symbol_name() exclusively (§5.3's "carry the snapshot, don't
@@ -1906,11 +2364,12 @@ public:
             // this method sits behind, and a second reservation would count the order twice.
             net::io_context ioc;
             std::variant<std::string, PrivateRestError> outcome = PrivateRestError::None;
+            HttpFailureCapture failure;
             net::co_spawn(
                 ioc,
                 detail::fetch_signed_body_coro(*permit, RateLimitPermit::reserved_by_caller(), target,
                                                 std::string(key_buf.data(), key_len), cfg,
-                                                test_seam_, http::verb::post),
+                                                test_seam_, http::verb::post, {}, &failure),
                 [&outcome](std::exception_ptr eptr, std::variant<std::string, PrivateRestError> r) {
                     if (eptr) std::rethrow_exception(eptr);
                     outcome = std::move(r);
@@ -1918,6 +2377,16 @@ public:
             ioc.run();
 
             if (std::holds_alternative<PrivateRestError>(outcome)) {
+                if (failure.http_status != 0) {
+                    // Display only; the return value below is what it always was.
+                    last_submit_error_.http_status = failure.http_status;
+                    last_submit_error_.exchange_code =
+                        sanitize_error(failure.http_status, std::string_view(failure.body, failure.body_len)).binance_code;
+                    const std::string_view answer(failure.body, failure.body_len);
+                    if (classify_submit_http_failure(failure.http_status, answer) == SubmitOutcome::Rejected) {
+                        return {SubmitOutcome::Rejected, 0, leading_error_code(answer)};
+                    }
+                }
                 return {SubmitOutcome::NetworkError, 0, -1};
             }
 
@@ -2013,11 +2482,9 @@ private:
     }
 
     // SAFE-01 slice 4 (L4 §7.4): the local rate-limit budget for one request, as the RateLimitPermit the
-    // network coroutines require -- so a request path that skipped the accounting does not compile. Every
-    // method below that is not POST /api/v3/order charges the Reconciliation lane, the one
-    // spot_rate_limit_budget.hpp reserves for GetOrder polling and the GetAccount/GetExchangeInfo refreshes
-    // (the clock sync is rare and tiny, and the Emergency lane stays reachable only
-    // for emergency exits). nullopt = the lane refused: the caller returns RateLimitExhausted/NotSent and
+    // network coroutines require. Read methods here charge the Reconciliation lane used for order polling,
+    // account and exchange-info refreshes, and clock synchronization. Cancellation reserves the Emergency
+    // lane separately. nullopt = the lane refused: the caller returns RateLimitExhausted/NotSent and
     // nothing has been resolved or connected. With no tracker wired in (this class's pre-H1 default)
     // the permit says so explicitly: Unaccounted. The tracker has no internal synchronization and is
     // owned by the hot/submit thread (see SpotRateLimitTracker): like query_order()/submit_order(), these
@@ -2117,6 +2584,7 @@ private:
     PrivateRestConfig default_cfg_{};
     // Empty in production: nothing but the friend hook above can fill it (rest_test_seam.hpp).
     RestTestSeam test_seam_{};
+    SubmitErrorDetail last_submit_error_{};
     // The declared asset scope of fetch_account() (empty = none declared) and what the last accepted answer held.
     AccountAssetScope account_scope_{};
     AccountParseReport last_account_report_{};

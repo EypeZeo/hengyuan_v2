@@ -12,6 +12,9 @@ dependencies = [
 [project.optional-dependencies]
 test = [
   "pytest>=8.3,<10.0",
+  "pytest-cov>=7.1,<8.0",
+  "mypy>=2.4,<3.0",
+  "pandas-stubs>=2.3,<3.0",
 ]
 
 [tool.setuptools]
@@ -34,3 +37,39 @@ testpaths = ["tests"]
 # that ad-hoc flag to a permanent config closes the gate so a *future* regression that
 # introduces a swallowed warning fails loudly instead of passing silently.
 filterwarnings = ["error::RuntimeWarning"]
+
+# Coverage gate (audit P2-007). `python -m pytest tests/ -q --cov` in ci-python.yml measures branch coverage of every
+# library module under this directory and fails below `fail_under`. Excluded: the tests themselves, and tools/ -- the
+# experiment and calibration scripts, four of which (compare_plan04*, generate_strategy_spec_fixture) no test imports at
+# all. Measured on 2026-11-25: 93% with tools/ left out (5116 statements, 1498 branches), 87% with it in, so a threshold of
+# 90 is 3 points under the library figure. `source = ["."]` is deliberate: it counts a library module that no test imports
+# as 0% instead of leaving it out, which would hide exactly the gap this gate is for. Raise `fail_under` when the number
+# rises; do not lower it to make a red run green.
+[tool.coverage.run]
+branch = true
+source = ["."]
+omit = ["tests/*", "tools/*", ".venv/*", "*.egg-info/*"]
+
+[tool.coverage.report]
+fail_under = 90
+show_missing = false
+skip_covered = true
+
+# Type gate. `python -m mypy` in ci-python.yml checks every library module and the tools/ scripts; tests/ is left out for
+# now (it is checked by running it). The pyarrow stubs do
+# not exist, so only pyarrow is allowed to be untyped; every other missing import is an error, and a typed package that
+# loses its stubs fails loudly instead of turning into Any. Versions are pinned in requirements.txt (mypy and
+# pandas-stubs, whose major.minor must match the pinned pandas): a new mypy release can add findings without a code
+# change, so bumping it is a deliberate edit, not a drift.
+[tool.mypy]
+python_version = "3.13"
+files = ["."]
+exclude = ["^tests/", "^\\.venv/", "\\.egg-info/"]
+warn_unused_configs = true
+warn_redundant_casts = true
+no_implicit_optional = true
+check_untyped_defs = true
+
+[[tool.mypy.overrides]]
+module = ["pyarrow", "pyarrow.*"]
+ignore_missing_imports = true

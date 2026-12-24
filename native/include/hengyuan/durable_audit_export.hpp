@@ -862,7 +862,10 @@ struct AuditExportInput {
     bool identity_present{false};
 };
 
-inline ExportStatus read_audit_export_input(const std::string& log_path, AuditExportInput& input) {
+// AUDIT-TIP-01: `input.anchor` is always ONE record when this returns Ok -- what the archive prefix stores (kTipAnchorSize bytes) and what
+// verify_audit_log() takes. A two-slot tip file is reduced to its newest authenticated record here, which is why the ring is needed; a file of any
+// other size is left as read, and verify_audit_log() calls it AnchorInvalid as it always has.
+inline ExportStatus read_audit_export_input(const std::string& log_path, const KeyRing& ring, AuditExportInput& input) {
     switch (read_file_bounded(log_path, input.log, kMaxDurableLogBytes)) {
         case ReadFileStatus::Ok: break;
         case ReadFileStatus::TooLarge: return ExportStatus::LogTooLarge;
@@ -875,6 +878,12 @@ inline ExportStatus read_audit_export_input(const std::string& log_path, AuditEx
         case ReadFileStatus::TooLarge:
             return ExportStatus::AnchorInvalid;
         case ReadFileStatus::Error: return ExportStatus::IoError;
+    }
+    if (input.anchor_present && input.anchor.size() == DurableAnchorFile::kFileSize) {
+        SelectedTipAnchor selected{};
+        // No preferred key: the offline reader has no "active" key, and two records of the same sequence both vouch for the same frame.
+        if (!select_tip_anchor(input.anchor, ring, /*preferred_key_id=*/0, selected)) return ExportStatus::AnchorInvalid;
+        input.anchor.assign(selected.record.begin(), selected.record.end());
     }
     switch (read_file_bounded(log_path + ".storeid.tip", input.identity, 4096)) {
         case ReadFileStatus::Ok: input.identity_present = true; break;
@@ -911,7 +920,7 @@ inline ExportFileResult export_audit_log_file(const std::string& log_path, const
         }
 
         detail::AuditExportInput input;
-        result.status = detail::read_audit_export_input(log_path, input);
+        result.status = detail::read_audit_export_input(log_path, ring, input);
         if (result.status != ExportStatus::Ok) return result;
 
         result.verification = verify_audit_log(input.log, ring, input.anchor_present, input.anchor,

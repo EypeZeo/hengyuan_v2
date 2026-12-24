@@ -27,7 +27,9 @@ from __future__ import annotations
 
 import json
 import math
+from collections.abc import Iterable
 from pathlib import Path
+from typing import Any, cast
 
 import numpy as np
 import pandas as pd
@@ -76,7 +78,7 @@ def _generate_one(spec_path: Path, *, n_bars: int, seed: int) -> Path:
                 "close": float(row.close),
                 "volume": float(row.volume),
             }
-            for row in df.itertuples()
+            for row in cast(Iterable[Any], df.itertuples())  # the row namedtuple's fields are not visible to the checker
         ],
         "node_outputs": {
             node_id: [_nan_to_none(v) for v in series.to_numpy(dtype=np.float64)]
