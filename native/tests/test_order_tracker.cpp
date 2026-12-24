@@ -2159,3 +2159,94 @@ TEST_F(OrderTrackerTest, PollOnceRecordsInboundDropsByReasonAndTracksUntrackedUn
     EXPECT_EQ(tracker_.ingress_stats().dropped_total(), 3u);
     EXPECT_EQ(tracker_.ingress_stats().last_dropped_coid.view(), "HY-CAP-DROP");
 }
+
+// --- CANCEL_UNKNOWN: a recorded cancel without an exchange-final answer (task 1A.7) ---
+
+namespace {
+
+OrderRecord make_pending_cancel_record(const char* coid) {
+    OrderRecord rec = make_live_record(coid, OrderState::CancelRequested);
+    std::snprintf(rec.pending_cancel.alias.id, sizeof(rec.pending_cancel.alias.id), "%s", "HY-CXL-ALIAS");
+    std::snprintf(rec.pending_cancel.symbol, sizeof(rec.pending_cancel.symbol), "%s", "BTCUSDT");
+    return rec;
+}
+
+std::size_t cancel_unknown_count(const OrderTracker& tracker) {
+    std::size_t n = 0;
+    tracker.for_each_cancel_unknown([&](const OrderRecord&) { ++n; });
+    return n;
+}
+
+}  // namespace
+
+TEST_F(OrderTrackerTest, PendingCancelOfAWorkingOrderBecomesUnknownAfterFiveSentQueriesAndFiveSeconds) {
+    ASSERT_TRUE(tracker_.track(InFlightHandle{0, 1}, make_pending_cancel_record("HY-C"), test::reconcile_at_ms(0)));
+    // The exchange still reports the order as NEW: the DELETE did not take effect, as far as anyone can tell.
+    g_mock_query_result = QueryResult{QueryOutcome::Found, OrderState::Accepted, 555, 0, 0};
+
+    for (std::int64_t t = 0; t <= 6000; t += policy_.live_poll_interval_ms) {
+        poll_once(tracker_, inbound_, outbound_, query_port_, policy_, test::reconcile_at_ms(t));
+    }
+    EXPECT_EQ(g_mock_query_call_count, 4);
+    EXPECT_EQ(cancel_unknown_count(tracker_), 0u) << "enough time, not yet enough queries";
+    EXPECT_EQ(tracker_.count_unknown_fate(), 0u);
+
+    poll_once(tracker_, inbound_, outbound_, query_port_, policy_, test::reconcile_at_ms(8000));
+    EXPECT_EQ(cancel_unknown_count(tracker_), 1u);
+    EXPECT_EQ(tracker_.count_unknown_fate(), 1u);
+    ReconcileEvent ev{};
+    EXPECT_FALSE(outbound_.try_pop(ev)) << "no state is invented and nothing is escalated";
+    ASSERT_TRUE(tracked_record(tracker_, "HY-C").has_value());
+    EXPECT_EQ(tracked_record(tracker_, "HY-C")->state, OrderState::CancelRequested);
+
+    // Still polled; a final answer (an operator cancelled it on the exchange) resolves and clears it.
+    g_mock_query_result = QueryResult{QueryOutcome::Found, OrderState::Cancelled, 555, 0, 0};
+    poll_once(tracker_, inbound_, outbound_, query_port_, policy_, test::reconcile_at_ms(10'000));
+    ASSERT_TRUE(outbound_.try_pop(ev));
+    EXPECT_EQ(ev.resulting_state, OrderState::Cancelled);
+    EXPECT_EQ(tracker_.count(), 0u);
+    EXPECT_EQ(cancel_unknown_count(tracker_), 0u);
+    EXPECT_EQ(tracker_.count_unknown_fate(), 0u);
+}
+
+TEST_F(OrderTrackerTest, PendingCancelTheExchangeNeverAnswersBecomesUnknownAtTheHardCap) {
+    ASSERT_TRUE(tracker_.track(InFlightHandle{0, 1}, make_pending_cancel_record("HY-C"), test::reconcile_at_ms(0)));
+    g_mock_query_result = QueryResult::not_sent();
+    for (std::int64_t t = 0; t < 15'000; t += policy_.live_poll_interval_ms) {
+        poll_once(tracker_, inbound_, outbound_, query_port_, policy_, test::reconcile_at_ms(t));
+    }
+    EXPECT_EQ(cancel_unknown_count(tracker_), 0u) << "unsent queries do not count toward the five";
+    poll_once(tracker_, inbound_, outbound_, query_port_, policy_, test::reconcile_at_ms(16'000));
+    EXPECT_EQ(cancel_unknown_count(tracker_), 1u);
+    EXPECT_EQ(tracker_.count(), 1u);
+}
+
+TEST_F(OrderTrackerTest, ExchangeReportedPendingCancelWithoutALocalCancelIsNeverCancelUnknown) {
+    ASSERT_TRUE(tracker_.track(InFlightHandle{0, 1}, make_live_record("HY-C", OrderState::CancelRequested),
+                               test::reconcile_at_ms(0)));
+    g_mock_query_result = QueryResult{QueryOutcome::Found, OrderState::CancelRequested, 555, 0, 0};
+    for (std::int64_t t = 0; t <= 40'000; t += policy_.live_poll_interval_ms) {
+        poll_once(tracker_, inbound_, outbound_, query_port_, policy_, test::reconcile_at_ms(t));
+    }
+    EXPECT_EQ(cancel_unknown_count(tracker_), 0u);
+    EXPECT_EQ(tracker_.count_unknown_fate(), 0u);
+}
+
+TEST_F(OrderTrackerTest, AFillWhileTheCancelIsUnknownIsPublishedOnce) {
+    ASSERT_TRUE(tracker_.track(InFlightHandle{0, 1}, make_pending_cancel_record("HY-C"), test::reconcile_at_ms(0)));
+    g_mock_query_result = QueryResult{QueryOutcome::Found, OrderState::Accepted, 555, 0, 0};
+    for (std::int64_t t = 0; t <= 8000; t += policy_.live_poll_interval_ms) {
+        poll_once(tracker_, inbound_, outbound_, query_port_, policy_, test::reconcile_at_ms(t));
+    }
+    ASSERT_EQ(cancel_unknown_count(tracker_), 1u);
+
+    g_mock_query_result = QueryResult{QueryOutcome::Found, OrderState::PartialFill, 555, 40, 5000};
+    poll_once(tracker_, inbound_, outbound_, query_port_, policy_, test::reconcile_at_ms(10'000));
+    poll_once(tracker_, inbound_, outbound_, query_port_, policy_, test::reconcile_at_ms(12'000));
+    ReconcileEvent ev{};
+    ASSERT_TRUE(outbound_.try_pop(ev));
+    EXPECT_EQ(ev.resulting_state, OrderState::CancelRequested);
+    EXPECT_EQ(ev.fill_delta_qty_ticks, 40);
+    EXPECT_FALSE(outbound_.try_pop(ev));
+    EXPECT_EQ(cancel_unknown_count(tracker_), 1u) << "a partial fill does not answer the cancel";
+}

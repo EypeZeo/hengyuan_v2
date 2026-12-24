@@ -872,6 +872,13 @@ int run_cancel_only(const BoundRuntimeOptions& options, boost::asio::io_context&
     io_thread.join();
     pipeline->hot_tick(PrivateSession::steady_now_ms(), reconcile_wall_now_ms());
     if (request && !in_flight.owns(request->handle, request->client_order_id.view())) request.reset();
+    // A recorded cancel the exchange has not answered with a final state. This program never sends a second DELETE for it.
+    pipeline->tracker().for_each_cancel_unknown([](const OrderRecord& order) {
+        const auto coid = order.client_order_id.view();
+        std::fprintf(stderr, "CANCEL_UNKNOWN clientOrderId=%.*s orderId=%lld symbol=%s. Check it on the exchange; if it is still open, cancel it there.\n",
+                     static_cast<int>(coid.size()), coid.data(), static_cast<long long>(order.exchange_order_id),
+                     order.pending_cancel.symbol);
+    });
 
     if (!request) {
         const bool complete = pipeline->recovery_applied() && pipeline->recovery_result().ok() && in_flight.count() == 0;
