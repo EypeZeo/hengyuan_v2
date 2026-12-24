@@ -7,6 +7,7 @@ import json
 import math
 from collections import Counter
 from dataclasses import asdict, dataclass
+from typing import TypedDict
 
 import numpy as np
 
@@ -115,6 +116,14 @@ def simulated_lagged_path(scenario: LaggedScenario, rng: np.random.Generator) ->
     return returns
 
 
+class _TestSettings(TypedDict):
+    train_periods: int
+    validation_periods: int
+    test_periods: int
+    n_randomizations: int
+    rng: np.random.Generator
+
+
 def calibrate_scenario(
     scenario: Scenario | LaggedScenario, repetitions: int, randomizations: int, seed: np.random.SeedSequence
 ) -> dict:
@@ -124,7 +133,7 @@ def calibrate_scenario(
     failures: Counter[str] = Counter()
     rejected = switched = switches = 0
     payoff_sum = 0.0
-    settings = {
+    settings: _TestSettings = {
         "train_periods": TRAIN_PERIODS,
         "validation_periods": VALIDATION_PERIODS,
         "test_periods": TEST_PERIODS,
@@ -167,14 +176,14 @@ def calibrate_scenario(
 def run_calibration(*, smoke: bool = False, lagged_signs: bool = False) -> dict:
     repetitions, randomizations = (12, 19) if smoke else (REPETITIONS, RANDOMIZATIONS)
     seed = LAGGED_SEED if lagged_signs else SEED
-    scenarios = LAGGED_SCENARIOS if lagged_signs else SCENARIOS
+    scenarios: tuple[Scenario, ...] | tuple[LaggedScenario, ...] = LAGGED_SCENARIOS if lagged_signs else SCENARIOS
     seeds = np.random.SeedSequence(seed).spawn(len(scenarios))
     rows = [
         calibrate_scenario(scenario, repetitions, randomizations, scenario_seed)
         for scenario, scenario_seed in zip(scenarios, seeds, strict=True)
     ]
     supported = all(not row["failures"] and row["criterion"] == "within_tolerance" for row in rows)
-    report = {
+    report: dict[str, object] = {
         "protocol": "plan-05-lagged-selection-v1" if lagged_signs else "plan-05-dynamic-selection-v1",
         "profile": "smoke" if smoke else "formal",
         "status": "smoke" if smoke else ("within_tolerance" if supported else "not_calibrated"),
