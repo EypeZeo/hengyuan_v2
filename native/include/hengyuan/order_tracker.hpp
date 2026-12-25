@@ -372,7 +372,7 @@ public:
                         (watch.sent_queries >= policy.min_sent_queries && elapsed >= policy.min_elapsed_ms);
     }
 
-    // The tracked orders whose cancel is overdue, for the operator: the executor never sends a second DELETE for them. Owning thread only.
+    // The tracked orders whose cancel is overdue, for the operator: nothing resends their DELETE on its own. Owning thread only.
     template <typename Fn>
     void for_each_cancel_unknown(Fn&& fn) const {
         for (std::size_t i = 0; i < kMaxInFlight; ++i) {

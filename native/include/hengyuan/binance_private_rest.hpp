@@ -2040,7 +2040,16 @@ public:
     DurableSpotCancelResult cancel_recovered_testnet_order(
         DurableAuditSink& sink, std::string_view coid, const ClientOrderId& alias, const SymbolRules& rules,
         std::int64_t now_ms, const PrivateRestConfig& cfg) noexcept {
-        return cancel_recovered_order(sink, coid, alias, rules, now_ms, cfg, nullptr);
+        return cancel_recovered_order(sink, coid, &alias, rules, now_ms, cfg, nullptr);
+    }
+
+    // For a recovered cancel that is still pending while the exchange still shows the order working: sends the SAME DELETE again
+    // (same order id, same recorded alias), once per exclusive open, after recording that durably. Never writes
+    // OrderCancelNotSent: the first DELETE may have been sent. No program calls it yet.
+    DurableSpotCancelResult resend_recovered_testnet_cancel(
+        DurableAuditSink& sink, std::string_view coid, const SymbolRules& rules, std::int64_t now_ms,
+        const PrivateRestConfig& cfg) noexcept {
+        return cancel_recovered_order(sink, coid, nullptr, rules, now_ms, cfg, nullptr);
     }
 
     // Runs on the execution owner after it obtains a fresh, exclusive open of the order log.
@@ -2054,7 +2063,7 @@ public:
             return {{}, {}, {QueryResult::not_sent(), PrivateRestError::InvalidConfig}, {}};
         }
         const CancelAuthorization authorization{request, authority, kill_switch, clock_pub_};
-        return cancel_recovered_order(sink, request.client_order_id.view(), alias, rules, now_ms, cfg, &authorization);
+        return cancel_recovered_order(sink, request.client_order_id.view(), &alias, rules, now_ms, cfg, &authorization);
     }
 
     // Ownership transfers only after the trading loop and its producers have stopped.
@@ -2156,9 +2165,9 @@ private:
     }
 
     // Verify the account and the recovered working order under the exclusive store open.
-    // A durable preparation prevents a second DELETE, even if the first result is unknown.
+    // One durable preparation allows one DELETE. `new_alias` null means a resend of the pending cancel the log already holds.
     DurableSpotCancelResult cancel_recovered_order(
-        DurableAuditSink& sink, std::string_view coid, const ClientOrderId& alias, const SymbolRules& rules,
+        DurableAuditSink& sink, std::string_view coid, const ClientOrderId* new_alias, const SymbolRules& rules,
         std::int64_t now_ms, const PrivateRestConfig& cfg, const CancelAuthorization* authorization) noexcept {
         DurableSpotCancelResult out{};
         out.exchange = {QueryResult::not_sent(), PrivateRestError::InvalidConfig};
@@ -2186,14 +2195,25 @@ private:
         const auto entries = sink.recovered_checkpoints();
         const auto found = std::find_if(entries.begin(), entries.end(),
                                         [coid](const auto& cp) { return cp.client_order_id.view() == coid; });
-        if (found == entries.end() || found->pending_cancel.present() || found->exchange_order_id_conflict ||
-            !cancel_prepared::working(found->resulting_state) || found->mode != ExecutionMode::Live) return out;
+        if (found == entries.end() || found->exchange_order_id_conflict || found->mode != ExecutionMode::Live) return out;
+        const bool resend = new_alias == nullptr;
+        if (resend) {
+            if (!found->pending_cancel.present() || found->resulting_state != OrderState::CancelRequested ||
+                rules.symbol_name() != std::string_view(found->pending_cancel.symbol)) return out;
+        } else if (found->pending_cancel.present() || !cancel_prepared::working(found->resulting_state)) {
+            return out;
+        }
+        const ClientOrderId alias = resend ? found->pending_cancel.alias : *new_alias;
+        // What the exchange has to show for a DELETE to go out: the order working, with the fill the log holds.
+        const OrderState working_state =
+            resend ? cancel_prepared::working_state_for(found->filled_qty_ticks) : found->resulting_state;
 
         if (authorization && (found->exchange_order_id != authorization->request.exchange_order_id ||
                               found->symbol_id != authorization->request.symbol_id)) return out;
 
         OrderExpectation expected = OrderExpectation::from(checkpoint_to_order_record(*found));
         expected.rules_snapshot_at_submit = rules;
+        if (resend) found->pending_cancel.apply_rules(expected.rules_snapshot_at_submit);
         const SpotCancelIdentity identity{found->exchange_order_id, alias};
         if (!detail::valid_spot_cancel_identity(expected, identity) ||
             !cancel_prepared::valid_alias(alias.view())) return out;
@@ -2209,7 +2229,7 @@ private:
                                            BindingJudgement::Match) return out;
 
             const auto working = query_spot_cancel_order(expected, identity, cfg);
-            if (working.outcome != QueryOutcome::Found || working.confirmed_state != found->resulting_state ||
+            if (working.outcome != QueryOutcome::Found || working.confirmed_state != working_state ||
                 working.filled_qty_ticks != found->filled_qty_ticks ||
                 working.avg_fill_price_ticks != found->avg_fill_price_ticks) return out;
 
@@ -2217,13 +2237,14 @@ private:
                 out.exchange.error = PrivateRestError::CancelNotAuthorized;
                 return out;
             }
-            out.prepared = sink.append_cancel_prepared(coid, alias, rules, now_ms);
+            out.prepared = resend ? sink.append_cancel_resend(coid, now_ms)
+                                  : sink.append_cancel_prepared(coid, alias, rules, now_ms);
             if (!out.prepared.acked()) return out;
 
             out.exchange = cancel_spot_order_once(expected, identity, cfg, authorization);
             const auto& observation = out.exchange.observation;
             if (observation.outcome == QueryOutcome::NotSent) {
-                out.not_sent = sink.append_cancel_not_sent(now_ms);
+                if (!resend) out.not_sent = sink.append_cancel_not_sent(now_ms);
                 return out;
             }
             if (observation.outcome != QueryOutcome::Found) return out;

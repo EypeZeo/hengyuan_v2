@@ -55,6 +55,7 @@
 #include <initializer_list>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <string>
 #include <string_view>
@@ -3671,6 +3672,225 @@ TEST_F(DurableCancelFixture, UnappliedDeleteIsReportedCancelUnknownUntilTheExcha
 // two tests are the ones that first wired a SpotRateLimitTracker in, covering both
 // directions of the guard on query_order(). The budget of every other method (SAFE-01
 // slice 4) is covered by the section at the end of this file.
+
+// ── Sending the same DELETE again, for a cancel the exchange has not applied ────────────────────────────────────────────
+
+class DurableCancelResendTest : public DurableCancelFixture {
+protected:
+    struct Exchange {
+        std::mutex mutex;
+        std::vector<std::string> deletes;  // request targets, in order
+        bool cancelled_by_hand{false};
+    };
+
+    // The order stays NEW until a DELETE is answered 200 or the test says otherwise. The first DELETE times out at the exchange;
+    // every later one gets `later_status` and `later_body`.
+    auto make_resend_server(int later_status, std::string later_body) {
+        const std::string canceled = testnet_shaped_order_body("CANCELED", "0.00000000", "0.00000000");
+        return std::make_unique<Server>(
+            fixture_path("test_leaf_cert_testnet_host.pem"), fixture_path("test_leaf_key_testnet_host.pem"),
+            [exchange = exchange_, canceled, later_status, later_body = std::move(later_body)](const auto& request) {
+                const std::lock_guard lock(exchange->mutex);
+                if (request.method == "GET" && request.target.starts_with("/api/v3/account?")) {
+                    return Server::Reply::answer(200, durable_cancel_account_body());
+                }
+                if (request.method == "GET" && request.target.starts_with("/api/v3/order?")) {
+                    return Server::Reply::answer(200, exchange->cancelled_by_hand ? canceled : working_order_body());
+                }
+                if (request.method == "DELETE" && request.target.starts_with("/api/v3/order?")) {
+                    exchange->deletes.emplace_back(request.target);
+                    if (exchange->deletes.size() == 1) {
+                        return Server::Reply::answer(
+                            503, R"({"code":-1007,"msg":"Timeout waiting for response from backend server."})");
+                    }
+                    return Server::Reply::answer(later_status, later_body);
+                }
+                return Server::Reply::answer(404, "{}");
+            });
+    }
+
+    std::size_t delete_count() const {
+        const std::lock_guard lock(exchange_->mutex);
+        return exchange_->deletes.size();
+    }
+
+    // The parameters that name what a DELETE cancels, without the timestamp and signature that differ per send.
+    std::string delete_parameter(std::size_t index, std::string_view name) const {
+        const std::lock_guard lock(exchange_->mutex);
+        const std::string& target = exchange_->deletes.at(index);
+        const auto at = target.find(std::string(name) + "=");
+        if (at == std::string::npos) return {};
+        return target.substr(at, target.find('&', at) - at);
+    }
+
+    std::shared_ptr<Exchange> exchange_{std::make_shared<Exchange>()};
+};
+
+TEST_F(DurableCancelResendTest, TheSameDeleteGoesOutOncePerOpenAndClosesTheOrder) {
+    seed_working_order();
+    hy::SpotRateLimitTracker limiter;
+    ASSERT_TRUE(limiter.configure(1000, 0, 1000, 0, 1000, 0));
+    const auto server = make_resend_server(200, make_spot_cancel_response());
+
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), &limiter);
+    use_fixtures(client);
+    hy::BinancePrivateRestClientTestHooks::publish_fresh_clock(client);
+    ASSERT_TRUE(client.set_account_scope(scope_of({"BTC", "USDT"})));
+    PrivateRestConfig cfg;
+    cfg.port = std::to_string(server->port());
+
+    {
+        DurableAuditSink sink(audit_path_, *key_ring_, 1);
+        const auto early = client.resend_recovered_testnet_cancel(
+            sink, kSpotCancelOriginalClientId, make_btcusdt_rules(), 1900, cfg);
+        EXPECT_FALSE(early.prepared.acked()) << "there is nothing pending to send again";
+        const auto first = client.cancel_recovered_testnet_order(
+            sink, kSpotCancelOriginalClientId, make_spot_cancel_identity().cancel_client_order_id,
+            make_btcusdt_rules(), 2000, cfg);
+        ASSERT_TRUE(first.prepared.acked());
+        EXPECT_FALSE(first.terminal.acked());
+        const auto same_open = client.resend_recovered_testnet_cancel(
+            sink, kSpotCancelOriginalClientId, make_btcusdt_rules(), 2001, cfg);
+        EXPECT_FALSE(same_open.prepared.acked()) << "a resend needs a fresh open of the log";
+    }
+    ASSERT_EQ(delete_count(), 1u);
+
+    {
+        DurableAuditSink sink(audit_path_, *key_ring_, 1);
+        ASSERT_EQ(sink.recovery_status(), RecoveryScanStatus::Recovered);
+        const auto resent = client.resend_recovered_testnet_cancel(
+            sink, kSpotCancelOriginalClientId, make_btcusdt_rules(), 3000, cfg);
+        ASSERT_TRUE(resent.prepared.acked());
+        EXPECT_FALSE(resent.not_sent.acked());
+        EXPECT_TRUE(resent.terminal.acked());
+        EXPECT_EQ(resent.exchange.observation.confirmed_state, OrderState::Cancelled);
+    }
+    ASSERT_EQ(delete_count(), 2u);
+    for (const std::string_view name : {"symbol", "orderId", "newClientOrderId"}) {
+        EXPECT_FALSE(delete_parameter(0, name).empty()) << name;
+        EXPECT_EQ(delete_parameter(1, name), delete_parameter(0, name));
+    }
+
+    DurableAuditSink closed(audit_path_, *key_ring_, 1);
+    ASSERT_TRUE(closed.is_open());
+    EXPECT_EQ(closed.recovery_status(), RecoveryScanStatus::Clean);
+    const auto again = client.resend_recovered_testnet_cancel(
+        closed, kSpotCancelOriginalClientId, make_btcusdt_rules(), 4000, cfg);
+    EXPECT_FALSE(again.prepared.acked());
+    EXPECT_EQ(delete_count(), 2u);
+}
+
+// The first DELETE applies after the order was read as working: the second is told the order is unknown, which decides
+// nothing. The cancel stays pending for a query to close.
+TEST_F(DurableCancelResendTest, AResendThatLosesToTheFirstDeleteLeavesTheCancelPending) {
+    seed_working_order();
+    hy::SpotRateLimitTracker limiter;
+    ASSERT_TRUE(limiter.configure(1000, 0, 1000, 0, 1000, 0));
+    const auto server = make_resend_server(400, R"({"code":-2011,"msg":"Unknown order sent."})");
+
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), &limiter);
+    use_fixtures(client);
+    hy::BinancePrivateRestClientTestHooks::publish_fresh_clock(client);
+    ASSERT_TRUE(client.set_account_scope(scope_of({"BTC", "USDT"})));
+    PrivateRestConfig cfg;
+    cfg.port = std::to_string(server->port());
+
+    {
+        DurableAuditSink sink(audit_path_, *key_ring_, 1);
+        ASSERT_TRUE(client.cancel_recovered_testnet_order(
+                              sink, kSpotCancelOriginalClientId, make_spot_cancel_identity().cancel_client_order_id,
+                              make_btcusdt_rules(), 2000, cfg)
+                        .prepared.acked());
+    }
+    {
+        DurableAuditSink sink(audit_path_, *key_ring_, 1);
+        const auto resent = client.resend_recovered_testnet_cancel(
+            sink, kSpotCancelOriginalClientId, make_btcusdt_rules(), 3000, cfg);
+        ASSERT_TRUE(resent.prepared.acked());
+        EXPECT_FALSE(resent.not_sent.acked());
+        EXPECT_FALSE(resent.terminal.acked());
+        EXPECT_NE(resent.exchange.observation.outcome, QueryOutcome::Found);
+    }
+    EXPECT_EQ(delete_count(), 2u);
+
+    DurableAuditSink restarted(audit_path_, *key_ring_, 1);
+    ASSERT_EQ(restarted.recovery_status(), RecoveryScanStatus::Recovered);
+    ASSERT_EQ(restarted.recovered_checkpoints().size(), 1u);
+    EXPECT_EQ(restarted.recovered_checkpoints()[0].resulting_state, OrderState::CancelRequested);
+}
+
+TEST_F(DurableCancelResendTest, NothingIsResentOnceTheOrderNoLongerShowsAsWorking) {
+    seed_working_order();
+    hy::SpotRateLimitTracker limiter;
+    ASSERT_TRUE(limiter.configure(1000, 0, 1000, 0, 1000, 0));
+    const auto server = make_resend_server(200, make_spot_cancel_response());
+
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), &limiter);
+    use_fixtures(client);
+    hy::BinancePrivateRestClientTestHooks::publish_fresh_clock(client);
+    ASSERT_TRUE(client.set_account_scope(scope_of({"BTC", "USDT"})));
+    PrivateRestConfig cfg;
+    cfg.port = std::to_string(server->port());
+
+    {
+        DurableAuditSink sink(audit_path_, *key_ring_, 1);
+        ASSERT_TRUE(client.cancel_recovered_testnet_order(
+                              sink, kSpotCancelOriginalClientId, make_spot_cancel_identity().cancel_client_order_id,
+                              make_btcusdt_rules(), 2000, cfg)
+                        .prepared.acked());
+    }
+    {
+        const std::lock_guard lock(exchange_->mutex);
+        exchange_->cancelled_by_hand = true;
+    }
+    const auto log_before = std::filesystem::file_size(audit_path_);
+    DurableAuditSink sink(audit_path_, *key_ring_, 1);
+    const auto resent = client.resend_recovered_testnet_cancel(
+        sink, kSpotCancelOriginalClientId, make_btcusdt_rules(), 3000, cfg);
+    EXPECT_FALSE(resent.prepared.acked());
+    EXPECT_EQ(delete_count(), 1u);
+    EXPECT_EQ(std::filesystem::file_size(audit_path_), log_before);
+}
+
+// A resend refused locally says nothing about the first DELETE, so no OrderCancelNotSent may be written for it.
+TEST_F(DurableCancelResendTest, AResendThatIsNotSentLeavesTheCancelPending) {
+    seed_working_order();
+    hy::SpotRateLimitTracker limiter;
+    ASSERT_TRUE(limiter.configure(1000, 0, 1000, 0, 1000, 0));
+    const auto server = make_resend_server(200, make_spot_cancel_response());
+
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), &limiter);
+    use_fixtures(client);
+    hy::BinancePrivateRestClientTestHooks::publish_fresh_clock(client);
+    ASSERT_TRUE(client.set_account_scope(scope_of({"BTC", "USDT"})));
+    PrivateRestConfig cfg;
+    cfg.port = std::to_string(server->port());
+
+    {
+        DurableAuditSink sink(audit_path_, *key_ring_, 1);
+        ASSERT_TRUE(client.cancel_recovered_testnet_order(
+                              sink, kSpotCancelOriginalClientId, make_spot_cancel_identity().cancel_client_order_id,
+                              make_btcusdt_rules(), 2000, cfg)
+                        .prepared.acked());
+    }
+    ASSERT_TRUE(limiter.configure(1000, 0, 1000, 0, 1000, 0));
+    ASSERT_TRUE(limiter.try_reserve_weight_only_explicit(hy::RateLimitLane::Emergency, 100));
+    ASSERT_FALSE(limiter.can_send_order(hy::RateLimitLane::Emergency, 1));
+    {
+        DurableAuditSink sink(audit_path_, *key_ring_, 1);
+        const auto resent = client.resend_recovered_testnet_cancel(
+            sink, kSpotCancelOriginalClientId, make_btcusdt_rules(), 3000, cfg);
+        ASSERT_TRUE(resent.prepared.acked());
+        EXPECT_EQ(resent.exchange.observation.outcome, QueryOutcome::NotSent);
+        EXPECT_FALSE(resent.not_sent.acked());
+    }
+    EXPECT_EQ(delete_count(), 1u);
+
+    DurableAuditSink restarted(audit_path_, *key_ring_, 1);
+    ASSERT_EQ(restarted.recovery_status(), RecoveryScanStatus::Recovered);
+    ASSERT_EQ(restarted.recovered_checkpoints().size(), 1u);
+    EXPECT_TRUE(restarted.recovered_checkpoints()[0].pending_cancel.present());
+}
 
 // R-10: a locally refused reservation is NotSent, not Inconclusive. poll_once() counts every
 // non-NotSent answer toward the UNKNOWN quarantine criterion, so under the old behaviour a

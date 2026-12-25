@@ -762,25 +762,8 @@ public:
                                         [coid](const auto& cp) { return cp.client_order_id.view() == coid; });
         if (found == entries.end() || found->pending_cancel.present() || found->exchange_order_id_conflict) return {};
         auto& cp = *found;
-        AuditRecord record{};
-        record.event_type = AuditEventType::OrderCancelPrepared;
-        record.mode = ExecutionMode::Live;
-        record.timestamp_ms = now_ms;
-        record.set_client_order_id(coid);
-        record.resulting_state = OrderState::CancelRequested;
-        record.symbol_id = cp.symbol_id;
-        record.side = cp.side;
-        record.exchange_order_id = cp.exchange_order_id;
-        record.price_ticks = cp.intended_price_ticks;
-        record.qty_ticks = cp.intended_qty_ticks;
-        record.filled_qty_ticks = cp.filled_qty_ticks;
-        record.avg_fill_price_ticks = cp.avg_fill_price_ticks;
-        static_assert(kClientOrderIdLen + kSymbolNameLen < sizeof(record.detail_msg));
-        std::memcpy(record.detail_msg, alias_view.data(), alias_view.size());
-        record.detail_msg[alias_view.size()] = '|';
-        std::memcpy(record.detail_msg + alias_view.size() + 1, symbol.data(), symbol.size());
-        record.detail_code = (static_cast<std::uint32_t>(rules.price_scale) << 16) |
-                             (static_cast<std::uint32_t>(rules.qty_scale) << 8) | rules.quote_scale;
+        const AuditRecord record = cancel_prepared_record(cp, coid, alias_view, symbol, rules.price_scale,
+                                                          rules.qty_scale, rules.quote_scale, now_ms);
         const auto pending = cancel_prepared::decode(record);
         if (!pending || !cancel_prepared::matches_working_order(
                             record, cp.resulting_state, cp.mode, cp.symbol_id, cp.side, cp.intended_price_ticks,
@@ -796,6 +779,32 @@ public:
             cp.pending_cancel = *pending;
             cp.resulting_state = OrderState::CancelRequested;
         }
+        return result;
+    }
+
+    // Records that the DELETE of a recovered pending cancel is about to be sent again: the same order id and alias, held against
+    // the fill the log holds now. The reader accepts it as a repeat of the preparation. No OrderCancelNotSent can follow it
+    // (the first DELETE may have been sent), and like the first preparation it must be the first append of this open.
+    AuditAppendResult append_cancel_resend(std::string_view coid, std::int64_t now_ms) noexcept {
+        if (open_mode_ != AuditSinkOpenMode::Trading || fenced_ || !log_open_ || appended_since_recovery_ ||
+            now_ms <= 0 || coid.empty()) return {};
+        const auto entries = std::span(checkpoints_).first(checkpoint_count_);
+        const auto found = std::find_if(entries.begin(), entries.end(),
+                                        [coid](const auto& cp) { return cp.client_order_id.view() == coid; });
+        if (found == entries.end() || !found->pending_cancel.present() || found->exchange_order_id_conflict ||
+            found->resulting_state != OrderState::CancelRequested) return {};
+        const auto& cp = *found;
+        const auto& pending = cp.pending_cancel;
+        const AuditRecord record = cancel_prepared_record(cp, coid, pending.alias.view(), std::string_view(pending.symbol),
+                                                          pending.price_scale, pending.qty_scale, pending.quote_scale, now_ms);
+        const auto decoded = cancel_prepared::decode(record);
+        if (!decoded || !cancel_prepared::same_identity(*decoded, pending) ||
+            !cancel_prepared::matches_working_order(
+                record, cancel_prepared::working_state_for(cp.filled_qty_ticks), cp.mode, cp.symbol_id, cp.side,
+                cp.intended_price_ticks, cp.intended_qty_ticks, cp.exchange_order_id, cp.filled_qty_ticks,
+                cp.avg_fill_price_ticks)) return {};
+        const auto result = append_impl(record, now_ms, kFrameFormatVersionV6);
+        if (result.acked()) write_version_ = kFrameFormatVersionV6;
         return result;
     }
 
@@ -1034,6 +1043,32 @@ private:
             cp.resulting_state = restore.record.resulting_state;
         }
         return result;
+    }
+
+    // The one layout of an OrderCancelPrepared record: alias|symbol in detail_msg, the three scales in detail_code.
+    static AuditRecord cancel_prepared_record(const OrderRecoveryCheckpoint& cp, std::string_view coid, std::string_view alias,
+                                              std::string_view symbol, std::uint8_t price_scale, std::uint8_t qty_scale,
+                                              std::uint8_t quote_scale, std::int64_t now_ms) noexcept {
+        AuditRecord record{};
+        record.event_type = AuditEventType::OrderCancelPrepared;
+        record.mode = ExecutionMode::Live;
+        record.timestamp_ms = now_ms;
+        record.set_client_order_id(coid);
+        record.resulting_state = OrderState::CancelRequested;
+        record.symbol_id = cp.symbol_id;
+        record.side = cp.side;
+        record.exchange_order_id = cp.exchange_order_id;
+        record.price_ticks = cp.intended_price_ticks;
+        record.qty_ticks = cp.intended_qty_ticks;
+        record.filled_qty_ticks = cp.filled_qty_ticks;
+        record.avg_fill_price_ticks = cp.avg_fill_price_ticks;
+        static_assert(kClientOrderIdLen + kSymbolNameLen < sizeof(record.detail_msg));
+        std::memcpy(record.detail_msg, alias.data(), alias.size());
+        record.detail_msg[alias.size()] = '|';
+        std::memcpy(record.detail_msg + alias.size() + 1, symbol.data(), symbol.size());
+        record.detail_code = (static_cast<std::uint32_t>(price_scale) << 16) |
+                             (static_cast<std::uint32_t>(qty_scale) << 8) | quote_scale;
+        return record;
     }
 
     // The generic writer passes the store version. The typed writers for cancel preparation,
@@ -1619,20 +1654,29 @@ private:
                 return RecoveryScanStatus::Corrupt;
             } else if (cancel_frame) {
                 const auto pending = cancel_prepared::decode(frame.record);
-                if (!rs.established || rs.pending_cancel.present() || rs.exchange_order_id_conflict || !pending ||
-                    !cancel_prepared::matches_working_order(
-                        frame.record, rs.state, rs.mode, rs.symbol_id, rs.side, rs.intended_price_ticks,
+                if (!rs.established || rs.exchange_order_id_conflict || !pending) return RecoveryScanStatus::Corrupt;
+                // A second preparation of a pending cancel records that the same DELETE (order id and alias) is sent again.
+                const bool resend = rs.pending_cancel.present();
+                // A later report may have put the logged state back to working (a fill while the cancel was pending).
+                if (resend && (!(rs.state == OrderState::CancelRequested || cancel_prepared::working(rs.state)) ||
+                               !cancel_prepared::same_identity(*pending, rs.pending_cancel))) {
+                    return RecoveryScanStatus::Corrupt;
+                }
+                const OrderState working_state = resend ? cancel_prepared::working_state_for(rs.filled_qty_ticks) : rs.state;
+                if (!cancel_prepared::matches_working_order(
+                        frame.record, working_state, rs.mode, rs.symbol_id, rs.side, rs.intended_price_ticks,
                         rs.intended_qty_ticks, rs.exchange_order_id, rs.filled_qty_ticks, rs.avg_fill_price_ticks)) {
                     return RecoveryScanStatus::Corrupt;
                 }
                 rs.pending_cancel = *pending;
-                rs.before_cancel = rs.state;
-                rs.cancel_prepared_sequence = frame.sequence_number;
+                rs.before_cancel = working_state;
+                // 0: no OrderCancelNotSent may follow a resend, because the first DELETE may have been sent.
+                rs.cancel_prepared_sequence = resend ? 0 : frame.sequence_number;
                 rs.state = OrderState::CancelRequested;
             } else if (frame.record.event_type == AuditEventType::OrderCancelNotSent) {
                 const auto restored = cancel_prepared::decode(frame.record);
                 if (!rs.pending_cancel.present() || rs.state != OrderState::CancelRequested || !restored ||
-                    frame.sequence_number == 0 || frame.sequence_number - 1 != rs.cancel_prepared_sequence ||
+                    frame.sequence_number == 0 || rs.cancel_prepared_sequence == 0 || frame.sequence_number - 1 != rs.cancel_prepared_sequence ||
                     frame.record.resulting_state != rs.before_cancel ||
                     !cancel_prepared::same_identity(*restored, rs.pending_cancel) ||
                     !cancel_prepared::matches_working_order(
