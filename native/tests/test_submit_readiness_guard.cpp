@@ -760,6 +760,14 @@ TEST(SubmitReadinessGuard, ThePreflightHarnessCanOnlyHandItsOrderFillTheMockPort
     EXPECT_LT(shutdown, join);
     EXPECT_LT(join, dispose);
     EXPECT_LT(dispose, handoff);
+    // The resend goes through the same stop-then-hand-off sequence.
+    const auto resend_claim = f->code.find("request = pipeline->take_cancel_resend()", claim);
+    const auto resend_handoff = f->code.find("client.resend_handed_off_cancel(std::move(sink)", dispose);
+    ASSERT_NE(resend_claim, std::string::npos);
+    ASSERT_NE(resend_handoff, std::string::npos);
+    EXPECT_LT(resend_claim, shutdown);
+    EXPECT_EQ(count_substring(f->code, "take_cancel_resend("), 1u);
+    EXPECT_EQ(count_substring(f->code, "resend_handed_off_cancel("), 1u);
 
     // The negative controls of this check, on text with known answers.
     const auto stripped = [](const char* t) { return code_only(t); };

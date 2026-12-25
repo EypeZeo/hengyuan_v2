@@ -2058,12 +2058,7 @@ public:
         DurableAuditSink& sink, const AutomaticCancelRequest& request, const OwnerCancelAuthority& authority,
         const KillSwitch& kill_switch, const ClientOrderId& alias, const SymbolRules& rules,
         std::int64_t now_ms, const PrivateRestConfig& cfg) noexcept {
-        if (!request.handle.valid() || request.handle.generation == 0 ||
-            request.client_order_id.id[kClientOrderIdLen] != '\0') {
-            return {{}, {}, {QueryResult::not_sent(), PrivateRestError::InvalidConfig}, {}};
-        }
-        const CancelAuthorization authorization{request, authority, kill_switch, clock_pub_};
-        return cancel_recovered_order(sink, request.client_order_id.view(), &alias, rules, now_ms, cfg, &authorization);
+        return authorized_cancel(sink, request, authority, kill_switch, &alias, rules, now_ms, cfg);
     }
 
     // Ownership transfers only after the trading loop and its producers have stopped.
@@ -2075,6 +2070,17 @@ public:
             return {{}, {}, {QueryResult::not_sent(), PrivateRestError::InvalidConfig}, {}};
         }
         return cancel_authorized_recovered_order(*sink, request, authority, kill_switch, alias, rules, now_ms, cfg);
+    }
+
+    // The Owner-authorized resend: the handed-off form of resend_recovered_testnet_cancel(), for either environment. The request
+    // names a pending cancel (PrivateStreamPipeline::take_cancel_resend()); the recorded alias is reused.
+    DurableSpotCancelResult resend_handed_off_cancel(
+        std::unique_ptr<DurableAuditSink> sink, const AutomaticCancelRequest& request, const OwnerCancelAuthority& authority,
+        const KillSwitch& kill_switch, const SymbolRules& rules, std::int64_t now_ms, const PrivateRestConfig& cfg) noexcept {
+        if (!sink || !sink->prepare_cancel_handoff()) {
+            return {{}, {}, {QueryResult::not_sent(), PrivateRestError::InvalidConfig}, {}};
+        }
+        return authorized_cancel(*sink, request, authority, kill_switch, nullptr, rules, now_ms, cfg);
     }
 
 private:
@@ -2095,6 +2101,18 @@ private:
             return static_cast<const CancelAuthorization*>(context)->permits();
         }
     };
+
+    DurableSpotCancelResult authorized_cancel(
+        DurableAuditSink& sink, const AutomaticCancelRequest& request, const OwnerCancelAuthority& authority,
+        const KillSwitch& kill_switch, const ClientOrderId* new_alias, const SymbolRules& rules,
+        std::int64_t now_ms, const PrivateRestConfig& cfg) noexcept {
+        if (!request.handle.valid() || request.handle.generation == 0 ||
+            request.client_order_id.id[kClientOrderIdLen] != '\0') {
+            return {{}, {}, {QueryResult::not_sent(), PrivateRestError::InvalidConfig}, {}};
+        }
+        const CancelAuthorization authorization{request, authority, kill_switch, clock_pub_};
+        return cancel_recovered_order(sink, request.client_order_id.view(), new_alias, rules, now_ms, cfg, &authorization);
+    }
 
     SpotCancelResult cancel_spot_order_once(const OrderExpectation& expected, const SpotCancelIdentity& cancel,
                                            const PrivateRestConfig& cfg,

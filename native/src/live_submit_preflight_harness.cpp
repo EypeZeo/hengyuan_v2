@@ -78,7 +78,7 @@
 //
 // The default preflight probes still use a scratch store. The explicit --cancel-only mode opens an existing
 // bound store, runs private-stream recovery, and sends at most one Owner-authorized cancellation after the
-// producers have stopped. --enroll-cancel-owner registers its public key locally.
+// producers have stopped: a new one for a working order, or the same DELETE again for a cancel the exchange has not applied. --enroll-cancel-owner registers its public key locally.
 // --owner-reset-drill exercises a signed reset against a fresh Testnet scratch store.
 
 #include <hengyuan/binance_clock_sync.hpp>
@@ -824,19 +824,21 @@ int run_cancel_only(const BoundRuntimeOptions& options, boost::asio::io_context&
         std::puts("No unresolved orders in the log.");
         return 0;
     }
-    const bool has_working = std::any_of(checkpoints.begin(), checkpoints.end(), [](const auto& cp) {
-        return cp.mode == ExecutionMode::Live && cp.symbol_id == 0 && !cp.pending_cancel.present() &&
-               !cp.exchange_order_id_conflict && cancel_prepared::working(cp.resulting_state);
+    // Something a grant could act on: a working order to cancel, or a pending cancel that may have to be sent again.
+    const bool has_cancellable = std::any_of(checkpoints.begin(), checkpoints.end(), [](const auto& cp) {
+        return cp.mode == ExecutionMode::Live && cp.symbol_id == 0 && !cp.exchange_order_id_conflict &&
+               (cp.pending_cancel.present() || cancel_prepared::working(cp.resulting_state));
     });
-    const auto grant = authority && has_working ? publish_cancel_grant(options, *authority, client.clock_publisher())
-                                               : std::nullopt;
-    if (has_working && !grant) std::fputs("Owner grant unavailable. Reconciling existing orders.\n", stderr);
+    const auto grant = authority && has_cancellable ? publish_cancel_grant(options, *authority, client.clock_publisher())
+                                                   : std::nullopt;
+    if (has_cancellable && !grant) std::fputs("Owner grant unavailable. Reconciling existing orders.\n", stderr);
 
     auto io_guard = boost::asio::make_work_guard(ioc);
     std::thread io_thread([&ioc] { ioc.run(); });
     const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(options.duration_seconds);
     auto next_clock_sync = std::chrono::steady_clock::now() + std::chrono::seconds(60);
     std::optional<AutomaticCancelRequest> request;
+    bool resend = false;
     bool installed = false;
     std::vector<std::byte> signature;
     try {
@@ -857,6 +859,12 @@ int run_cancel_only(const BoundRuntimeOptions& options, boost::asio::io_context&
             const auto wall = reconcile_wall_now_ms();
             pipeline->hot_tick(steady, wall);
             request = pipeline->take_automatic_cancel();
+            // Nothing new to cancel: a cancel that is still unanswered after its budget may be sent again, once. The executor
+            // sends it only if the exchange still shows the order working.
+            if (!request && installed) {
+                request = pipeline->take_cancel_resend();
+                resend = request.has_value();
+            }
             if (request || (pipeline->recovery_applied() && pipeline->recovery_result().ok() && in_flight.count() == 0)) break;
             if (pipeline->supervisor().state() == FeedState::Terminal) break;
             pipeline->reconcile_tick(reconcile_now, wall);
@@ -872,12 +880,14 @@ int run_cancel_only(const BoundRuntimeOptions& options, boost::asio::io_context&
     io_thread.join();
     pipeline->hot_tick(PrivateSession::steady_now_ms(), reconcile_wall_now_ms());
     if (request && !in_flight.owns(request->handle, request->client_order_id.view())) request.reset();
-    // A recorded cancel the exchange has not answered with a final state. This program never sends a second DELETE for it.
-    pipeline->tracker().for_each_cancel_unknown([](const OrderRecord& order) {
+    // A recorded cancel the exchange has not answered with a final state.
+    pipeline->tracker().for_each_cancel_unknown([&](const OrderRecord& order) {
         const auto coid = order.client_order_id.view();
-        std::fprintf(stderr, "CANCEL_UNKNOWN clientOrderId=%.*s orderId=%lld symbol=%s. Check it on the exchange; if it is still open, cancel it there.\n",
-                     static_cast<int>(coid.size()), coid.data(), static_cast<long long>(order.exchange_order_id),
-                     order.pending_cancel.symbol);
+        const bool sending_again = resend && request && request->client_order_id.view() == coid;
+        std::fprintf(stderr, "CANCEL_UNKNOWN clientOrderId=%.*s orderId=%lld symbol=%s. %s\n", static_cast<int>(coid.size()),
+                     coid.data(), static_cast<long long>(order.exchange_order_id), order.pending_cancel.symbol,
+                     sending_again ? "Sending the same cancel again if the order is still open."
+                                   : "Check it on the exchange. If it is still open, run --cancel-only again and sign the new grant, or cancel it there.");
     });
 
     if (!request) {
@@ -885,11 +895,14 @@ int run_cancel_only(const BoundRuntimeOptions& options, boost::asio::io_context&
         std::puts(complete ? "Recovered orders reconciled." : "Unresolved orders retained for recovery.");
         return complete ? 0 : 2;
     }
-    const auto alias = cancel_control::new_cancel_alias();
-    if (!authority || !alias || g_stop.load()) return 2;
+    // A resend reuses the alias the log holds; only a new cancel needs one.
+    const auto alias = resend ? std::optional<ClientOrderId>{} : cancel_control::new_cancel_alias();
+    if (!authority || (!resend && !alias) || g_stop.load()) return 2;
     pipeline.reset();
-    const auto result = client.cancel_handed_off_order(std::move(sink), *request, *authority, kill_switch,
-                                                       *alias, rules, reconcile_wall_now_ms(), {});
+    const auto result = resend
+        ? client.resend_handed_off_cancel(std::move(sink), *request, *authority, kill_switch, rules, reconcile_wall_now_ms(), {})
+        : client.cancel_handed_off_order(std::move(sink), *request, *authority, kill_switch,
+                                         *alias, rules, reconcile_wall_now_ms(), {});
     if (result.terminal.acked()) {
         std::puts("Cancellation confirmed and recorded.");
         return 0;

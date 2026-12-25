@@ -3780,6 +3780,63 @@ TEST_F(DurableCancelResendTest, TheSameDeleteGoesOutOncePerOpenAndClosesTheOrder
     EXPECT_EQ(delete_count(), 2u);
 }
 
+// The Owner-authorized form the cancellation-only mode uses: the same checks as a new cancel, and the recorded alias.
+TEST_F(DurableCancelResendTest, TheOwnerAuthorizedResendNeedsALiveGrantAndReusesTheRecordedAlias) {
+    seed_working_order();
+    OwnerCancelSigningFixture signer;
+    hy::SpotRateLimitTracker limiter;
+    ASSERT_TRUE(limiter.configure(1000, 0, 1000, 0, 1000, 0));
+    const auto server = make_resend_server(200, make_spot_cancel_response());
+
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), &limiter);
+    use_fixtures(client);
+    hy::BinancePrivateRestClientTestHooks::publish_fresh_clock(client);
+    ASSERT_TRUE(client.set_account_scope(scope_of({"BTC", "USDT"})));
+    PrivateRestConfig cfg;
+    cfg.port = std::to_string(server->port());
+
+    {
+        DurableAuditSink sink(audit_path_, *key_ring_, 1);
+        ASSERT_TRUE(client.cancel_recovered_testnet_order(
+                              sink, kSpotCancelOriginalClientId, make_spot_cancel_identity().cancel_client_order_id,
+                              make_btcusdt_rules(), 2000, cfg)
+                        .prepared.acked());
+    }
+
+    const auto resend = [&](const KillSwitch& kill, std::uint64_t kill_revision) {
+        auto sink = std::make_unique<DurableAuditSink>(audit_path_, *key_ring_, 1);
+        const auto now_ms = fetch_clock_pair().system_ms();
+        const auto authority = install_owner_cancel_grant(*sink, signer, 41, now_ms + 60'000, client.clock_publisher());
+        AutomaticCancelRequest request{};
+        request.handle = InFlightHandle{0, 1};
+        request.client_order_id = make_btcusdt_expectation(kSpotCancelOriginalClientId).client_order_id;
+        request.exchange_order_id = kSpotCancelExchangeOrderId;
+        request.symbol_id = sink->recovered_checkpoints().front().symbol_id;
+        request.approval_serial = 1;
+        request.subject = authority->subject();
+        std::memcpy(request.symbol, "BTCUSDT", 7);
+        request.kill_revision = kill_revision;
+        request.approval_not_after_ms = now_ms + 60'000;
+        return client.resend_handed_off_cancel(std::move(sink), request, *authority, kill, make_btcusdt_rules(), now_ms, cfg);
+    };
+
+    KillSwitch quiet;
+    const auto refused = resend(quiet, quiet.revision());
+    EXPECT_FALSE(refused.prepared.acked());
+    EXPECT_EQ(refused.exchange.error, PrivateRestError::CancelNotAuthorized);
+    ASSERT_EQ(delete_count(), 1u);
+
+    KillSwitch kill;
+    kill.trigger();
+    const auto resent = resend(kill, kill.revision());
+    EXPECT_TRUE(resent.prepared.acked());
+    EXPECT_TRUE(resent.terminal.acked());
+    EXPECT_FALSE(resent.not_sent.acked());
+    ASSERT_EQ(delete_count(), 2u);
+    EXPECT_EQ(delete_parameter(1, "newClientOrderId"), delete_parameter(0, "newClientOrderId"));
+    EXPECT_EQ(delete_parameter(1, "orderId"), delete_parameter(0, "orderId"));
+}
+
 // The first DELETE applies after the order was read as working: the second is told the order is unknown, which decides
 // nothing. The cancel stays pending for a query to close.
 TEST_F(DurableCancelResendTest, AResendThatLosesToTheFirstDeleteLeavesTheCancelPending) {
