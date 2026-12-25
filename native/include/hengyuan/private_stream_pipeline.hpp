@@ -256,6 +256,43 @@ public:
         return request;
     }
 
+    // A claim to send again the DELETE of one cancel the exchange has not applied (CancelUnknown), under the same gates as a
+    // fresh cancel; one claim per slot generation. It reads the reconcile half's tracker and writes the hot half's claims, so only
+    // an owner that drives both ticks from ONE thread may call it.
+    [[nodiscard]] std::optional<AutomaticCancelRequest> take_cancel_resend() noexcept {
+        const auto kill = parts_.kill_switch.cancel_snapshot();
+        if (!kill || !can_stage_cancel(kill->state)) return std::nullopt;
+        const auto upper = cancel_server_time_upper_bound(parts_.clock, fetch_clock_pair());
+        if (!upper) return std::nullopt;
+
+        std::optional<AutomaticCancelRequest> claim;
+        reconcile_.tracker.for_each_cancel_unknown([&](const OrderRecord& order) noexcept {
+            if (claim || !order.pending_cancel.present() || order.exchange_order_id <= 0) return;
+            const std::string_view symbol(order.pending_cancel.symbol);
+            const auto approval = config_.automatic_cancel.approvals.read(symbol);
+            if (!approval || !permits_automatic_cancel(*approval, cancel_subject_, symbol, *upper)) return;
+            const auto coid = order.client_order_id.view();
+            parts_.in_flight.visit_active([&](InFlightHandle handle, std::string_view active) noexcept {
+                if (active != coid) return true;
+                if (hot_.cancel_claimed_generation[handle.slot_index] == handle.generation) return false;
+                AutomaticCancelRequest request{};
+                request.handle = handle;
+                std::memcpy(request.client_order_id.id, coid.data(), coid.size());
+                request.exchange_order_id = order.exchange_order_id;
+                request.symbol_id = order.symbol_id;
+                request.kill_revision = kill->revision;
+                request.approval_serial = approval->serial;
+                request.subject = cancel_subject_;
+                std::memcpy(request.symbol, symbol.data(), symbol.size());
+                request.approval_not_after_ms = approval->not_after_ms;
+                hot_.cancel_claimed_generation[handle.slot_index] = handle.generation;
+                claim = request;
+                return false;
+            });
+        });
+        return claim;
+    }
+
     // ---- the reconcile thread (or the same loop) ---------------------------------------------------------------------------------------------
 
     void reconcile_tick(ReconcileTime now, std::int64_t wall_now_ms = OrderRecord::kClockUnset) noexcept {

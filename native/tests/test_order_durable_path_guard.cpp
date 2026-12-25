@@ -217,6 +217,23 @@ TEST(OrderDurablePathGuard, RecoveredCancelWritesPreparationBeforeSending) {
     EXPECT_NE(file->code.find("sink.append_durable(terminal, now_ms)", send), std::string::npos);
 }
 
+TEST(OrderDurablePathGuard, ResentCancelRecordsItsPreparationBeforeSending) {
+    const std::map<std::string, std::size_t> expected = {
+        {"include/hengyuan/binance_private_rest.hpp", 1},
+    };
+    EXPECT_EQ(calls_by_file("append_cancel_resend"), expected);
+    const auto* file = find_source("include/hengyuan/binance_private_rest.hpp");
+    ASSERT_NE(file, nullptr);
+    const auto entry = file->code.find("DurableSpotCancelResult cancel_recovered_order(");
+    ASSERT_NE(entry, std::string::npos);
+    const auto record = file->code.find("sink.append_cancel_resend(", entry);
+    ASSERT_NE(record, std::string::npos);
+    const auto ack = file->code.find("if (!out.prepared.acked()) return out;", record);
+    ASSERT_NE(ack, std::string::npos);
+    EXPECT_NE(file->code.find("out.exchange = cancel_spot_order_once(expected, identity, cfg, authorization)", ack),
+              std::string::npos);
+}
+
 TEST(OrderDurablePathGuard, ProvenNotSentCancelRestoresOnlyAfterPreparationAndTransport) {
     const std::map<std::string, std::size_t> expected = {
         {"include/hengyuan/binance_private_rest.hpp", 1},

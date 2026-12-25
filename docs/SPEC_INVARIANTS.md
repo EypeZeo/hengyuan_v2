@@ -230,7 +230,7 @@ python tools/spec_xref_check.py is_exchange_final AuditAppendResult
   - **撤单重发**：`resend_recovered_testnet_cancel` 只对恢复出的待确认撤单使用。交易所按数字订单号查询仍为工作状态、累计成交与日志一致时，用同一订单号和
     已记录的撤单别名再发一次 DELETE，每次独占打开至多一次。发送前追加一帧与原准备帧身份相同的 `OrderCancelPrepared`，获得 ACK 才发送。扫描只接受订单号、
     别名、标的、精度和累计成交都相符的重复帧。重发帧之后永远不得写 `OrderCancelNotSent`（第一次 DELETE 可能已经发出），重发被本地拒绝时撤单仍为待确认。
-    重复帧沿用 v6 布局；早于本条的版本读到重复帧会判日志损坏，只能向前升级。目前没有程序调用该入口。
+    重复帧沿用 v6 布局；早于本条的版本读到重复帧会判日志损坏，只能向前升级。`--cancel-only` 在本次激活有 Owner 授权、且没有新的工作单可撤时，经 `PrivateStreamPipeline::take_cancel_resend()` 认领一个 `CancelUnknown` 订单，再走 `resend_handed_off_cancel`（门与新撤单相同：熔断状态、授权、槽位归属，每个槽位代次认领一次）。该认领同时读 reconcile 侧跟踪表、写 hot 侧认领记录，只允许单线程同时驱动两个 tick 的进程调用。不带授权的 `resend_recovered_testnet_cancel` 仍没有程序调用。
   - **撤单请求未发送**：同步调用确认未进入请求写入阶段后，可在同一独占打开期间追加 v6 的 `OrderCancelNotSent`。该帧必须紧随同一撤单准备帧，并匹配订单身份、
     撤单别名、原工作状态和累计成交。收到该帧的 ACK 才清除待确认撤单，保留原订单及在途资源。重开日志后可发起新撤单。写入阶段及之后的错误、进程中断或该帧未获确认，
     均沿用只读恢复流程。

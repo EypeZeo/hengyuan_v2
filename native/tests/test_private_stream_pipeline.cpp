@@ -931,6 +931,71 @@ TEST_F(PipelineTest, AutomaticCancelRevalidatesApprovalSubjectExpiryAndRevocatio
     EXPECT_FALSE(pipe_->take_automatic_cancel()) << "an expired approval refuses the claim";
 }
 
+TEST_F(PipelineTest, ACancelTheExchangeNeverAppliesIsClaimedForResendOnceAndOnlyUnderTheCancelGates) {
+    {
+        DurableAuditSink first(path_, *ring_, kKeyId);
+        ASSERT_TRUE(first.append_durable(make_intent("HY-RESEND", 100, 10, 1), 1000).acked());
+        ASSERT_TRUE(first.append_durable(make_submitted("HY-RESEND", 100, 10, 1), 1001).acked());
+        ASSERT_TRUE(first.append_durable(make_accepted("HY-RESEND", 100, 10, 1, 555), 1002).acked());
+    }
+    {
+        DurableAuditSink second(path_, *ring_, kKeyId);
+        ClientOrderId alias{};
+        std::memcpy(alias.id, "CANCEL-ALIAS", 12);
+        SymbolRules rules = rules_for_test(nullptr, 1);
+        std::snprintf(rules.symbol, sizeof(rules.symbol), "BTCUSDT");
+        ASSERT_TRUE(second.append_cancel_prepared("HY-RESEND", alias, rules, 2000).acked());
+    }
+    open_sink();
+    const auto lookup = [](void* context, std::uint32_t symbol_id) noexcept {
+        auto rules = rules_for_test(context, symbol_id);
+        if (rules.rules_version != 0) std::snprintf(rules.symbol, sizeof(rules.symbol), "BTCUSDT");
+        return rules;
+    };
+    build(PipelineRulesLookup{lookup, nullptr}, nullptr, automatic_cancel_config());
+    pipe_->set_exchange_info_loaded(true);
+    ASSERT_EQ(pipe_->bind_store(StoreEnvironment::Testnet, kUid, kBoundAt), EnsureBindingStatus::BoundLegacyTestnet);
+    exchange_.outcome = QueryOutcome::Found;
+    exchange_.state = OrderState::Accepted;  // the DELETE never took effect
+    kill_.latch();
+    cycle();
+    ASSERT_TRUE(pipe_->recovery_applied());
+    EXPECT_FALSE(pipe_->take_cancel_resend()) << "not before the cancel has had its budget";
+    EXPECT_FALSE(pipe_->take_automatic_cancel()) << "a pending cancel is never offered as a new one";
+
+    const auto unknown = [this] {
+        std::size_t n = 0;
+        pipe_->tracker().for_each_cancel_unknown([&n](const OrderRecord&) { ++n; });
+        return n;
+    };
+    for (int i = 0; i < 60 && unknown() == 0; ++i) cycle(1000);
+    ASSERT_EQ(unknown(), 1U);
+    EXPECT_FALSE(pipe_->take_automatic_cancel());
+
+    const CancelApproval valid = *approvals_.current;
+    approvals_.current.reset();
+    EXPECT_FALSE(pipe_->take_cancel_resend()) << "no approval, no resend";
+    approvals_.current = valid;
+    approvals_.current->subject.environment = StoreEnvironment::Production;
+    EXPECT_FALSE(pipe_->take_cancel_resend()) << "an approval for another store does not authorize it";
+    approvals_.current = valid;
+    kill_.operator_reset();
+    EXPECT_FALSE(pipe_->take_cancel_resend()) << "only while the kill switch asks for cancellation";
+
+    kill_.latch();
+    const auto request = pipe_->take_cancel_resend();
+    ASSERT_TRUE(request.has_value());
+    EXPECT_TRUE(in_flight_.owns(request->handle, request->client_order_id.view()));
+    EXPECT_EQ(request->client_order_id.view(), "HY-RESEND");
+    EXPECT_EQ(request->exchange_order_id, 555);
+    EXPECT_EQ(request->symbol_id, 1U);
+    EXPECT_EQ(request->kill_revision, kill_.revision());
+    EXPECT_EQ(request->approval_serial, 7U);
+    EXPECT_EQ(std::string_view(request->symbol), "BTCUSDT");
+    EXPECT_EQ(request->subject.account_uid, kUid);
+    EXPECT_FALSE(pipe_->take_cancel_resend()) << "one claim per slot generation";
+}
+
 // ---------------------------------------------------------------------------------------------------------------------------------------------
 // the wiring
 // ---------------------------------------------------------------------------------------------------------------------------------------------
