@@ -219,7 +219,7 @@ Code 与 Contract 两段永不可 `NA`。仓库至今没有任何真实或测试
 | **FI-050** | CANARY | L2 | NOT_TESTABLE_YET | NOT_RUN | BLOCKED | 58b60d0 |
 | **FI-051** | PRE_D3 | L2 | NOT_TESTABLE_YET | NOT_RUN | BLOCKED | 58b60d0 |
 | **FI-052** | PRE_D3 | L1 | NOT_TESTABLE_YET | NOT_RUN | BLOCKED | 58b60d0 |
-| **FI-053** | PRE_D3 | L2 | NOT_TESTABLE_YET | NOT_RUN | BLOCKED | 58b60d0 |
+| **FI-053** | PRE_D3 | L2 | PARTIAL | NOT_RUN | BLOCKED | 58b60d0 |
 | **FI-054** | PRE_D3 | L1 与 L2 | NOT_TESTABLE_YET | NOT_RUN | BLOCKED | 58b60d0 |
 | **FI-055** | PRE_D3 | L3 | PARTIAL | NOT_RUN | BLOCKED | 58b60d0 |
 | **FI-056** | PRE_D3 | L1 | PARTIAL | NOT_RUN | BLOCKED | 58b60d0 |
@@ -230,11 +230,11 @@ Code 与 Contract 两段永不可 `NA`。仓库至今没有任何真实或测试
 
 | 门禁标签 | 适用用例 | IMPLEMENTED | PARTIAL | NOT_TESTABLE_YET | 门禁结果 |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| PRE_D3 | 38 | 5 | 24 | 9 | BLOCKED |
+| PRE_D3 | 38 | 5 | 25 | 8 | BLOCKED |
 | PRE_OWNER_LIVE | 16 | 0 | 6 | 10 | BLOCKED |
 | CANARY | 6 | 0 | 0 | 6 | BLOCKED |
 
-故障用例计数：NOT_TESTABLE_YET 25，PARTIAL 30，IMPLEMENTED 5，合计 60，其中门禁 PASS 5 条。
+故障用例计数：NOT_TESTABLE_YET 24，PARTIAL 31，IMPLEMENTED 5，合计 60，其中门禁 PASS 5 条。
 <!-- overview:end -->
 
 ## 3 复验发现（与蓝图原文不一致之处）
@@ -1586,7 +1586,7 @@ gate_tag: PRE_D3
 scope: 按产品
 stage: 1A
 level: L2
-status: NOT_TESTABLE_YET
+status: PARTIAL
 result: NOT_RUN
 gate_result: BLOCKED
 baseline: 58b60d0
