@@ -447,11 +447,11 @@ TEST(OperatorResolutionGuard, TheOnlyProductionEncoderCallPassesItsOwnVersion) {
     EXPECT_EQ(total_calls, 1u);
 
     // append_impl() is where that version comes from: the store's write version for append_durable() and the proven
-    // cancellation restoration, and 6 for the cancel preparation, operator, and Q23 closure frames.
+    // cancellation restoration, and 6 for the cancel preparation and its resend, operator, and Q23 closure frames.
     const SourceFile* sink = find_source(kSink);
     ASSERT_NE(sink, nullptr);
     const std::vector<std::vector<std::string>> impl_calls = call_args(sink->code, "append_impl");
-    ASSERT_EQ(impl_calls.size(), 6u);
+    ASSERT_EQ(impl_calls.size(), 7u);
     std::size_t with_write_version = 0;
     std::size_t with_v6 = 0;
     for (const std::vector<std::string>& args : impl_calls) {
@@ -460,11 +460,16 @@ TEST(OperatorResolutionGuard, TheOnlyProductionEncoderCallPassesItsOwnVersion) {
         if (args.back() == "kFrameFormatVersionV6") ++with_v6;
     }
     EXPECT_EQ(with_write_version, 2u);
-    EXPECT_EQ(with_v6, 4u);
+    EXPECT_EQ(with_v6, 5u);
     for (const char* writer : {"append_cancel_prepared", "append_operator_resolution", "append_never_sent", "append_scope_control"}) {
         EXPECT_EQ(count_identifier(function_body(sink->code, writer), "kFrameFormatVersionV6"), 2u)
             << writer << ": the append call and the assignment after it";
     }
+    // A resend repeats a frame the store already holds: it appends v6 and never advances the store's version.
+    const std::string resend = function_body(sink->code, "append_cancel_resend");
+    ASSERT_FALSE(resend.empty());
+    EXPECT_EQ(count_identifier(resend, "kFrameFormatVersionV6"), 1u);
+    EXPECT_EQ(count_identifier(resend, "write_version_"), 0u);
     EXPECT_EQ(count_identifier(function_body(sink->code, "append_durable"), "write_version_"), 1u);
     const std::string not_sent = function_body(sink->code, "append_cancel_not_sent");
     ASSERT_FALSE(not_sent.empty());

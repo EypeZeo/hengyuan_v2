@@ -803,9 +803,8 @@ public:
                 record, cancel_prepared::working_state_for(cp.filled_qty_ticks), cp.mode, cp.symbol_id, cp.side,
                 cp.intended_price_ticks, cp.intended_qty_ticks, cp.exchange_order_id, cp.filled_qty_ticks,
                 cp.avg_fill_price_ticks)) return {};
-        const auto result = append_impl(record, now_ms, kFrameFormatVersionV6);
-        if (result.acked()) write_version_ = kFrameFormatVersionV6;
-        return result;
+        // The pending cancel came from a v6 frame, so the scan already selected v6 for this store: nothing to advance.
+        return append_impl(record, now_ms, kFrameFormatVersionV6);
     }
 
     // D5 / R3-0 (docs/OPERATOR_RESOLUTION_DESIGN.md 6 step 7): the ONLY way an OrderOperatorResolved frame gets into a log,
