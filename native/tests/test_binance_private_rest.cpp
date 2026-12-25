@@ -3575,6 +3575,95 @@ TEST_F(DurableCancelFixture, PartialFillBetweenReadAndDeleteIsRecordedWithTheCan
     EXPECT_TRUE(recovered.recovered_checkpoints().empty());
 }
 
+// The DELETE is answered with a server timeout and never applied: the order keeps resting. The restarted process must say the cancel is unknown,
+// must not send a second DELETE, and must converge when the order is later cancelled on the exchange by hand.
+TEST_F(DurableCancelFixture, UnappliedDeleteIsReportedCancelUnknownUntilTheExchangeSaysFinal) {
+    seed_working_order();
+    hy::SpotRateLimitTracker limiter;
+    ASSERT_TRUE(limiter.configure(1000, 0, 1000, 0, 1000, 0));
+    const std::string canceled_body = testnet_shaped_order_body("CANCELED", "0.00000000", "0.00000000");
+    const auto cancelled_by_hand = std::make_shared<std::atomic<bool>>(false);
+    const auto server = std::make_unique<Server>(
+        fixture_path("test_leaf_cert_testnet_host.pem"), fixture_path("test_leaf_key_testnet_host.pem"),
+        [canceled_body, cancelled_by_hand](const auto& request) {
+            if (request.method == "GET" && request.target.starts_with("/api/v3/account?")) {
+                return Server::Reply::answer(200, durable_cancel_account_body());
+            }
+            if (request.method == "GET" && request.target.starts_with("/api/v3/order?")) {
+                return Server::Reply::answer(200, cancelled_by_hand->load() ? canceled_body : working_order_body());
+            }
+            if (request.method == "DELETE" && request.target.starts_with("/api/v3/order?")) {
+                return Server::Reply::answer(503, R"({"code":-1007,"msg":"Timeout waiting for response from backend server."})");
+            }
+            return Server::Reply::answer(404, "{}");
+        });
+
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), &limiter);
+    use_fixtures(client);
+    hy::BinancePrivateRestClientTestHooks::publish_fresh_clock(client);
+    ASSERT_TRUE(client.set_account_scope(scope_of({"BTC", "USDT"})));
+    PrivateRestConfig cfg;
+    cfg.port = std::to_string(server->port());
+
+    {
+        DurableAuditSink sink(audit_path_, *key_ring_, 1);
+        const auto result = client.cancel_recovered_testnet_order(
+            sink, kSpotCancelOriginalClientId, make_spot_cancel_identity().cancel_client_order_id,
+            make_btcusdt_rules(), 2000, cfg);
+        EXPECT_TRUE(result.prepared.acked());
+        EXPECT_FALSE(result.terminal.acked());
+        EXPECT_FALSE(result.not_sent.acked());
+    }
+    {
+        DurableAuditSink sink(audit_path_, *key_ring_, 1);
+        ASSERT_EQ(sink.recovery_status(), RecoveryScanStatus::Recovered);
+        const auto life = std::make_unique<RestartedLife>();
+        ASSERT_TRUE(hy::apply_recovery(sink.recovered_checkpoints(), life->in_flight, life->to_reconcile, life->truth,
+                                       life->fill_context, [](std::uint32_t) {
+                                           SymbolRules rules = make_btcusdt_rules();
+                                           rules.rules_version = 1;
+                                           return rules;
+                                       })
+                        .ok());
+        CfgQueryPort query{&client, cfg};
+        hy::ReconcileDurablePublisher publisher(hy::DurableOrderAuditPort{&append_to_sink, &sink_is_fenced, &sink});
+        const hy::ReconcilePollPolicy policy{};
+        const auto tick = [&](std::int64_t at_ms) {
+            hy::poll_once(life->tracker, life->to_reconcile, life->events, hy::QueryPort{&query_with_cfg, &query}, policy,
+                          hy::test::reconcile_at_ms(at_ms));
+            hy::drain_reconcile_events(life->in_flight, nullptr, life->events, 3000 + at_ms, &life->truth,
+                                       &life->fill_context, &publisher);
+        };
+        for (std::int64_t t = 0; t <= 8000; t += policy.live_poll_interval_ms) tick(t);
+
+        std::size_t unknown = 0;
+        life->tracker.for_each_cancel_unknown([&](const hy::OrderRecord& order) {
+            ++unknown;
+            EXPECT_EQ(order.client_order_id.view(), kSpotCancelOriginalClientId);
+            EXPECT_EQ(order.exchange_order_id, kSpotCancelExchangeOrderId);
+        });
+        EXPECT_EQ(unknown, 1u);
+        EXPECT_EQ(life->tracker.count_unknown_fate(), 1u);
+        EXPECT_TRUE(life->in_flight.is_in_flight(kSpotCancelOriginalClientId));
+        EXPECT_EQ(publisher.acked_frames(), 0u) << "nothing durable is written while the answer is unchanged";
+        const auto retry = client.cancel_recovered_testnet_order(
+            sink, kSpotCancelOriginalClientId, make_spot_cancel_identity().cancel_client_order_id,
+            make_btcusdt_rules(), 12'000, cfg);
+        EXPECT_FALSE(retry.prepared.acked());
+
+        cancelled_by_hand->store(true);
+        tick(10'000);
+        EXPECT_FALSE(life->in_flight.is_in_flight(kSpotCancelOriginalClientId));
+        EXPECT_EQ(life->tracker.count_unknown_fate(), 0u);
+        EXPECT_EQ(publisher.acked_frames(), 1u);
+    }
+    const DurableAuditSink recovered(audit_path_, *key_ring_, 1);
+    EXPECT_EQ(recovered.recovery_status(), RecoveryScanStatus::Clean);
+
+    const auto requests = server->requests();
+    EXPECT_EQ(std::count_if(requests.begin(), requests.end(), [](const auto& r) { return r.method == "DELETE"; }), 1);
+}
+
 // --- query_order() rate-limit gate (Batch H, H1) ---
 //
 // rate_limiter_ defaults to nullptr on every constructor call in this file that doesn't

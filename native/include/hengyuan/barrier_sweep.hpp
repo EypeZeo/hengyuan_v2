@@ -27,7 +27,8 @@
 // process (rate limit, stale clock), a resolution the full ring refused: none of these is an answer, the order stays unanswered and is asked again.
 // Orders whose fate this process does not know and will not ask about -- escalated to the operator -- are counted in `unresolved` of the marker and
 // never go away on their own; so the barrier stays Sweeping while one exists (fail-closed; the operator's way back does not exist yet, see the
-// design's appendix D).
+// design's appendix D). An overdue pending cancel (order_tracker.hpp CancelUnknown) is counted too, although it is still polled: it goes away
+// when the exchange reports the order's final state.
 //
 // THREAD OWNERSHIP. SweepRequestRing: producer = the hot thread (SweepPump), consumer = the reconcile thread (SweepJob). SweepJob is owned by the
 // reconcile thread, like the OrderTracker it works with: no atomics of its own.

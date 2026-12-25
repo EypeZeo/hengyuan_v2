@@ -1295,9 +1295,9 @@ status: PARTIAL
 result: NOT_RUN
 gate_result: BLOCKED
 baseline: 6cb56bd
-open: absent:native/include/hengyuan/*.hpp#CancelUnknown
-refs: test:native/tests/test_order_lifecycle.cpp#CancelRequestedToFilled test:native/tests/test_order_lifecycle.cpp#InvalidTransitionDoesNotChangeState test:native/tests/test_order_tracker.cpp#AcceptedOrderDiscoversCancelRequestedViaLivePoll test:native/tests/test_binance_private_rest.cpp#QuerySpotCancelOrderUsesNumericIdAndValidatesCanceledIdentity
-note: 本地测试覆盖撤单期间的状态变化、累计成交和数字订单号复查。独立 Testnet 样本验证了零成交撤单。交易进程中的撤单与成交并发及结果未知的恢复仍待验证。
+open: open:docs/HengYuan_v2_全自动量化实盘系统实施指南与TODOLIST.md#"撤单与成交并发仍待验证"
+refs: test:native/tests/test_order_tracker.cpp#AFillWhileTheCancelIsUnknownIsPublishedOnce test:native/tests/test_order_lifecycle.cpp#CancelRequestedToFilled test:native/tests/test_order_lifecycle.cpp#InvalidTransitionDoesNotChangeState test:native/tests/test_order_tracker.cpp#AcceptedOrderDiscoversCancelRequestedViaLivePoll test:native/tests/test_binance_private_rest.cpp#QuerySpotCancelOrderUsesNumericIdAndValidatesCanceledIdentity
+note: 本地测试覆盖撤单期间的状态变化、累计成交、数字订单号复查，以及撤单结果未知期间的部分成交只入账一次。独立 Testnet 样本验证了零成交撤单。交易进程中的撤单与成交并发仍待 Testnet 验证。
 ```
 
 ```ledger
@@ -1590,9 +1590,9 @@ status: NOT_TESTABLE_YET
 result: NOT_RUN
 gate_result: BLOCKED
 baseline: 58b60d0
-open: absent:native/include/hengyuan/*.hpp#CancelUnknown
-refs: test:native/tests/test_binance_private_rest.cpp#CancelTestnetSpotOrderPreservesInconclusiveAfterHttpFailure
-note: 已绑定的独占 Testnet 日志保存撤单意图，并支持按数字订单号恢复。能够确认请求未进入写入阶段时，可用 OrderCancelNotSent 恢复原工作状态。交易主进程仍需只减风险状态下的自动触发，以及超时与部分成交的 Testnet 组合验证。
+open: open:native/include/hengyuan/binance_private_rest.hpp#"A durable preparation prevents a second DELETE" open:docs/HengYuan_v2_全自动量化实盘系统实施指南与TODOLIST.md#"撤单期间部分成交的组合验证仍待完成"
+refs: test:native/tests/test_binance_private_rest.cpp#CancelTestnetSpotOrderPreservesInconclusiveAfterHttpFailure test:native/tests/test_binance_private_rest.cpp#UnappliedDeleteIsReportedCancelUnknownUntilTheExchangeSaysFinal test:native/tests/test_order_tracker.cpp#PendingCancelTheExchangeNeverAnswersBecomesUnknownAtTheHardCap
+note: 已绑定的独占 Testnet 日志保存撤单意图，并支持按数字订单号恢复。能够确认请求未进入写入阶段时，可用 OrderCancelNotSent 恢复原工作状态。待确认撤单超过预算仍无交易所终态时记为 CancelUnknown：继续查询、保留在途资源、计入对账未决数并打印给操作员；同一订单不发第二次 DELETE，未生效的撤单需在交易所处理。交易主进程仍需只减风险状态下的自动触发，以及超时与部分成交的 Testnet 组合验证。
 ```
 
 ```ledger

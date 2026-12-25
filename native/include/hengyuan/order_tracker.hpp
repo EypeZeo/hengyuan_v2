@@ -251,6 +251,17 @@ struct OrderTrackerIngressStats {
     }
 };
 
+// CANCEL_UNKNOWN (task 1A.7, blueprint 5.9.5): a cancel was made durable (pending_cancel present) and the exchange has not reported an
+// exchange-final state. `overdue` is set once the same two-part criterion the Ambiguous quarantine uses is met (UnknownQuarantinePolicy:
+// enough SENT queries AND enough time, or the hard cap). Unlike quarantine nothing is escalated or released: the order stays
+// CancelRequested, keeps its slot and keeps being polled, and counts in count_unknown_fate() until an exchange-final answer untracks it.
+// Reconcile-thread memory only -- no OrderState, no durable frame, so a restart starts the window again.
+struct CancelUnknown {
+    std::int64_t watched_since_mono_ms{0};
+    std::uint8_t sent_queries{0};
+    bool overdue{false};
+};
+
 class OrderTracker {
 public:
     // Sentinel for "never polled yet" -- distinct from any real timestamp
@@ -288,6 +299,7 @@ public:
                 }
                 slots_[i].last_poll_ms = kNeverPolled;
                 slots_[i].answered_epoch = 0;
+                slots_[i].cancel = CancelUnknown{now.time_since_epoch().count(), 0, false};
                 ++count_;
                 return OrderTrackStatus::Tracked;
             }
@@ -348,6 +360,26 @@ public:
         if (idx != kNotFound) slots_[idx].last_poll_ms = now.time_since_epoch().count();
     }
 
+    // One query attempt for a pending cancel that did not get an exchange-final answer (see CancelUnknown). `sent` is false for a query that
+    // never left the process: it does not count, but the time it burns still runs into the hard cap.
+    void note_cancel_unanswered(std::string_view coid, bool sent, ReconcileTime now, const UnknownQuarantinePolicy& policy) noexcept {
+        auto idx = find_index(coid);
+        if (idx == kNotFound || slots_[idx].cancel.overdue) return;
+        CancelUnknown& watch = slots_[idx].cancel;
+        if (sent && watch.sent_queries < std::numeric_limits<std::uint8_t>::max()) ++watch.sent_queries;
+        const std::int64_t elapsed = elapsed_since_ms(now.time_since_epoch().count(), watch.watched_since_mono_ms);
+        watch.overdue = elapsed >= policy.hard_cap_ms ||
+                        (watch.sent_queries >= policy.min_sent_queries && elapsed >= policy.min_elapsed_ms);
+    }
+
+    // The tracked orders whose cancel is overdue, for the operator: the executor never sends a second DELETE for them. Owning thread only.
+    template <typename Fn>
+    void for_each_cancel_unknown(Fn&& fn) const {
+        for (std::size_t i = 0; i < kMaxInFlight; ++i) {
+            if (slots_[i].active && slots_[i].cancel.overdue) fn(slots_[i].record);
+        }
+    }
+
     // --- the barrier sweep's bookkeeping (M3b, barrier_sweep.hpp) ------------------------------------------------
     //
     // An order has been ANSWERED under sweep epoch E when a query after the sweep began identified its state and, if the state changed, the resolution
@@ -405,14 +437,14 @@ public:
         return n;
     }
 
-    // Orders whose fate is unknown and that this loop will not ask about: the ones escalated to the operator (no longer tracked),
-    // any inbound order dropped untracked (capacity exhaustion / empty COID), plus any tracked, non-final order in a state poll_once() skips.
+    // Orders whose fate is unknown: the ones escalated to the operator (no longer tracked), any inbound order dropped untracked (capacity
+    // exhaustion / empty COID), any tracked, non-final order in a state poll_once() skips, and any overdue pending cancel (CancelUnknown).
     // A sweep reports them as unresolved, whatever else it learned.
     std::uint32_t count_unknown_fate() const noexcept {
         std::uint64_t n = static_cast<std::uint64_t>(escalated_open_) + ingress_stats_.dropped_untracked_orders();
         for (std::size_t i = 0; i < kMaxInFlight; ++i) {
             if (!slots_[i].active || is_exchange_final(slots_[i].record.state)) continue;
-            if (!is_pollable(slots_[i].record.state)) ++n;
+            if (!is_pollable(slots_[i].record.state) || slots_[i].cancel.overdue) ++n;
         }
         return n > std::numeric_limits<std::uint32_t>::max() ? std::numeric_limits<std::uint32_t>::max() : static_cast<std::uint32_t>(n);
     }
@@ -431,6 +463,7 @@ private:
         OrderRecord record{};
         std::int64_t last_poll_ms{0};
         std::uint64_t answered_epoch{0};  // M3b: the sweep epoch that last answered this order; 0 = none
+        CancelUnknown cancel{};           // meaningful only while record.pending_cancel is present
     };
 
     std::size_t find_index(std::string_view coid) const noexcept {
@@ -866,8 +899,13 @@ inline void poll_once(OrderTracker& tracker,
             ++attempted.query_attempts;
         }
 
-        if (result.outcome != QueryOutcome::Found || !detail::is_valid_query_result(result, attempted) ||
-            !detail::is_legal_query_target(attempted.state, result.confirmed_state)) {
+        const bool usable = result.outcome == QueryOutcome::Found && detail::is_valid_query_result(result, attempted) &&
+                            detail::is_legal_query_target(attempted.state, result.confirmed_state);
+        if (record.pending_cancel.present() && !(usable && is_exchange_final(result.confirmed_state))) {
+            tracker.note_cancel_unanswered(coid, result.outcome != QueryOutcome::NotSent, now, policy.quarantine);
+        }
+
+        if (!usable) {
             record = attempted;  // Inconclusive (or rejected as invalid): keep state, try again later
             return;
         }
