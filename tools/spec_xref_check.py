@@ -108,6 +108,8 @@ SEARCH_FILES = [
     # but the two new files below (SealJournalStoreLease) are the same "a symbol can
     # only drift unnoticed in a file nobody looks at" gap every entry above closes.
     REPO_ROOT / "native" / "include" / "hengyuan" / "seal_journal_store_lease.hpp",
+    # The signed REST client holds the cancel executor entries SPEC_INVARIANTS.md names (resend_recovered_testnet_cancel).
+    REPO_ROOT / "native" / "include" / "hengyuan" / "binance_private_rest.hpp",
     REPO_ROOT / "native" / "include" / "hengyuan" / "seal_journal_store_io.hpp",
     # Round E breadcrumb L2 loaders, Modules 1-4 (docs/SPEC_INVARIANTS.md "Seal-journal
     # Round E breadcrumb L2 loaders"): the four independently-authored loader headers,
