@@ -536,6 +536,100 @@ TEST_F(DurableAuditSinkTest, CancelPreparedPersistsMetadataAcrossRestartAndClose
     EXPECT_EQ(final_restart.write_format_version(), kFrameFormatVersionV6);
 }
 
+// A resend is the same OrderCancelPrepared written again: every reader of this build accepts it, and nothing can claim afterwards
+// that no DELETE was sent.
+TEST_F(DurableAuditSinkTest, CancelResendRepeatsThePreparationAndCanNeverBeClosedAsNotSent) {
+    const ClientOrderId alias = make_cancel_alias("CANCEL-ALIAS");
+    const SymbolRules rules = make_cancel_rules("BTCUSDT", 8, 6, 4);
+    {
+        DurableAuditSink sink(base_path_, *key_ring_, 1);
+        ASSERT_TRUE(sink.append_durable(make_intent("HY-A", 100, 10, 1), 1000).acked());
+        ASSERT_TRUE(sink.append_durable(make_submitted("HY-A", 100, 10, 1), 1001).acked());
+        ASSERT_TRUE(sink.append_durable(make_accepted("HY-A", 1, 555), 1002).acked());
+    }
+    {
+        DurableAuditSink sink(base_path_, *key_ring_, 1);
+        EXPECT_FALSE(sink.append_cancel_resend("HY-A", 1999).acked()) << "nothing is pending yet";
+        ASSERT_TRUE(sink.append_cancel_prepared("HY-A", alias, rules, 2000).acked());
+        EXPECT_FALSE(sink.append_cancel_resend("HY-A", 2001).acked()) << "not in the open that prepared it";
+    }
+    for (std::int64_t open = 0; open < 2; ++open) {
+        DurableAuditSink sink(base_path_, *key_ring_, 1);
+        ASSERT_EQ(sink.recovery_status(), RecoveryScanStatus::Recovered);
+        EXPECT_FALSE(sink.append_cancel_resend("HY-MISSING", 3000).acked());
+        const auto resent = sink.append_cancel_resend("HY-A", 3000 + open);
+        ASSERT_TRUE(resent.acked());
+        EXPECT_EQ(resent.sequence, static_cast<std::uint64_t>(4 + open));
+        EXPECT_FALSE(sink.append_cancel_resend("HY-A", 3101).acked()) << "one resend per open";
+    }
+    DurableAuditSink restarted(base_path_, *key_ring_, 1);
+    ASSERT_EQ(restarted.recovery_status(), RecoveryScanStatus::Recovered);
+    ASSERT_EQ(restarted.recovered_checkpoints().size(), 1u);
+    const auto& cp = restarted.recovered_checkpoints()[0];
+    EXPECT_EQ(cp.resulting_state, OrderState::CancelRequested);
+    EXPECT_EQ(cp.pending_cancel.alias.view(), alias.view());
+    EXPECT_STREQ(cp.pending_cancel.symbol, "BTCUSDT");
+    EXPECT_EQ(cp.pending_cancel.qty_scale, 6);
+}
+
+TEST_F(DurableAuditSinkTest, RecoveryRejectsASecondPreparationThatIsNotTheSameDelete) {
+    const ClientOrderId alias = make_cancel_alias("CANCEL-ALIAS");
+    const SymbolRules rules = make_cancel_rules("BTCUSDT", 8, 6, 4);
+    {
+        DurableAuditSink sink(base_path_, *key_ring_, 1);
+        ASSERT_TRUE(sink.append_durable(make_intent("HY-A", 100, 10, 1), 1000).acked());
+        ASSERT_TRUE(sink.append_durable(make_submitted("HY-A", 100, 10, 1), 1001).acked());
+        ASSERT_TRUE(sink.append_durable(make_accepted("HY-A", 1, 555), 1002).acked());
+    }
+    {
+        DurableAuditSink sink(base_path_, *key_ring_, 1);
+        ASSERT_TRUE(sink.append_cancel_prepared("HY-A", alias, rules, 2000).acked());
+    }
+    const auto log_before = std::filesystem::file_size(base_path_);
+    const auto preparation = [](const char* second_alias, const char* symbol) {
+        AuditRecord rec = make_cancel_not_sent("HY-A", 1, 555, second_alias, symbol);
+        rec.event_type = AuditEventType::OrderCancelPrepared;
+        rec.resulting_state = OrderState::CancelRequested;
+        return rec;
+    };
+    AuditRecord other_scales = preparation("CANCEL-ALIAS", "BTCUSDT");
+    other_scales.detail_code += 1;
+    const AuditRecord others[] = {preparation("OTHER-ALIAS", "BTCUSDT"), preparation("CANCEL-ALIAS", "ETHUSDT"), other_scales};
+
+    for (const AuditRecord& other : others) {
+        std::filesystem::resize_file(base_path_, log_before);
+        append_prefix_of_a_real_frame(other, /*sequence_number=*/4, frame_mac(3), kOrderEventFrameSize, kFrameFormatVersionV6);
+        DurableAuditSink restarted(base_path_, *key_ring_, 1);
+        EXPECT_EQ(restarted.recovery_status(), RecoveryScanStatus::Corrupt) << other.detail_msg << " " << other.detail_code;
+    }
+}
+
+TEST_F(DurableAuditSinkTest, RecoveryRejectsACancelNotSentThatFollowsAResend) {
+    const ClientOrderId alias = make_cancel_alias("CANCEL-ALIAS");
+    const SymbolRules rules = make_cancel_rules("BTCUSDT", 8, 6, 4);
+    {
+        DurableAuditSink sink(base_path_, *key_ring_, 1);
+        ASSERT_TRUE(sink.append_durable(make_intent("HY-A", 100, 10, 1), 1000).acked());
+        ASSERT_TRUE(sink.append_durable(make_submitted("HY-A", 100, 10, 1), 1001).acked());
+        ASSERT_TRUE(sink.append_durable(make_accepted("HY-A", 1, 555), 1002).acked());
+    }
+    {
+        DurableAuditSink sink(base_path_, *key_ring_, 1);
+        ASSERT_TRUE(sink.append_cancel_prepared("HY-A", alias, rules, 2000).acked());
+    }
+    {
+        DurableAuditSink sink(base_path_, *key_ring_, 1);
+        ASSERT_TRUE(sink.append_cancel_resend("HY-A", 2001).acked());
+    }
+
+    append_prefix_of_a_real_frame(make_cancel_not_sent("HY-A", 1, 555), /*sequence_number=*/5, frame_mac(4),
+                                  kOrderEventFrameSize, kFrameFormatVersionV6);
+
+    DurableAuditSink restarted(base_path_, *key_ring_, 1);
+    EXPECT_EQ(restarted.recovery_status(), RecoveryScanStatus::Corrupt)
+        << "the first DELETE may have been sent, whatever happened to the second";
+}
+
 TEST_F(DurableAuditSinkTest, CancelPreparedRejectsInvalidAliasAndRawAppend) {
     const SymbolRules rules = make_cancel_rules("BTCUSDT", 8, 6, 4);
     const ClientOrderId valid_alias = make_cancel_alias("CANCEL-ALIAS");
@@ -1414,6 +1508,34 @@ TEST_F(DurableAuditSinkTest, CancelPreparedAcceptsARecoveredPartialFill) {
     ASSERT_TRUE(restarted.recovered_checkpoints()[0].pending_cancel.present());
     EXPECT_EQ(restarted.recovered_checkpoints()[0].filled_qty_ticks, 4);
     EXPECT_EQ(restarted.recovered_checkpoints()[0].avg_fill_price_ticks, 190);
+}
+
+// A fill reported while the cancel was pending moves the logged state back to working; the resend the writer then accepts must
+// still be one the next start accepts.
+TEST_F(DurableAuditSinkTest, CancelResendAfterAFillReportedWhilePendingIsStillRecoverable) {
+    const ClientOrderId alias = make_cancel_alias("CANCEL-ALIAS");
+    const SymbolRules rules = make_cancel_rules("BTCUSDT", 8, 6, 4);
+    {
+        DurableAuditSink sink(base_path_, *key_ring_, 1);
+        ASSERT_TRUE(sink.append_durable(make_intent("HY-A", 100, 10, 1), 1000).acked());
+        ASSERT_TRUE(sink.append_durable(make_submitted("HY-A", 100, 10, 1), 1001).acked());
+        ASSERT_TRUE(sink.append_durable(make_accepted("HY-A", 1, 555), 1002).acked());
+    }
+    {
+        DurableAuditSink sink(base_path_, *key_ring_, 1);
+        ASSERT_TRUE(sink.append_cancel_prepared("HY-A", alias, rules, 2000).acked());
+        ASSERT_TRUE(sink.append_durable(make_partial_fill("HY-A", 1, 555, 4, 99), 2001).acked());
+    }
+    {
+        DurableAuditSink sink(base_path_, *key_ring_, 1);
+        ASSERT_EQ(sink.recovery_status(), RecoveryScanStatus::Recovered);
+        ASSERT_TRUE(sink.append_cancel_resend("HY-A", 3000).acked());
+    }
+    DurableAuditSink restarted(base_path_, *key_ring_, 1);
+    ASSERT_EQ(restarted.recovery_status(), RecoveryScanStatus::Recovered);
+    ASSERT_EQ(restarted.recovered_checkpoints().size(), 1u);
+    EXPECT_EQ(restarted.recovered_checkpoints()[0].resulting_state, OrderState::CancelRequested);
+    EXPECT_EQ(restarted.recovered_checkpoints()[0].filled_qty_ticks, 4);
 }
 
 TEST_F(DurableAuditSinkTest, SeedPositionTruthFoldsEachRecoveredCheckpointsFilledAmount) {

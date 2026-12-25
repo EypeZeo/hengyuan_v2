@@ -11,6 +11,11 @@ inline bool working(OrderState state) noexcept {
     return state == OrderState::Accepted || state == OrderState::PartialFill;
 }
 
+// The working state a pending cancel was prepared from, by the cumulative fill the log holds now.
+inline OrderState working_state_for(std::int64_t filled) noexcept {
+    return filled == 0 ? OrderState::Accepted : OrderState::PartialFill;
+}
+
 inline bool valid_alias(std::string_view alias) noexcept {
     if (alias.empty() || alias.size() > kClientOrderIdLen) return false;
     for (const char c : alias) {
