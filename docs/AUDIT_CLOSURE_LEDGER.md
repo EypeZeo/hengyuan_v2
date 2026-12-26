@@ -178,8 +178,8 @@ Code 与 Contract 两段永不可 `NA`。仓库至今没有任何真实或测试
 | **FI-009** | PRE_D3 | L1 | PARTIAL | NOT_RUN | BLOCKED | ca6ac64 |
 | **FI-010** | PRE_OWNER_LIVE | L1 | PARTIAL | NOT_RUN | BLOCKED | 6cb56bd |
 | **FI-011** | PRE_OWNER_LIVE | L2 | PARTIAL | NOT_RUN | BLOCKED | ca6ac64 |
-| **FI-012** | PRE_OWNER_LIVE | L2 | NOT_TESTABLE_YET | NOT_RUN | BLOCKED | 6cb56bd |
-| **FI-013** | PRE_OWNER_LIVE | L2 | NOT_TESTABLE_YET | NOT_RUN | BLOCKED | 6cb56bd |
+| **FI-012** | PRE_OWNER_LIVE | L2 | PARTIAL | NOT_RUN | BLOCKED | a004c6e |
+| **FI-013** | PRE_OWNER_LIVE | L2 | PARTIAL | NOT_RUN | BLOCKED | a004c6e |
 | **FI-014** | PRE_OWNER_LIVE | L2 | NOT_TESTABLE_YET | NOT_RUN | BLOCKED | 6cb56bd |
 | **FI-015** | PRE_D3 | L1 | PARTIAL | NOT_RUN | BLOCKED | 8de0dad |
 | **FI-016** | PRE_D3 | L1 | PARTIAL | NOT_RUN | BLOCKED | 6cb56bd |
@@ -231,10 +231,10 @@ Code 与 Contract 两段永不可 `NA`。仓库至今没有任何真实或测试
 | 门禁标签 | 适用用例 | IMPLEMENTED | PARTIAL | NOT_TESTABLE_YET | 门禁结果 |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | PRE_D3 | 38 | 5 | 25 | 8 | BLOCKED |
-| PRE_OWNER_LIVE | 16 | 0 | 6 | 10 | BLOCKED |
+| PRE_OWNER_LIVE | 16 | 0 | 8 | 8 | BLOCKED |
 | CANARY | 6 | 0 | 0 | 6 | BLOCKED |
 
-故障用例计数：NOT_TESTABLE_YET 24，PARTIAL 31，IMPLEMENTED 5，合计 60，其中门禁 PASS 5 条。
+故障用例计数：NOT_TESTABLE_YET 22，PARTIAL 33，IMPLEMENTED 5，合计 60，其中门禁 PASS 5 条。
 <!-- overview:end -->
 
 ## 3 复验发现（与蓝图原文不一致之处）
@@ -950,13 +950,13 @@ gate_tag: PRE_OWNER_LIVE
 scope: 按产品
 stage: 1A
 level: L2
-status: NOT_TESTABLE_YET
+status: PARTIAL
 result: NOT_RUN
 gate_result: BLOCKED
-baseline: 6cb56bd
-open: open:native/include/hengyuan/order_tracker.hpp#"no parse_retry_after() yet"
-refs: code:native/include/hengyuan/durable_control_plane.hpp#"unknown-time-429"
-note: 冻结记录的数据结构已预留（含缺 Retry-After 的 429），但响应头不解析、没有冻结驱动。
+baseline: a004c6e
+open: open:native/include/hengyuan/rest_rate_limit_freeze.hpp#"the freeze is memory only and a restart loses it"
+refs: test:native/tests/test_rest_rate_limit_freeze_wire.cpp#AfterOneRateLimitAnswerNoSignedCallReachesTheExchangeWhateverCallGotIt test:native/tests/test_rest_rate_limit_freeze_wire.cpp#TheWaitIsReadFromTheHeadersOfTheAnswer test:native/tests/test_rest_rate_limit_freeze_wire.cpp#AFreezeThatArrivesWhileConnectingStopsTheRequestBeforeItsFirstByte test:native/tests/test_rest_rate_limit_freeze_wire.cpp#AFreezeThatArrivesAfterTheClaimClosesTheOrderAsNeverSent test:native/tests/test_rest_rate_limit_freeze.cpp#FollowsTheTableForEveryKindOfAnswer test:native/tests/test_binance_private_rest.cpp#AFreezeNeverClosesAResendAndDoesNotSpendItWhenKnownInTime
+note: 复验改判（NOT_TESTABLE_YET → PARTIAL）：进程内冻结已实现：私有 REST 客户端从响应头读 `Retry-After`（L4 §7.3 的取值表；缺头按 300 s 桶窗加 120 s），之后下单、查询、撤单、账户读取和工具的原始读取在等待期结束前都不发送，撤单也不例外；同一进程的客户端共用一个冻结对象，漏传不能编译。证据只有本地 TLS 服务器和单元测试。未实现：重启即丢失冻结（耐久 `RateLimitFreeze` 帧未接入）；按作用域区分（现在一律冻结全部签名请求）；公开的 `/time`、`exchangeInfo` 不受约束也不触发冻结；没有限流审计日志产物，没有对真实端点验证。
 ```
 
 ```ledger
@@ -966,13 +966,13 @@ gate_tag: PRE_OWNER_LIVE
 scope: 按产品
 stage: 1A
 level: L2
-status: NOT_TESTABLE_YET
+status: PARTIAL
 result: NOT_RUN
 gate_result: BLOCKED
-baseline: 6cb56bd
-open: absent:native/include/hengyuan/binance_private_rest.hpp#418
-refs: code:native/include/hengyuan/durable_control_plane.hpp#"1=418 timed"
-note: 同 FI-012：418 只有预留的记录字段，没有封禁处理与探活恢复。
+baseline: a004c6e
+open: absent:native/include/hengyuan/binance_private_rest.hpp#FreezeProbeCredit
+refs: test:native/tests/test_rest_rate_limit_freeze_wire.cpp#AfterOneRateLimitAnswerNoSignedCallReachesTheExchangeWhateverCallGotIt test:native/tests/test_rest_rate_limit_freeze_wire.cpp#TheWaitIsReadFromTheHeadersOfTheAnswer test:native/tests/test_rest_rate_limit_freeze.cpp#NothingEndsAPermanentOne
+note: 复验改判（NOT_TESTABLE_YET → PARTIAL）：与 FI-012 同一个冻结状态：418 带 `Retry-After` 按原值冻结、不截短，缺头或不合法则冻结到进程退出，没有自动或操作员解除。未实现：`FreezeProbeCredit` 低频探活、解封后的权威对账、重启后恢复封禁、封禁恢复报告。冻结期间 Ambiguous 订单仍按 R-10 的 15 s 上限转交操作员。
 ```
 
 ```ledger
