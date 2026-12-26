@@ -33,6 +33,7 @@ python tools/closure_ledger_check.py --self-test
 - 2026-11-05（私网流迁移 M5a）：账户刷新通道、真实取账户端口与私网流流水线接线完成（PR #228，`2777c27`；PR #229，`bdbd96b`）。没有任何进程创建流水线，所以 P1-002 与各 FI 条目的状态、结果与证据均不变——P1-002 的 `runtime` 与 `budget` 两段仍缺；新的缺口 L-53（独立对账线程的凭据与限流）登记在蓝图附录 D。
 - 2026-11-05（私网流迁移 M5b-1）：预检线束迁到私网流流水线（PR #231，`dd333c3`），是**第一个创建流水线的进程**：启动恢复状态机、重连屏障与清扫、账户通道、存储绑定和持久排空在这个冷启动线束里被真正运行。它的存储是每次运行新建的临时存储（固定测试密钥，永远没有上一次运行的订单），线束自述“不是恢复路径”，也还没有对交易所运行过（Owner 的 Testnet 联调手册：`docs/PRIVATE_STREAM_JOINT_RUN.md`）。因此 P1-002 与 FI-001/002/003/004/009/011/020/022/031/043 里 “没有任何 `native/src/*.cpp` 提到 StartupRecovery / SweepJob” 的 `absent:` 断言被推翻（这正是它们存在的目的）：还有别的“尚未”断言的条目直接删去这一条（P1-002、FI-001/002/003/009/011/020/043），只剩它一条的（FI-004、FI-022、FI-031）改成 `open:` 钉住线束的存储是临时存储——它变成持久存储的那天断言失败，迫使这些条目前移；备注里 “未接入任何程序” 的句子改写成 “只有预检线束运行，临时存储，未对交易所运行”。**所有条目的状态、结果与门禁结论不变**：没有运行日志，没有强杀重启，没有对真实端点的验证，`runtime` 段仍缺。
 - 2026-11-07（预检线束的 Testnet 联调通过）：Owner 在自己的机器上用自己的 Testnet 密钥运行预检线束，`joint-run criteria` 四项全 yes（`all_met=yes`）——这是**第一次对真实交易所的证据**：签名订阅被接受、`session.subscriptions` 恰好列出那一个订阅（蓝图 L-39 在 Testnet 上的答案）、屏障对账一次（清扫 1 次，空的临时存储、没有订单）、账户由清扫刷新、启动恢复 Ready、订单路径走到 `OperatorNotConfirmed`；联调里修了两个问题（PR #233 账户资产范围，`657a072`；PR #234 探针按最小名义金额定量，`7b221ca`）。下面各条里 “没有对交易所运行过” 的说法，对预检线束自此应读作 “只对 Testnet 运行过一次完整的启动（空的临时存储、没有订单、没有强杀重启、没有重连）”，对生产进程仍然成立。**所有条目的状态、结果与门禁结论不变**：`runtime` 段仍缺（没有持久存储上的运行日志、没有强杀重启、没有订单与成交），FI-057 仍为 PARTIAL（`CAPABILITY_UNSUPPORTED` 分类与降级状态仍不存在，生产端点没有证据）。
+- 2026-12-26（订单提交路径的进程崩溃恢复测试）：`order_submit_crash_probe` 与 9 个 `OrderSubmitCrash*` ctest 用例在提交与对账终态前后以 `std::_Exit` 退出进程，再由新进程在同一持久存储上恢复；提交与查询端口是本地伪端口。FI-002、FI-003 由 `NOT_TESTABLE_YET` 改判 `PARTIAL`；FI-001、FI-031、FI-058 状态不变、补证据；五条的 `result`、`gate_result` 不变。进程退出不是外部强杀（`SIGKILL`），更不是断电。
 
 本次只同步合同说明；本表与蓝图状态一致性仍由下列核对工具验证，不能用文档合并关闭未执行的故障用例。
 
@@ -167,9 +168,9 @@ Code 与 Contract 两段永不可 `NA`。仓库至今没有任何真实或测试
 
 | 故障用例 | 门禁标签 | 级别 | 实装状态 | 结果 | 门禁结果 | 基线 |
 | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **FI-001** | PRE_D3 | L1 | PARTIAL | NOT_RUN | BLOCKED | 6a3cd87 |
-| **FI-002** | PRE_D3 | L1 | NOT_TESTABLE_YET | NOT_RUN | BLOCKED | 6cb56bd |
-| **FI-003** | PRE_D3 | L1 | NOT_TESTABLE_YET | NOT_RUN | BLOCKED | 6cb56bd |
+| **FI-001** | PRE_D3 | L1 | PARTIAL | NOT_RUN | BLOCKED | 9ed492c |
+| **FI-002** | PRE_D3 | L1 | PARTIAL | NOT_RUN | BLOCKED | 9ed492c |
+| **FI-003** | PRE_D3 | L1 | PARTIAL | NOT_RUN | BLOCKED | 9ed492c |
 | **FI-004** | PRE_D3 | L1 | PARTIAL | NOT_RUN | BLOCKED | 0758969 |
 | **FI-005** | PRE_D3 | L1 | PARTIAL | NOT_RUN | BLOCKED | 6cb56bd |
 | **FI-006** | PRE_D3 | L1 | PARTIAL | NOT_RUN | BLOCKED | 6cb56bd |
@@ -197,7 +198,7 @@ Code 与 Contract 两段永不可 `NA`。仓库至今没有任何真实或测试
 | **FI-028** | CANARY | L4 | NOT_TESTABLE_YET | NOT_RUN | BLOCKED | 6cb56bd |
 | **FI-029** | PRE_OWNER_LIVE | L2 | NOT_TESTABLE_YET | NOT_RUN | BLOCKED | 6cb56bd |
 | **FI-030** | PRE_D3 | L1 | PARTIAL | NOT_RUN | BLOCKED | 6cb56bd |
-| **FI-031** | PRE_D3 | L1 | PARTIAL | NOT_RUN | BLOCKED | 38d59cf |
+| **FI-031** | PRE_D3 | L1 | PARTIAL | NOT_RUN | BLOCKED | 9ed492c |
 | **FI-032** | PRE_D3 | L0 | IMPLEMENTED | PASS | PASS | 8c616a4 |
 | **FI-033** | PRE_D3 | L0 | IMPLEMENTED | PASS | PASS | 2a7e383 |
 | **FI-034** | PRE_D3 | L1 | PARTIAL | NOT_RUN | BLOCKED | 6cb56bd |
@@ -224,17 +225,17 @@ Code 与 Contract 两段永不可 `NA`。仓库至今没有任何真实或测试
 | **FI-055** | PRE_D3 | L3 | PARTIAL | NOT_RUN | BLOCKED | 58b60d0 |
 | **FI-056** | PRE_D3 | L1 | PARTIAL | NOT_RUN | BLOCKED | 58b60d0 |
 | **FI-057** | PRE_D3 | L2 | PARTIAL | NOT_RUN | BLOCKED | 58b60d0 |
-| **FI-058** | PRE_D3 | L1 | PARTIAL | NOT_RUN | BLOCKED | 1e104d7 |
+| **FI-058** | PRE_D3 | L1 | PARTIAL | NOT_RUN | BLOCKED | 9ed492c |
 | **FI-059** | PRE_OWNER_LIVE | L1 | PARTIAL | NOT_RUN | BLOCKED | 01043c3 |
 | **FI-060** | PRE_OWNER_LIVE | L1 | PARTIAL | NOT_RUN | BLOCKED | 01043c3 |
 
 | 门禁标签 | 适用用例 | IMPLEMENTED | PARTIAL | NOT_TESTABLE_YET | 门禁结果 |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| PRE_D3 | 38 | 5 | 25 | 8 | BLOCKED |
+| PRE_D3 | 38 | 5 | 27 | 6 | BLOCKED |
 | PRE_OWNER_LIVE | 16 | 0 | 6 | 10 | BLOCKED |
 | CANARY | 6 | 0 | 0 | 6 | BLOCKED |
 
-故障用例计数：NOT_TESTABLE_YET 24，PARTIAL 31，IMPLEMENTED 5，合计 60，其中门禁 PASS 5 条。
+故障用例计数：NOT_TESTABLE_YET 22，PARTIAL 33，IMPLEMENTED 5，合计 60，其中门禁 PASS 5 条。
 <!-- overview:end -->
 
 ## 3 复验发现（与蓝图原文不一致之处）
@@ -274,8 +275,8 @@ open: open:native/src/live_submit_preflight_harness.cpp#real_submit_port_unused
 refs: pr:71@8ea914030 pr:72@24dd06f24 pr:119@ee97a59ff pr:120@3e2bd8da0 pr:121@8fa47bab2
 seg.code: MISSING code:native/include/hengyuan/binance_private_rest.hpp#submit_order code:native/include/hengyuan/binance_submit_adapter.hpp#make_binance_submit_port code:native/include/hengyuan/live_submit_orchestrator.hpp#orchestrate_submit code:native/include/hengyuan/spot_rate_limit_budget.hpp#PartitionedRateBudget -- 真实 POST（PR #72）、限流分道（PR #71）、未知状态隔离判据（PR #119 至 #121）均已合入；缺口是没有任何可运行进程调用 orchestrate_submit，真实端口只被装配、从不调用
 seg.contract: PRESENT doc:docs/SUBMITPORT_REAL_IMPLEMENTATION_SPEC.md#SubmitPort doc:docs/SPEC_INVARIANTS.md#orchestrate_submit -- 规格 rev 73 与不变量台账已定义
-seg.fault: MISSING fi:FI-001=PARTIAL fi:FI-002=NOT_TESTABLE_YET fi:FI-003=NOT_TESTABLE_YET fi:FI-004=PARTIAL fi:FI-005=PARTIAL fi:FI-006=PARTIAL fi:FI-007=PARTIAL -- FI-001 至 007 无一项执行通过，其中 2 项尚不可测（FI-005 已于批 2 改判 PARTIAL）
-seg.test: MISSING test:native/tests/test_live_submit_orchestrator.cpp#SubmitTimeoutAmbiguous test:native/tests/test_binance_submit_adapter.cpp#RealSubmitDispatchThroughCompositeAdapterSignsAndParses test:native/tests/test_spot_rate_limit_budget.cpp#LaneIsolationStrategyExhaustionDoesNotAffectOthers -- 现有单元与桩测试只覆盖 mock 与注入路径，不覆盖 FI-002、FI-003、FI-005 的场景
+seg.fault: MISSING fi:FI-001=PARTIAL fi:FI-002=PARTIAL fi:FI-003=PARTIAL fi:FI-004=PARTIAL fi:FI-005=PARTIAL fi:FI-006=PARTIAL fi:FI-007=PARTIAL -- FI-001 至 007 无一项按门禁通过（FI-005 已于批 2 改判 PARTIAL，FI-002、FI-003 于 2026-12-26 改判 PARTIAL）
+seg.test: MISSING test:native/tests/test_live_submit_orchestrator.cpp#SubmitTimeoutAmbiguous test:native/tests/test_binance_submit_adapter.cpp#RealSubmitDispatchThroughCompositeAdapterSignsAndParses test:native/tests/test_spot_rate_limit_budget.cpp#LaneIsolationStrategyExhaustionDoesNotAffectOthers -- 现有单元与桩测试只覆盖 mock 与注入路径；FI-002、FI-003 另有伪端口的进程退出类崩溃测试（OrderSubmitCrash*，不经真实适配器与交易所），FI-005 的场景仍不覆盖
 seg.runtime: MISSING -- 仓库内没有任何真实或测试网提交的运行日志，也没有崩溃恢复实验日志
 seg.budget: MISSING -- 没有对真实 POST 路径的时延与请求配额的量化测量，限流分道只有单元级验证
 closure: 1A.1 至 1A.3 完成并经 LIVE-01 在测试网取得运行日志后复审；FI-001 至 007 通过
@@ -779,10 +780,10 @@ level: L1
 status: PARTIAL
 result: NOT_RUN
 gate_result: BLOCKED
-baseline: 6a3cd87
+baseline: 9ed492c
 open: absent:native/tests/*.cpp#SIGKILL
-refs: test:native/tests/test_live_submit_orchestrator.cpp#AuditWriteNotAckedAtIntentGate test:native/tests/test_live_submit_orchestrator.cpp#HappyPathDurableAuditSequence test:native/tests/test_live_submit_orchestrator.cpp#DurableAuditPortNotWiredFailsClosedAtIntentGate test:native/tests/test_durable_audit_sink.cpp#TornTailAfterAnIntentOnlyOrderLeavesAnOrphanNotACheckpoint test:native/tests/test_startup_recovery.cpp#AnIntentOnlyOrderIsNeitherRegisteredNorReconciledAndStartupReachesReady test:native/tests/test_live_submit_orchestrator.cpp#NothingIsSentWhenThePreparedAckFails pr:172@6a3cd87
-note: 发送前的意图落盘、写不进就不发单已有单测；PR #172 起，意图已落盘而 Prepared 帧未落盘的订单（含 Prepared 帧写到一半被撕裂）重启回放为 Clean、不产生检查点、不进在途表、不被询问交易所、启动恢复不等它（真实日志的单元测试），且 Prepared 的 ACK 失败时提交端口一次也不被调用（规则的前提）；没有任何测试强杀进程，启动恢复自 M5b-1 起只由预检线束运行（临时存储，没有上一次运行的订单），所以“重启回放保持干净”仍只有单元测试级证据。
+refs: test:native/tests/test_live_submit_orchestrator.cpp#AuditWriteNotAckedAtIntentGate test:native/tests/test_live_submit_orchestrator.cpp#HappyPathDurableAuditSequence test:native/tests/test_live_submit_orchestrator.cpp#DurableAuditPortNotWiredFailsClosedAtIntentGate test:native/tests/test_durable_audit_sink.cpp#TornTailAfterAnIntentOnlyOrderLeavesAnOrphanNotACheckpoint test:native/tests/test_startup_recovery.cpp#AnIntentOnlyOrderIsNeitherRegisteredNorReconciledAndStartupReachesReady test:native/tests/test_live_submit_orchestrator.cpp#NothingIsSentWhenThePreparedAckFails pr:172@6a3cd87 test:native/CMakeLists.txt#OrderSubmitCrashAfterIntent test:native/CMakeLists.txt#OrderSubmitCrashAfterPrepared
+note: 发送前的意图落盘、写不进就不发单已有单测。2026-12-26 增加进程退出类崩溃测试（真实 orchestrate_submit、真实 DurableAuditSink 与其恢复扫描、apply_recovery、启动恢复与重连屏障；提交与查询端口是本地伪端口；退出方式是 std::_Exit，在依赖注入的端口里触发，不改生产代码）：Intent 落盘后退出，新进程回放为 Clean、只有一个 Intent 孤儿、零发送、零查询、启动恢复到 Ready，再重启一次结果相同。Prepared 落盘后、进入提交端口之前退出也属于“发送前”，但此时日志并不干净：进程分不清它和“已发送”，按设计恢复为 Ambiguous、零发送，查询得不到结果就一直未知，超过硬上限后持久升级人工，再重启仍不发单。进程退出不是外部强杀，更不是断电（已写数据仍在操作系统缓存里）；没有任何常驻进程在持久存储上运行启动恢复；还没有 CI 运行记录。
 ```
 
 ```ledger
@@ -792,12 +793,13 @@ gate_tag: PRE_D3
 scope: 按产品
 stage: 1A
 level: L1
-status: NOT_TESTABLE_YET
+status: PARTIAL
 result: NOT_RUN
 gate_result: BLOCKED
-baseline: 6cb56bd
+baseline: 9ed492c
 open: absent:native/tests/*.cpp#SIGKILL
-note: 无崩溃注入；“对账屏障”以库的形式存在（私网流迁移 M3a 的重连屏障与 M3b 的扫描传输），M5b-1 起预检线束经流水线运行启动恢复与扫描传输（临时存储，没有订单，没有对交易所运行过），其余只被单元与并发测试驱动；重启后的对账屏障仍无从执行（没有持久存储上的重启）；发送后的歧义态分类（Ambiguous）只在进程内存在。
+refs: test:native/CMakeLists.txt#OrderSubmitCrashAfterSend test:native/CMakeLists.txt#OrderSubmitCrashAfterPrepared
+note: 2026-12-26 增加进程退出类崩溃测试：伪提交端口记下这次发送后以 std::_Exit 退出（没有任何回复到达调用方），新进程在同一存储上回放为 Recovered、订单 Ambiguous、占住在途槽位；对账屏障未对账前新订单与同一意图都被拒（NotReady），绕过屏障时同一意图仍被恢复出的槽位拒绝；按同一 clientOrderId 查询，查询无结果的两次重启都保持未知且日志一帧不增；只有查询给出 Filled 后才持久落定、释放槽位、成交计一次；提交端口自始至终只进入一次。交易所、查询与私网流都是脚本化的本地伪实现，没有对真实交易所验证；进程退出不是外部强杀，更不是断电；没有常驻进程在持久存储上运行启动恢复（撤单专用模式之外）；还没有 CI 运行记录。
 ```
 
 ```ledger
@@ -807,12 +809,13 @@ gate_tag: PRE_D3
 scope: 按产品
 stage: 1A
 level: L1
-status: NOT_TESTABLE_YET
+status: PARTIAL
 result: NOT_RUN
 gate_result: BLOCKED
-baseline: 6cb56bd
+baseline: 9ed492c
 open: absent:native/tests/*.cpp#SIGKILL
-note: 同 FI-002：无崩溃注入，重启后的对账屏障无从执行（扫描传输自 M5b-1 起只由预检线束运行，临时存储、没有订单），客户端订单号补全本地状态的路径无从执行。
+refs: test:native/CMakeLists.txt#OrderSubmitCrashAfterPartialFillReply test:native/CMakeLists.txt#OrderSubmitCrashAfterFilledReply
+note: 2026-12-26 增加进程退出类崩溃测试：回复（部分成交 4/10，或全部成交）已到达、结果帧写入之前以 std::_Exit 退出，新进程恢复出的订单是 Ambiguous、没有交易所订单号与成交量；重启后按客户端订单号查询，把状态、累计成交与交易所订单号持久补全，成交只计一次；部分成交的订单保持占槽，再重启后从日志恢复出补全过的值并继续对账到终态，持仓不重复累计；提交端口只进入一次。查询端口是本地伪实现；进程退出不是外部强杀，更不是断电；还没有 CI 运行记录。
 ```
 
 ```ledger
@@ -1248,10 +1251,10 @@ level: L1
 status: PARTIAL
 result: NOT_RUN
 gate_result: BLOCKED
-baseline: 38d59cf
+baseline: 9ed492c
 open: open:native/src/live_submit_preflight_harness.cpp#"scratch_store_cleanup.emplace(durable_audit_path);"
-refs: test:native/tests/test_startup_recovery.cpp#ACrashBetweenTheExchangeAnswerAndTheDurableAckLeavesTheOrderRecoverableAndItConvergesOnce test:native/tests/test_startup_recovery.cpp#AnAcknowledgedResolutionIsNotReconciledAgainAfterACrash test:native/tests/test_startup_recovery.cpp#ARecoveredSubmittingOrderResolvedToCancelledLeavesALogThatReplaysClean test:native/tests/test_order_tracker.cpp#TheDurableAckComesBeforeEveryMemoryEffect test:native/tests/test_order_tracker.cpp#AnUnacknowledgedAppendPublishesNothingAndTheNextDrainRetriesTheSameResolution code:native/include/hengyuan/order_tracker.hpp#ReconcileDurablePublisher pr:169@38d59cf
-note: PR #169 之后对账路径的前置阻塞已解除：每个解决事件先取得持久确认再发布到内存并释放槽位，崩溃的两个位置都在真实 DurableAuditSink 日志上注入——交易所已答、持久端口未确认时崩溃，订单仍按未知恢复并恰好一次地落定；确认之后、内存发布之前崩溃，日志已终态、重启不再对账。用户数据流排空函数的同形缺口由 M4 补上（PR #224，9675b6c：先持久确认再折进持仓真值，规划器保证写出的日志可回放，单元测试级）。撤单专用模式可用同一持久日志启动恢复。对账终态持久确认前的主进程崩溃注入与重启验证仍待完成。
+refs: test:native/tests/test_startup_recovery.cpp#ACrashBetweenTheExchangeAnswerAndTheDurableAckLeavesTheOrderRecoverableAndItConvergesOnce test:native/tests/test_startup_recovery.cpp#AnAcknowledgedResolutionIsNotReconciledAgainAfterACrash test:native/tests/test_startup_recovery.cpp#ARecoveredSubmittingOrderResolvedToCancelledLeavesALogThatReplaysClean test:native/tests/test_order_tracker.cpp#TheDurableAckComesBeforeEveryMemoryEffect test:native/tests/test_order_tracker.cpp#AnUnacknowledgedAppendPublishesNothingAndTheNextDrainRetriesTheSameResolution code:native/include/hengyuan/order_tracker.hpp#ReconcileDurablePublisher pr:169@38d59cf test:native/CMakeLists.txt#OrderSubmitCrashBeforeFinalAck test:native/CMakeLists.txt#OrderSubmitCrashAfterFinalAck
+note: PR #169 之后对账路径的前置阻塞已解除：每个解决事件先取得持久确认再发布到内存并释放槽位。2026-12-26 增加进程退出类崩溃测试（真实对账循环与持久优先发布器，伪查询端口，std::_Exit）：查询已给出 Filled、终态帧写入之前退出，新进程仍按未知恢复、重新查询、终态只落定一次、成交计一次；终态帧已确认、内存发布之前退出，新进程回放为 Clean、不查询、不重复记账（内存持仓只由未结订单重建，已终态订单的成交不在其中）；两种情况提交端口都只进入一次。用户数据流排空函数的持久优先路径（PR #224，9675b6c）仍只有单元测试级证据，没有崩溃注入；进程退出不是外部强杀，更不是断电；还没有 CI 运行记录。
 ```
 
 ```ledger
@@ -1668,10 +1671,10 @@ level: L1
 status: PARTIAL
 result: NOT_RUN
 gate_result: BLOCKED
-baseline: 1e104d7
+baseline: 9ed492c
 open: absent:native/tests/*.cpp#SIGKILL
-refs: test:native/tests/test_binance_private_rest.cpp#AReplysStatusAndExecutedQuantityMustAgreeWithEachOtherAndWithWhatWasSent test:native/tests/test_live_submit_orchestrator.cpp#AReplyThatNamesAStateNoNewOrderCanBeInIsAnUnknownResultNotADurableFrame test:native/tests/test_live_submit_orchestrator.cpp#AnExpiredInMatchReplyLeavesALogTheNextStartCanRecoverFrom pr:241@1e104d7
-note: PARTIAL：解析器只认 NEW（成交为零）、PARTIALLY_FILLED（严格居中）、FILLED（等于发出量），编排器另有守卫把不是 Submitting 合法后继的回复按未知结果处理，真实日志上一份过期回复之后重开恢复为 Recovered（均为单测，PR #241）；没有任何测试强杀进程，也从未对真实交易所观察过这类回复。
+refs: test:native/tests/test_binance_private_rest.cpp#AReplysStatusAndExecutedQuantityMustAgreeWithEachOtherAndWithWhatWasSent test:native/tests/test_live_submit_orchestrator.cpp#AReplyThatNamesAStateNoNewOrderCanBeInIsAnUnknownResultNotADurableFrame test:native/tests/test_live_submit_orchestrator.cpp#AnExpiredInMatchReplyLeavesALogTheNextStartCanRecoverFrom pr:241@1e104d7 test:native/CMakeLists.txt#OrderSubmitCrashBadReplyBeforeOutcome test:native/CMakeLists.txt#OrderSubmitCrashBadReplyAfterOutcome
+note: PARTIAL：解析器只认 NEW（成交为零）、PARTIALLY_FILLED（严格居中）、FILLED（等于发出量），编排器另有守卫把不是 Submitting 合法后继的回复按未知结果处理（单测，PR #241）。2026-12-26 增加进程退出类崩溃测试：回复自称 EXPIRED，在未知结果帧写入之前与确认之后分别以 std::_Exit 退出，新进程都回放为 Recovered（不是 Corrupt）、订单 Ambiguous、无交易所订单号、不记为 NeverSent、提交端口只进入一次，查询给出 Expired 后才持久落定。崩溃测试只走编排器的状态守卫且只用了 EXPIRED 一种；成交量自相矛盾的回复由解析器拒绝，没有崩溃注入；从未对真实交易所观察过这类回复；进程退出不是外部强杀，更不是断电。
 ```
 
 ```ledger
