@@ -1,0 +1,91 @@
+cmake_minimum_required(VERSION 3.22)
+
+# Order-submit process-crash recovery (FI-001, FI-002, FI-003, FI-031, FI-058). One scenario per ctest entry: a first
+# order_submit_crash_probe process leaves through std::_Exit(73) at a chosen point, later processes open the same store.
+
+if(NOT DEFINED PROBE OR NOT EXISTS "${PROBE}" OR IS_DIRECTORY "${PROBE}")
+    message(FATAL_ERROR "PROBE must name the child process executable")
+endif()
+if(NOT DEFINED SCRATCH_ROOT OR NOT IS_DIRECTORY "${SCRATCH_ROOT}")
+    message(FATAL_ERROR "SCRATCH_ROOT must name the build directory")
+endif()
+if(NOT DEFINED SCENARIO)
+    message(FATAL_ERROR "SCENARIO must be supplied")
+endif()
+
+file(REAL_PATH "${PROBE}" probe_path)
+file(REAL_PATH "${SCRATCH_ROOT}" scratch_root)
+string(RANDOM LENGTH 24 ALPHABET 0123456789abcdef run_id)
+set(fixture "${scratch_root}/order-submit-crash-${SCENARIO}-${run_id}")
+if(EXISTS "${fixture}")
+    message(FATAL_ERROR "Scratch directory already exists: ${fixture}")
+endif()
+file(MAKE_DIRECTORY "${fixture}")
+
+# phase(<expected exit code> <action> [arguments...])
+function(phase expected_exit action)
+    execute_process(
+        COMMAND "${probe_path}" "${action}" "${fixture}" ${ARGN}
+        RESULT_VARIABLE result
+        OUTPUT_VARIABLE stdout
+        ERROR_VARIABLE stderr
+        TIMEOUT 60)
+    if(NOT "${result}" STREQUAL "${expected_exit}")
+        message(FATAL_ERROR
+            "${SCENARIO}: '${action} ${ARGN}' returned '${result}', expected ${expected_exit}.\n"
+            "Files retained in ${fixture}.\n${stdout}${stderr}")
+    endif()
+endfunction()
+
+# converge <posts> <frames> <from> <from-filled> <from-exchange-id> <to> <to-filled>
+if(SCENARIO STREQUAL "after-intent")
+    phase(73 submit after-intent accepted)
+    phase(0 intent-only)
+    phase(0 intent-only)
+elseif(SCENARIO STREQUAL "after-prepared")
+    phase(73 submit after-prepared accepted)
+    phase(0 unanswered 0 2)
+    phase(0 unanswered 0 2)
+    phase(0 escalate 0 2)
+    phase(0 escalated-restart 0)
+elseif(SCENARIO STREQUAL "after-send")
+    phase(73 submit in-port accepted)
+    phase(0 unanswered 1 2)
+    phase(0 unanswered 1 2)
+    phase(0 converge 1 2 ambiguous 0 0 filled 10)
+    phase(0 closed 1)
+elseif(SCENARIO STREQUAL "after-reply-partial")
+    phase(73 submit before-outcome partial)
+    phase(0 converge 1 2 ambiguous 0 0 partial 4)
+    # A second restart finds what the query completed (state, fill, exchange order id) and counts the fill once.
+    phase(0 converge 1 3 partial 4 4242 filled 10)
+    phase(0 closed 1)
+elseif(SCENARIO STREQUAL "after-reply-filled")
+    phase(73 submit before-outcome filled)
+    phase(0 converge 1 2 ambiguous 0 0 filled 10)
+    phase(0 closed 1)
+elseif(SCENARIO STREQUAL "before-final-ack")
+    phase(73 submit in-port accepted)
+    phase(73 crash-in-reconcile 1 2 before-final)
+    phase(0 converge 1 2 ambiguous 0 0 filled 10)
+    phase(0 closed 1)
+elseif(SCENARIO STREQUAL "after-final-ack")
+    phase(73 submit in-port accepted)
+    phase(73 crash-in-reconcile 1 2 after-final)
+    phase(0 closed 1)
+elseif(SCENARIO STREQUAL "bad-reply-before-outcome")
+    phase(73 submit before-outcome expired)
+    phase(0 unanswered 1 2)
+    phase(0 converge 1 2 ambiguous 0 0 expired 0)
+    phase(0 closed 1)
+elseif(SCENARIO STREQUAL "bad-reply-after-outcome")
+    phase(73 submit after-outcome expired)
+    phase(0 unanswered 1 3)
+    phase(0 converge 1 3 ambiguous 0 0 expired 0)
+    phase(0 closed 1)
+else()
+    message(FATAL_ERROR "Unknown scenario: ${SCENARIO}")
+endif()
+
+file(REMOVE_RECURSE "${fixture}")
+message(STATUS "Order-submit crash recovery passed: ${SCENARIO}")
