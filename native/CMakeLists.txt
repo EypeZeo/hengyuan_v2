@@ -259,7 +259,8 @@ if(HY_BUILD_DEMO)
     hengyuan_set_warnings(hy_scope)
 
     add_executable(hy_r6_prepare_drill src/hy_r6_prepare_drill.cpp)
-    target_link_libraries(hy_r6_prepare_drill PRIVATE hengyuan_core)
+    target_link_libraries(hy_r6_prepare_drill PRIVATE hengyuan_core OpenSSL::Crypto ${HY_OPENSSL_WIN32_LIBS_NO_BOOST})
+    target_include_directories(hy_r6_prepare_drill SYSTEM PRIVATE ${OPENSSL_INCLUDE_DIR})
     hengyuan_set_warnings(hy_r6_prepare_drill)
 
     add_executable(binance_dry_run_demo src/binance_dry_run_demo.cpp)
@@ -1734,6 +1735,17 @@ if(HY_BUILD_TESTS)
                 "-DRESOLVER=$<TARGET_FILE:hy_operator_resolve>"
                 "-DSCRATCH_ROOT=${CMAKE_CURRENT_BINARY_DIR}"
                 -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_r6_prepared_drill.cmake")
+
+        # --cancel-prepared needs a working order, which only a test can write: this one runs the real binary over such a store.
+        add_executable(test_r6_cancel_prepared tests/test_r6_cancel_prepared.cpp)
+        target_link_libraries(test_r6_cancel_prepared PRIVATE
+            hengyuan_core OpenSSL::Crypto ${HY_OPENSSL_WIN32_LIBS_NO_BOOST} GTest::gtest_main)
+        target_include_directories(test_r6_cancel_prepared SYSTEM PRIVATE ${OPENSSL_INCLUDE_DIR})
+        target_compile_definitions(test_r6_cancel_prepared PRIVATE
+            HY_R6_DRILL_EXE="$<TARGET_FILE:hy_r6_prepare_drill>")
+        add_dependencies(test_r6_cancel_prepared hy_r6_prepare_drill)
+        hengyuan_set_warnings(test_r6_cancel_prepared)
+        gtest_discover_tests(test_r6_cancel_prepared)
 
         add_executable(test_binance_signer tests/test_binance_signer.cpp)
         target_link_libraries(test_binance_signer PRIVATE

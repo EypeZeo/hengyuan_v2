@@ -165,6 +165,57 @@ if(EXISTS "${invalid_uid_dir}")
     message(FATAL_ERROR "The generator created output for invalid uid 0. Scratch directory retained at ${scratch_real}")
 endif()
 
+# --cancel-prepared refusals. None of them may append: the log keeps its size. (The success path needs a working order, which
+# the generator cannot make: test_r6_cancel_prepared.cpp covers it.)
+function(expect_cancel_refusal store expected_result expected_message)
+    file(SIZE "${store}/audit.log" size_before)
+    execute_process(
+        COMMAND "${DRILL}" --cancel-prepared "${store}" ${ARGN}
+        RESULT_VARIABLE refusal_result
+        OUTPUT_VARIABLE refusal_stdout
+        ERROR_VARIABLE refusal_stderr
+    )
+    string(FIND "${refusal_stderr}" "${expected_message}" message_at)
+    if(NOT refusal_result STREQUAL "${expected_result}" OR message_at EQUAL -1)
+        message(FATAL_ERROR "--cancel-prepared ${ARGN} returned ${refusal_result}; expected ${expected_result} with '${expected_message}'. Scratch directory retained at ${scratch_real}.\n${refusal_stdout}\n${refusal_stderr}")
+    endif()
+    file(SIZE "${store}/audit.log" size_after)
+    if(NOT size_after EQUAL size_before)
+        message(FATAL_ERROR "--cancel-prepared ${ARGN} was refused and still changed the log (${size_before} -> ${size_after} bytes). Scratch directory retained at ${scratch_real}")
+    endif()
+endfunction()
+
+set(empty_dir "${scratch_real}/empty-store")
+execute_process(
+    COMMAND "${DRILL}" --output-dir "${empty_dir}" --uid "${test_uid}" --empty
+    RESULT_VARIABLE empty_result
+    OUTPUT_VARIABLE empty_stdout
+    ERROR_VARIABLE empty_stderr
+)
+if(NOT empty_result STREQUAL "0")
+    message(FATAL_ERROR "Empty-store generation returned ${empty_result}. Scratch directory retained at ${scratch_real}.\n${empty_stdout}\n${empty_stderr}")
+endif()
+
+expect_cancel_refusal("${empty_dir}" 1 "no unresolved order"
+    --uid "${test_uid}" --coid "HY-UNKNOWN" --scales 8 5 8)
+expect_cancel_refusal("${drill_dir}" 1 "not a Live BTCUSDT order working"
+    --uid "${test_uid}" --coid "${drill_coid}" --scales 8 5 8)
+expect_cancel_refusal("${drill_dir}" 1 "different account uid"
+    --uid 1 --coid "${drill_coid}" --scales 8 5 8)
+expect_cancel_refusal("${drill_dir}" 2 "--uid must be"
+    --uid 0 --coid "${drill_coid}" --scales 8 5 8)
+foreach(bad_scale IN ITEMS 19 -1 256 8x)
+    expect_cancel_refusal("${drill_dir}" 2 "--scales must be"
+        --uid "${test_uid}" --coid "${drill_coid}" --scales 8 "${bad_scale}" 8)
+endforeach()
+expect_cancel_refusal("${drill_dir}" 2 "Usage:"
+    --uid "${test_uid}" --coid "${drill_coid}" --scales 8 5)
+
+run_list(list_after_refusals list_after_refusals_stderr list_after_refusals_result)
+if(NOT list_after_refusals_result STREQUAL "0" OR NOT list_after_refusals STREQUAL list_before)
+    message(FATAL_ERROR "The listed store changed after refused --cancel-prepared runs. Scratch directory retained at ${scratch_real}.\nBefore:\n${list_before}\nAfter:\n${list_after_refusals}\n${list_after_refusals_stderr}")
+endif()
+
 file(REAL_PATH "${scratch_dir}" cleanup_real)
 cmake_path(IS_PREFIX scratch_root_real "${cleanup_real}" NORMALIZE cleanup_is_child)
 if(NOT cleanup_is_child OR cleanup_real STREQUAL scratch_root_real OR NOT cleanup_real STREQUAL scratch_real)
