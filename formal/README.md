@@ -764,20 +764,30 @@ The window between the durable `Prepared` frame (Gate 12d) and the first byte of
 task 1A.6 fills with a final authorization gate, and the durable `NotSent` frame that closes an order refused in that window (or
 before it, for the Intent-only orphans of SAFE-07) **without** treating it as possibly on the wire. It reuses this directory's
 conventions on purpose — non-atomic appends, the late fsync, the writer fence, per-order weak fairness — and is a separate module so
-that `durable_log_recovery.tla` and its two regression controls stay exactly as they were. Nothing it models is implemented.
+that `durable_log_recovery.tla` and its two regression controls stay exactly as they were. It is a model of the protocol; that the code
+follows it is shown by the tests of the implementing slices (design §8), not here.
+
+**The one refusal after the claim** (design §4.7, added 2026-12-26): the HTTP 429/418 freeze arrives while the port is still connecting,
+and the port refuses before the first byte (`SubmitOutcome::NotSent`, closed with `never_sent::Reason::SendsFrozenAfterClaim`). `frozen` is
+the in-memory freeze (`Freeze` and `FreezeExpires` at any time, wiped by a crash). `PortRefuse` takes a claimed order nothing was written
+of to `PortRefused`; the order stays `Submitting` and keeps its slot, and `StartNotSent` then writes the closing frame through the same
+non-atomic append as every other one. `Send` needs `~frozen`: the port's look at the freeze and the write are one step. `Claim` does
+**not** test the freeze, because in the code the final gate's look at it is not atomic with the claim.
 
 **What it checks** (the design config must satisfy all of them)
 
 - `NotSentImpliesNeverCrossed`: a durable `NotSent` frame means the order was never sent. `ClosedNotSentIsTrue` / `ClosedNotSentIsDurable`:
   the same for the in-memory state, including the one recovery produces, and it always has a durable frame behind it.
 - `ReleaseNeedsProof`: nothing is released without a durable closing frame (`NotSent` or an exchange `Outcome`).
+- `PortRefusalKeepsOrder`: an order the port refused keeps its slot and is `Submitting` (after a restart: not yet recovered, or `Ambiguous`)
+  until a closing frame is durable.
 - `NoClaimUnderRevoke`, `SendRequiresClaim`, `ClaimRejectExclusive`: no claim while a revocation is latched, the only way to cross is a
   claim, and the decision is exclusive.
 - `NoDoubleSend`, `SendImpliesDurablePrepared`: the two properties of `durable_log_recovery.tla`, re-proved with the new frame in play.
 - `ReplayLegal`: per order the durable frame kinds are always a sequence replay accepts (a closing frame is last).
 - `TerminalIsStable`, `FencedWriterMakesNoNewWrites` and three modeling-sanity invariants; liveness `EventualSettlement`.
 
-**The eight switches** (`TRUE` = the design; **a config that turns one off MUST fail** — that is what keeps the model from proving nothing)
+**The nine switches** (`TRUE` = the design; **a config that turns one off MUST fail** — that is what keeps the model from proving nothing)
 
 | Switch | `FALSE` means | Why the design has it |
 |---|---|---|
@@ -789,8 +799,9 @@ that `durable_log_recovery.tla` and its two regression controls stay exactly as 
 | `SingleAttemptCoid` | a closed order goes back to `Intent` under the same id | a client-order-id is one attempt; a frame after `NotSent` is `Corrupt` |
 | `RecoveryNeverClosesPrepared` | recovery reads `Prepared`-and-nothing-after as `NotSent` | only the incarnation that decided *not to send* may write `NotSent` |
 | `RecoveryWaitsForWriter` | a successor scans before the predecessor's last write has landed or been lost | design assumption: the exclusive log open (`durable_log_store.hpp`) |
+| `PortRefusalOnlyBeforeWrite` | the port can answer `NotSent` after the bytes left (e.g. the 429 that answers this very order is reported as a refusal by the freeze) | after the first byte the order may exist: `Ambiguous`, never `NotSent` |
 
-**A ninth constant, `ReconcileConcludesAbsent`, is an assumption about the environment, not a design decision.** `FALSE` (the tree today):
+**A tenth constant, `ReconcileConcludesAbsent`, is an assumption about the environment, not a design decision.** `FALSE` (the tree today):
 reconciling an `Ambiguous` order can only ever end in "the exchange has it" — `query_order()` folds every answer that is not a positive
 match, an unknown-order error included, into `QueryOutcome::Inconclusive`. The safety claims do not depend on it; progress does: an
 order whose `Prepared` frame is the last durable frame and which the exchange never saw stays `Ambiguous` for ever (in the tree: R-10
@@ -815,10 +826,13 @@ one that shows what breaks.
 | `notsent_closure_coid_reuse_bug.cfg` | **`NotSentImpliesNeverCrossed` violated** — `SingleAttemptCoid = FALSE` |
 | `notsent_closure_recovery_closes_bug.cfg` | **`ClosedNotSentIsTrue` violated** — `RecoveryNeverClosesPrepared = FALSE` |
 | `notsent_closure_no_lock_bug.cfg` | **`ReplayLegal` violated** — `RecoveryWaitsForWriter = FALSE` |
+| `notsent_closure_port_refusal_after_write_bug.cfg` | **`NotSentImpliesNeverCrossed` violated** — `PortRefusalOnlyBeforeWrite = FALSE` |
 | `notsent_closure_no_absent_liveness.cfg` | **`Temporal properties were violated`** (`EventualSettlement`, exit 13) — `ReconcileConcludesAbsent = FALSE` |
 | `notsent_closure_probe.cfg` | **`NotSentNeverDurable` violated** — a `NotSent` frame can become durable |
 | `notsent_closure_probe_late.cfg` | **`LateNotSentNeverLands` violated** — it can land after the caller was told `Failed` or died |
 | `notsent_closure_probe_sent_revoked.cfg` | **`SentWhileRevokedNeverHappens` violated** — claim first, revoke second: in flight, no recall |
+| `notsent_closure_probe_port_refused.cfg` | **`PortRefusalNeverClosed` violated** — an order refused by the port after its claim can be closed durably |
+| `notsent_closure_probe_port_refused_lost.cfg` | **`PortRefusalNeverAmbiguous` violated** — its closing frame can be lost, and it then recovers as `Ambiguous` |
 
 ```bash
 cd formal
@@ -826,42 +840,55 @@ java -cp tools/tla2tools.jar tlc2.TLC -workers auto -config notsent_closure.cfg 
 ```
 
 TLC exits `0` on success and `12` on an invariant violation. `notsent_closure_liveness.cfg` has no `CONSTRAINT` line, deliberately (see the
-traps above). **Not yet wired into `.github/workflows/ci-spec-verification.yml`**: that is a required-check workflow and the extra step
-(four runs that must pass — design, liveness, no-lock safety, no-absent safety — and twelve that must fail; the no-absent liveness run fails with a temporal violation, exit 13, not an invariant) is the owner's call.
+traps above). CI (`.github/workflows/ci-spec-verification.yml`) runs four configs that must pass — design, liveness, no-lock safety,
+no-absent safety — and fifteen that must fail; the no-absent liveness run fails with a temporal violation, exit 13, not an invariant.
+Saturation is manual only.
 
-### Recorded results (2026-10-25, TLC 2.19, Java 25, 16 workers)
+### Recorded results (2026-12-26, TLC 2.19, Java 25, 8 workers)
 
 | Config | States (distinct) | Result |
 |---|---|---|
-| main | 95,664 (depth 26) | no error — exhaustive |
-| liveness | 95,664 (depth 26) | no error |
-| no_lock_safety | 217,856 (depth 32) | no error |
-| no_absent_safety | 32,832 (depth 26) | no error |
-| no_absent_liveness | 32,832 | `EventualSettlement` violated ✓ (12-state trace ending in a stuttering state: order 1 is `Ambiguous` — its `Prepared` landed late — and nothing can close it) |
-| saturation | 273,264 (depth 31) | no error |
-| stale_claim | 692 | `NoClaimUnderRevoke` violated ✓ (7-state trace) |
-| plain_revoke | 2,087 | `NotSentImpliesNeverCrossed` violated ✓ (9) |
-| gate_before_prepared | 331 | `SendImpliesDurablePrepared` violated ✓ (3) |
-| failure_compensation | 44,634 | `NoDoubleSend` violated ✓ (14) |
-| release_early | 122 | `ReleaseNeedsProof` violated ✓ (2) |
-| coid_reuse | 2,929 | `NotSentImpliesNeverCrossed` violated ✓ (9) |
-| recovery_closes | 1,267 | `ClosedNotSentIsTrue` violated ✓ (8: prepare, claim, send, crash, recover) |
-| no_lock | 6,150 | `ReplayLegal` violated ✓ (11: reject, `NotSent` pending, crash, recover as `Ambiguous`, the `NotSent` lands, reconcile) |
-| probe / probe_late / probe_sent_revoked | 330 / 391 / 1,255 | each violated ✓ (3 / 4 / 7) |
+| main | 290,320 (depth 29) | no error — exhaustive |
+| liveness | 290,320 (depth 29) | no error |
+| no_lock_safety | 675,760 (depth 34) | no error |
+| no_absent_safety | 96,896 (depth 28) | no error |
+| no_absent_liveness | 44,502 | `EventualSettlement` violated ✓ (trace ending in a stuttering state: order 1 is `Ambiguous` — its `Prepared` landed late — and nothing can close it) |
+| saturation | 824,776 (depth 33) | no error |
+| stale_claim | 1,222 | `NoClaimUnderRevoke` violated ✓ (7-state trace) |
+| plain_revoke | 4,315 | `NotSentImpliesNeverCrossed` violated ✓ (9) |
+| gate_before_prepared | 156 | `SendImpliesDurablePrepared` violated ✓ (3) |
+| failure_compensation | 79,336 | `NoDoubleSend` violated ✓ (14) |
+| release_early | 149 | `ReleaseNeedsProof` violated ✓ (2) |
+| coid_reuse | 2,465 | `NotSentImpliesNeverCrossed` violated ✓ (9) |
+| recovery_closes | 1,765 | `ClosedNotSentIsTrue` violated ✓ (8: prepare, claim, send, crash, recover) |
+| no_lock | 9,761 | `ReplayLegal` violated ✓ (11: a `NotSent` pending, crash, recover as `Ambiguous`, the `NotSent` lands, reconcile) |
+| port_refusal_after_write | 6,149 | `NotSentImpliesNeverCrossed` violated ✓ (10: prepare, claim, **send**, freeze, refuse, the `NotSent` lands) |
+| probe / probe_late / probe_sent_revoked | 197 / 270 / 765 | each violated ✓ (3 / 4 / 7) |
+| probe_port_refused / probe_port_refused_lost | 2,813 / 1,977 | each violated ✓ (9 / 9: … claim, refuse, then the `NotSent` lands / crash, recover) |
 
 The counts of the violating runs vary with worker scheduling (TLC stops at the first hit). Bounds: 2 orders,
-2 crashes, 1 append failure, log length ≤ 7; saturation 3 / 2 / 9 grows the state count 2.9× with the violations still at zero.
-`durable_log_recovery.tla` and its configs were re-run unchanged on the same toolchain (239,633 states, `_buggy` and `_abortedpresend`
-still violate `NoDoubleSend`).
+2 crashes, 1 append failure, log length ≤ 7; saturation 3 / 2 / 9 grows the state count 2.8× with the violations still at zero.
+
+Action coverage of the design run (`-coverage 1`, distinct : generated): `Freeze` 40,695 : 145,160, `FreezeExpires` 557 : 145,160,
+`PortRefuse` 93 : 108, `Send` 90 : 108, `StartNotSent` 314 : 432. Only `ObserveRevoked` and `ClaimStale` are never taken, as they must be
+(`AtomicClaim = TRUE`). With `Freeze` disabled the design run has 95,664 states, exactly the count recorded before the freeze was added
+(2026-10-25): the freeze adds behavior and changes none.
 
 ### Mutation check
 
-Nine one-line mutations of the design actions, each run against the design config on a scratch copy. Seven are killed, by the invariant
-that is meant to guard the line: `Claim` without `~revoked` (`NoClaimUnderRevoke`), `Send` without a claim (`SendRequiresClaim`),
-`StartNotSent` without a `Rejecting` decision (`NotSentImpliesNeverCrossed`), a second claim on the same order (`NoDoubleSend`), no fence
-after a `Failed` append (`ReplayLegal`), `NetworkDeliver` without the `OutcomeLatched` guard (`OutcomeMatchesGroundTruth`), recovery
-reading a durable `NotSent` as `Ambiguous` (`ReplayLegal`). Two survive and are equivalent: `Reject` without `state = "Submitting"`, and
-`StartNotSentPre` without `decision = "None"` — in the design the other guard already implies them.
+One-line mutations of the design actions, each run against the design config on a scratch copy (re-run 2026-12-26). Of the nine original
+ones seven are killed, by the invariant that is meant to guard the line: `Claim` without `~revoked` (`NoClaimUnderRevoke`), `Send` without a
+claim (`SendRequiresClaim`), `StartNotSent` without its decision guard (`NotSentImpliesNeverCrossed`), a second claim on the same order
+(`NoDoubleSend`), no fence after a `Failed` append (`ReplayLegal`), `NetworkDeliver` without the `OutcomeLatched` guard
+(`OutcomeMatchesGroundTruth`), recovery reading a durable `NotSent` as `Ambiguous` (`ReplayLegal`). Two survive and are equivalent: `Reject`
+without `state = "Submitting"`, and `StartNotSentPre` without `decision = "None"` — in the design the other guard already implies them.
+
+Nine more for the port's refusal. Six are killed: a refusal after `Send`, a refusal that had written after all, and a `Send` after the
+refusal (`NotSentImpliesNeverCrossed` each); a refusal that closes the order in memory (`ClosedNotSentIsDurable`) or releases it
+(`ReleaseNeedsProof`); a refusal nobody writes the closing frame for (`EventualSettlement`, liveness config). Three survive with the same
+290,320 states and are equivalent here: `PortRefuse` without `frozen` and `Send` without `~frozen` (the freeze comes and goes at any time, so
+neither guard removes a state — **this model does not prove that a freeze stops a request**, only what a refusal may be used for), and
+`PortRefuse` without `state = "Submitting"` (a claim implies it).
 
 ### What is deliberately NOT in this model
 
@@ -870,7 +897,10 @@ reading a durable `NotSent` as `Ambiguous` (`ReplayLegal`). Two survive and are 
   AnchorCovers` and F.6 belong to PERF-01), more than one process (host fencing, task 6.7), an asynchronous writer with request ids and
   slot generations (PERF-01).
 - The `Intent` frame and orphan accounting (SAFE-07): an order with no frame is simply `Intent` in memory.
-- Time: one revocation latch stands for every reason the final gate can refuse.
+- Time: one revocation latch stands for every reason the final gate can refuse, except the 429/418 freeze, which has its own variable.
+- That a freeze stops requests, how long it lasts, or that it is lost on a restart (it is: `Crash` clears it). It also stops reconciliation
+  queries in the code; `StartReconcile` does not wait for it, so `EventualSettlement` says nothing about the wait under a freeze.
+- Any other failure after the claim (resolve, connect, TLS, a lost reply): the code records `Ambiguous`; that edge is not modeled.
 - An attempt that recovers without any frame is `Dead` and is never resumed (a client-order-id is single-attempt).
 
 ### Files

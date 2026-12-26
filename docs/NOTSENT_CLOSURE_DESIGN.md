@@ -94,7 +94,7 @@ WebSocket 会话在停止请求、连接错误、`serverShutdown` 或 `eventStre
 ### 4.7 不在本设计内
 
 - 跨越之后的 NotSent（“端口证明在第一个字节之前失败”）。claim 之后的失败一律沿用现有的 `Ambiguous` 路径；以后若要，端口必须返回一个定义极窄的 `NeverWritten` 结论，另开设计。
-  - **唯一已实现的例外（限频冻结，L4 §7.3）**：`SubmitOutcome::NotSent` 只表示“429/418 冻结在 claim 之后到达，端口在写出第一个字节之前拒绝了本单”。检查与写出在同一线程、中间没有挂起点，编排器在同一次调用里写 class B 闭合帧（`Reason::SendsFrozenAfterClaim`）；闭合帧未确认时订单保持 `Submitting` 并继续占用槽位。解析、连接、TLS、签名等其他写前失败仍走 `Ambiguous`。谁能返回它由 `test_never_sent_guard` 固定。`formal/notsent_closure.tla` 没有为这条路径建模。
+  - **唯一已实现的例外（限频冻结，L4 §7.3）**：`SubmitOutcome::NotSent` 只表示“429/418 冻结在 claim 之后到达，端口在写出第一个字节之前拒绝了本单”。检查与写出在同一线程、中间没有挂起点，编排器在同一次调用里写 class B 闭合帧（`Reason::SendsFrozenAfterClaim`）；闭合帧未确认时订单保持 `Submitting` 并继续占用槽位。解析、连接、TLS、签名等其他写前失败仍走 `Ambiguous`。谁能返回它由 `test_never_sent_guard` 固定。`formal/notsent_closure.tla` 已为这条路径建模（动作 `PortRefuse`，2026-12-26）：设计配置下全部性质仍成立，新增性质 `PortRefusalKeepsOrder`（闭合帧持久之前订单不释放；崩溃后没有闭合帧则恢复为 `Ambiguous`）；第九个开关 `PortRefusalOnlyBeforeWrite` 关掉（端口在字节发出之后也能回答 NotSent）必败于 `NotSentImpliesNeverCrossed`。模型不证明冻结能拦住请求，也不覆盖 claim 之后的其他失败。
 - 撤单、看门狗（1A.7 / 1A.8）、主机围栏（6.7）、日志层 / anchor / 目录同步的分层 ACK（F.6，PERF-01）。
 
 ## 5. 格式与版本

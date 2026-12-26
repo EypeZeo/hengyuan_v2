@@ -595,9 +595,9 @@ jobs:
         continue-on-error: true
         working-directory: formal
         # Four runs MUST pass: the design; the two environment assumptions shown NOT to touch safety (the exclusive log open, and a reconcile that
-        # cannot conclude "the exchange does not have it", which is what the tree does today); and liveness. Twelve MUST fail: eight turn one design
+        # cannot conclude "the exchange does not have it", which is what the tree does today); and liveness. Fifteen MUST fail: nine turn one design
         # decision OFF, one is the liveness run that shows what the second assumption costs (a temporal violation, so the message is not an invariant's),
-        # three are reachability probes that keep the invariants from holding vacuously. See formal/README.md and docs/NOTSENT_CLOSURE_DESIGN.md.
+        # five are reachability probes that keep the invariants from holding vacuously. See formal/README.md and docs/NOTSENT_CLOSURE_DESIGN.md.
         run: |
           set -u
           # Must pass: the design, what the exclusive log open and an absent-concluding reconcile are NOT needed for, and liveness.
@@ -617,10 +617,13 @@ jobs:
             "notsent_closure_coid_reuse_bug.cfg|Invariant NotSentImpliesNeverCrossed is violated|a closed client-order-id is started again" \
             "notsent_closure_recovery_closes_bug.cfg|Invariant ClosedNotSentIsTrue is violated|recovery closes a Prepared-only order as NotSent" \
             "notsent_closure_no_lock_bug.cfg|Invariant ReplayLegal is violated|a successor scans before the predecessor's last write landed (the exclusive-open assumption)" \
+            "notsent_closure_port_refusal_after_write_bug.cfg|Invariant NotSentImpliesNeverCrossed is violated|the port answers NotSent after the bytes of the order left" \
             "notsent_closure_no_absent_liveness.cfg|Temporal properties were violated|reconciliation cannot conclude 'the exchange does not have it' (the tree today): a never-sent Prepared order is never settled" \
             "notsent_closure_probe.cfg|Invariant NotSentNeverDurable is violated|reachability probe (a NotSent frame can become durable)" \
             "notsent_closure_probe_late.cfg|Invariant LateNotSentNeverLands is violated|reachability probe (it can land after the caller was told Failed or died)" \
-            "notsent_closure_probe_sent_revoked.cfg|Invariant SentWhileRevokedNeverHappens is violated|reachability probe (claim first, revoke second: in flight)"
+            "notsent_closure_probe_sent_revoked.cfg|Invariant SentWhileRevokedNeverHappens is violated|reachability probe (claim first, revoke second: in flight)" \
+            "notsent_closure_probe_port_refused.cfg|Invariant PortRefusalNeverClosed is violated|reachability probe (an order the port refused after its claim, 429/418 freeze, is closed durably)" \
+            "notsent_closure_probe_port_refused_lost.cfg|Invariant PortRefusalNeverAmbiguous is violated|reachability probe (its closing frame is lost and it recovers as Ambiguous)"
           do
             cfg="${pair%%|*}"; rest="${pair#*|}"
             msg="${rest%%|*}"; desc="${rest#*|}"
