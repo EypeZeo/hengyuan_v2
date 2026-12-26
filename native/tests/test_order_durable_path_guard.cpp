@@ -202,6 +202,7 @@ TEST(OrderDurablePathGuard, TheScansOwnHelpersBehave) {
 TEST(OrderDurablePathGuard, RecoveredCancelWritesPreparationBeforeSending) {
     const std::map<std::string, std::size_t> expected = {
         {"include/hengyuan/binance_private_rest.hpp", 1},
+        {"src/hy_r6_prepare_drill.cpp", 1},  // offline --cancel-prepared: a Testnet drill store, a preparation and no DELETE
     };
     EXPECT_EQ(calls_by_file("append_cancel_prepared"), expected);
     const auto* file = find_source("include/hengyuan/binance_private_rest.hpp");

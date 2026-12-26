@@ -154,6 +154,8 @@ The credentials file contains `HENGYUAN_OPERATOR_TESTNET_API_KEY` and `HENGYUAN_
 
 For local verification, CTest's `R6PreparedDrill` runs both entry points against a fresh local directory and checks the resulting list. `RealToolTest.AnAbsentOrderIsResolvedWithTheOperatorKeyOverRealTls` exercises confirmation, append and recovery over a loopback exchange.
 
+`hy_r6_prepare_drill --cancel-prepared <drill-directory> --uid <uid> --coid <clientOrderId> --scales <price> <qty> <quote>` exists for drills only. On a Testnet drill store that holds a working BTCUSDT order, it records a cancel and sends no `DELETE`, which leaves the state of a process that stopped between the two, ready for a `--cancel-only` resend drill. The scales are the BTCUSDT decimal places. It takes no credentials and sends no requests. Do not run it on a store that is in use for anything but a drill.
+
 ### Result on 2026-11-15
 
 The operator completed the drill on Windows with a Spot Testnet account and a synthetic `Prepared` BTCUSDT order. The order generator had left one `Ambiguous` record in the rehearsal store.

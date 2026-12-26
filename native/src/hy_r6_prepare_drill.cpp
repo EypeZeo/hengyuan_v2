@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: proprietary
 // D5 R6: create a standalone, synthetic Testnet store at the Prepared boundary.
+// --cancel-prepared leaves a drill store as a process that stopped between recording a cancel and sending the DELETE.
 #include <hengyuan/control_plane_log_sink.hpp>
 #include <hengyuan/durable_audit_export.hpp>
+#include <hengyuan/spot_cancel_control.hpp>
 #include <hengyuan/store_binding_writer.hpp>
 
+#include <algorithm>
 #include <array>
 #include <charconv>
 #include <chrono>
@@ -21,6 +24,7 @@ namespace {
 
 constexpr std::uint32_t kDrillKeyId = 1;
 constexpr std::string_view kDrillSymbol = "BTCUSDT";
+constexpr std::uint32_t kDrillSymbolId = 0;
 constexpr std::int64_t kMinDrillTimeMs = 1'577'836'800'000;  // 2020-01-01 UTC
 constexpr std::int64_t kMaxDrillTimeMs = 4'102'444'800'000;  // 2100-01-01 UTC
 
@@ -28,6 +32,12 @@ void usage(std::FILE* out) {
     std::fputs("Usage: hy_r6_prepare_drill --output-dir <new-directory> --uid <Testnet-account-uid> [--empty]\n"
                "Creates a synthetic Prepared BTCUSDT order and local keys for the R6 Testnet drill.\n"
                "Use --empty to create a bound store without a synthetic order.\n"
+               "\n"
+               "       hy_r6_prepare_drill --cancel-prepared <drill-directory> --uid <Testnet-account-uid> "
+               "--coid <clientOrderId> --scales <price> <qty> <quote>\n"
+               "Drill only: records a cancel for a working BTCUSDT order in an existing Testnet drill store and sends no DELETE.\n"
+               "The scales are the BTCUSDT decimal places (0..18).\n"
+               "\n"
                "Use a private parent directory. No credentials or exchange connection are used.\n", out);
 }
 
@@ -46,9 +56,56 @@ bool write_bytes(const std::string& path, std::span<const std::byte> bytes) {
     return write_file(path, {reinterpret_cast<const char*>(bytes.data()), bytes.size()});
 }
 
-int create_drill(const std::filesystem::path& directory, std::uint64_t uid, bool empty) {
-    const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+std::int64_t wall_now_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+bool parse_scale(std::string_view text, std::uint8_t& scale) {
+    const auto end = text.data() + text.size();
+    const auto parsed = std::from_chars(text.data(), end, scale);
+    return parsed.ec == std::errc{} && parsed.ptr == end && scale <= 18;
+}
+
+// Every refusal returns before the one append, so a refused run records nothing.
+int prepare_unsent_cancel(const std::filesystem::path& directory, std::uint64_t uid, std::string_view coid,
+                          const hy::SymbolRules& rules) {
+    namespace control = hy::spot_cancel_control;
+    const auto now_ms = wall_now_ms();
+    if (now_ms < kMinDrillTimeMs || now_ms > kMaxDrillTimeMs) {
+        return failure("Set the system clock to the current time before preparing the cancel.");
+    }
+    const control::StoreFiles files{(directory / "audit.log").string(), kDrillKeyId,
+                                    (directory / "operator.kek").string(), (directory / "audit.keys").string()};
+    const auto store = control::open_existing_store(files, hy::StoreEnvironment::Testnet);
+    if (!store.sink) return failure("Could not open and recover a Testnet-bound drill store in that directory.");
+    if (store.sink->read_binding().binding.account_uid != uid) {
+        return failure("The store is bound to a different account uid.");
+    }
+    const auto checkpoints = store.sink->recovered_checkpoints();
+    const auto found = std::find_if(checkpoints.begin(), checkpoints.end(),
+                                    [coid](const auto& cp) { return cp.client_order_id.view() == coid; });
+    if (found == checkpoints.end()) return failure("The store holds no unresolved order with that clientOrderId.");
+    if (found->pending_cancel.present()) return failure("A cancel is already pending for that order.");
+    if (found->mode != hy::ExecutionMode::Live || found->symbol_id != kDrillSymbolId ||
+        !hy::cancel_prepared::working(found->resulting_state) || found->exchange_order_id <= 0 ||
+        found->exchange_order_id_conflict) {
+        return failure("That order is not a Live BTCUSDT order working on the exchange "
+                       "(Accepted or PartialFill with one exchange order id).");
+    }
+    const auto exchange_order_id = found->exchange_order_id;
+    const auto alias = control::new_cancel_alias();
+    if (!alias) return failure("Could not generate a cancel alias.");
+    if (!store.sink->append_cancel_prepared(coid, *alias, rules, now_ms).acked()) {
+        return failure("The cancel preparation was not acknowledged.");
+    }
+    std::printf("Cancel prepared. No DELETE was sent.\ncoid=%.*s\norderId=%lld\nalias=%s\n",
+                static_cast<int>(coid.size()), coid.data(), static_cast<long long>(exchange_order_id), alias->id);
+    return 0;
+}
+
+int create_drill(const std::filesystem::path& directory, std::uint64_t uid, bool empty) {
+    const auto now_ms = wall_now_ms();
     if (now_ms < kMinDrillTimeMs + 1'000 || now_ms > kMaxDrillTimeMs) {
         return failure("Set the system clock to the current time before creating the drill.");
     }
@@ -84,8 +141,7 @@ int create_drill(const std::filesystem::path& directory, std::uint64_t uid, bool
     if (!hy::detail::fill_random_bytes(std::as_writable_bytes(std::span(&sequence, 1)))) {
         return failure("Could not generate a drill order ID.");
     }
-    constexpr std::uint32_t kSymbolId = 0;
-    const auto coid = hy::make_client_order_id(now_ms, sequence, kSymbolId);
+    const auto coid = hy::make_client_order_id(now_ms, sequence, kDrillSymbolId);
     {
         auto audit = std::make_unique<hy::DurableAuditSink>(audit_path, *ring, kDrillKeyId);
         auto control = std::make_unique<hy::ControlPlaneLogSink>(control_path, *ring, kDrillKeyId);
@@ -118,7 +174,7 @@ int create_drill(const std::filesystem::path& directory, std::uint64_t uid, bool
         // The resolver treats this as a possible exchange order. Storage and network
         // environments are independent of the order-event mode.
         order.mode = hy::ExecutionMode::Live;
-        order.symbol_id = kSymbolId;
+        order.symbol_id = kDrillSymbolId;
         order.price_ticks = 500'000;
         order.qty_ticks = 100;
         order.side = hy::OrderSide::Buy;
@@ -148,9 +204,12 @@ int main(int argc, char** argv) {
         usage(stdout);
         return 0;
     }
+    const std::string_view command = argc > 1 ? argv[1] : "";
     const bool empty = argc == 6 && std::string_view(argv[5]) == "--empty";
-    if ((argc != 5 && !empty) || std::string_view(argv[1]) != "--output-dir" ||
-        argv[2][0] == '\0' || std::string_view(argv[3]) != "--uid") {
+    const bool create = command == "--output-dir" && (argc == 5 || empty);
+    const bool cancel = command == "--cancel-prepared" && argc == 11 && std::string_view(argv[5]) == "--coid" &&
+                        std::string_view(argv[7]) == "--scales";
+    if ((!create && !cancel) || argv[2][0] == '\0' || std::string_view(argv[3]) != "--uid") {
         usage(stderr);
         return 2;
     }
@@ -162,7 +221,17 @@ int main(int argc, char** argv) {
         std::fputs("ERROR: --uid must be a nonzero decimal Testnet account UID.\n", stderr);
         return 2;
     }
+    hy::SymbolRules rules{};
+    if (cancel) {
+        kDrillSymbol.copy(rules.symbol, kDrillSymbol.size());
+        if (!parse_scale(argv[8], rules.price_scale) || !parse_scale(argv[9], rules.qty_scale) ||
+            !parse_scale(argv[10], rules.quote_scale)) {
+            std::fputs("ERROR: --scales must be three decimal integers from 0 to 18: price, qty, quote.\n", stderr);
+            return 2;
+        }
+    }
     try {
+        if (cancel) return prepare_unsent_cancel(argv[2], uid, argv[6], rules);
         return create_drill(argv[2], uid, empty);
     } catch (const std::exception& e) {
         return failure(e.what());

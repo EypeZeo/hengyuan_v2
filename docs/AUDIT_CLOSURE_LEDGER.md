@@ -1590,9 +1590,9 @@ status: PARTIAL
 result: NOT_RUN
 gate_result: BLOCKED
 baseline: 58b60d0
-open: open:docs/HengYuan_v2_全自动量化实盘系统实施指南与TODOLIST.md#"重发尚未在 Testnet 验证" open:docs/HengYuan_v2_全自动量化实盘系统实施指南与TODOLIST.md#"撤单期间部分成交的组合验证仍待完成"
+open: open:docs/HengYuan_v2_全自动量化实盘系统实施指南与TODOLIST.md#"撤单期间部分成交的组合验证仍待完成"
 refs: test:native/tests/test_binance_private_rest.cpp#CancelTestnetSpotOrderPreservesInconclusiveAfterHttpFailure test:native/tests/test_binance_private_rest.cpp#UnappliedDeleteIsReportedCancelUnknownUntilTheExchangeSaysFinal test:native/tests/test_order_tracker.cpp#PendingCancelTheExchangeNeverAnswersBecomesUnknownAtTheHardCap test:native/tests/test_binance_private_rest.cpp#TheSameDeleteGoesOutOncePerOpenAndClosesTheOrder test:native/tests/test_binance_private_rest.cpp#TheOwnerAuthorizedResendNeedsALiveGrantAndReusesTheRecordedAlias test:native/tests/test_private_stream_pipeline.cpp#ACancelTheExchangeNeverAppliesIsClaimedForResendOnceAndOnlyUnderTheCancelGates test:native/tests/test_binance_private_rest.cpp#AResendThatLosesToTheFirstDeleteLeavesTheCancelPending test:native/tests/test_durable_audit_sink.cpp#RecoveryRejectsACancelNotSentThatFollowsAResend
-note: 已绑定的独占 Testnet 日志保存撤单意图，并支持按数字订单号恢复。能够确认请求未进入写入阶段时，可用 OrderCancelNotSent 恢复原工作状态。待确认撤单超过预算仍无交易所终态时记为 CancelUnknown：继续查询、保留在途资源、计入对账未决数并打印给操作员；`--cancel-only` 持 Owner 授权时可先落盘、再用同一订单号和别名重发一次 DELETE；交易主进程不重发，重发尚未在 Testnet 验证。交易主进程仍需只减风险状态下的自动触发，以及超时与部分成交的 Testnet 组合验证。
+note: 已绑定的独占 Testnet 日志保存撤单意图，并支持按数字订单号恢复。能够确认请求未进入写入阶段时，可用 OrderCancelNotSent 恢复原工作状态。待确认撤单超过预算仍无交易所终态时记为 CancelUnknown：继续查询、保留在途资源、计入对账未决数并打印给操作员；`--cancel-only` 持 Owner 授权时可先落盘、再用同一订单号和别名重发一次 DELETE；交易主进程不重发。2026-12-25 在 Testnet 上从“撤单准备已落盘、DELETE 未发出”的状态走通了重发；第一次 DELETE 已到达但未生效的情况未验证。交易主进程仍需只减风险状态下的自动触发，以及超时与部分成交的 Testnet 组合验证。
 ```
 
 ```ledger
