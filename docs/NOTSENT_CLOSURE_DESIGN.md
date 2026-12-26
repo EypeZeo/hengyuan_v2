@@ -135,7 +135,7 @@ CTest `S7ProcessRecovery` 使用两个隔离的合成存储。一组子进程在
 
 **检查的性质**（设计配置必须全部成立）：`NoDoubleSend`、`SendImpliesDurablePrepared`、`NotSentImpliesNeverCrossed`（持久 NotSent ⇒ 从未发送）、`ClosedNotSentIsTrue` 与 `ClosedNotSentIsDurable`（内存里的 NotSent 为真且有持久帧，含恢复产生的）、`ReleaseNeedsProof`、`NoClaimUnderRevoke`、`SendRequiresClaim`（只有 claim 才能跨越）、`ClaimRejectExclusive`（决定互斥）、`ReplayLegal`、`TerminalIsStable`、`FencedWriterMakesNoNewWrites`，外加三个模型自检不变量与活性 `EventualSettlement`。
 
-**八个开关**（`TRUE` = 设计；每个关掉都必须失败，这是模型不至于空转的保证）：
+**九个开关**（`TRUE` = 设计；每个关掉都必须失败，这是模型不至于空转的保证）：
 
 | 开关 | 关掉意味着 | 必败配置报告 |
 | :-- | :-- | :-- |
@@ -147,12 +147,13 @@ CTest `S7ProcessRecovery` 使用两个隔离的合成存储。一组子进程在
 | `SingleAttemptCoid` | 被 NotSent 关闭的 COID 回到 `Intent` 并再次发送 | `NotSentImpliesNeverCrossed` |
 | `RecoveryNeverClosesPrepared` | 恢复把“`Prepared` 之后没有任何帧”读成 NotSent | `ClosedNotSentIsTrue` |
 | `RecoveryWaitsForWriter` | 继任者不等前任的最后一次写入就扫描（假设 A1） | `ReplayLegal`（`notsent_closure_no_lock_safety.cfg` 证明此时其余性质仍成立） |
+| `PortRefusalOnlyBeforeWrite` | 端口在字节已写出后仍返回“未发出”（4.7 的限频冻结例外） | `NotSentImpliesNeverCrossed` |
 
 **两个环境假设各有一对配置**：`RecoveryWaitsForWriter`（A1）——`notsent_closure_no_lock_bug.cfg` 必败于 `ReplayLegal`，`notsent_closure_no_lock_safety.cfg` 证明其余性质仍成立；`ReconcileConcludesAbsent`（A6，今天为假）——`notsent_closure_no_absent_safety.cfg` 证明安全性质仍成立，`notsent_closure_no_absent_liveness.cfg` 必败于活性 `EventualSettlement`。
 
-另有三个可达性探针（必败）：`NotSentNeverDurable`、`LateNotSentNeverLands`（NotSent 在调用方被告知失败或崩溃**之后**落盘）、`SentWhileRevokedNeverHappens`（先 claim 后撤销：订单在途，设计只承诺“先到的撤销会赢”，不承诺撤回）。结果表与运行方法见 `formal/README.md`。
+另有五个可达性探针（必败，后两个为端口拒绝：被持久闭合、闭合帧丢失后按 `Ambiguous` 恢复）：`NotSentNeverDurable`、`LateNotSentNeverLands`（NotSent 在调用方被告知失败或崩溃**之后**落盘）、`SentWhileRevokedNeverHappens`（先 claim 后撤销：订单在途，设计只承诺“先到的撤销会赢”，不承诺撤回）。结果表与运行方法见 `formal/README.md`。
 
-**不在模型里的东西**（不是遗漏，各有归属）：帧布局与版本规则（§5，实现时用测试验证）；日志 / anchor / 目录分层（一个 `landed` 布尔，与旧模型一致；F.5 的 `Acked ⇒ LogCovers ∧ AnchorCovers` 与 F.6 属 PERF-01）；多节点与主机围栏（F.5 的 `count(CanSubmit) ≤ 1`，任务 6.7）；异步写入器的请求号与槽位代次（§4.5，PERF-01）；`Intent` 帧与孤儿计数（SAFE-07）；时间与截止；一个撤销闩锁代表所有拒绝原因。
+**不在模型里的东西**（不是遗漏，各有归属）：帧布局与版本规则（§5，实现时用测试验证）；日志 / anchor / 目录分层（一个 `landed` 布尔，与旧模型一致；F.5 的 `Acked ⇒ LogCovers ∧ AnchorCovers` 与 F.6 属 PERF-01）；多节点与主机围栏（F.5 的 `count(CanSubmit) ≤ 1`，任务 6.7）；异步写入器的请求号与槽位代次（§4.5，PERF-01）；`Intent` 帧与孤儿计数（SAFE-07）；时间与截止；一个撤销闩锁代表所有 claim 之前的拒绝原因（claim 之后只有限频冻结这一种，单独建模）。
 
 **模型不证明实现。**它证明的是：这套协议的**每个设计决定**都是承重的（关掉就出反例），而设计本身在它的状态空间里成立。代码是否照此实现，由后续切片的测试、TSan 与变异检查证明。
 
