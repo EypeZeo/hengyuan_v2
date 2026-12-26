@@ -799,6 +799,11 @@ enum class SubmitOutcome : std::uint8_t {
                             // SubmitOutcome for ABI/logging symmetry with
                             // every other gate-to-outcome pairing in this
                             // spec, not because call() can produce it.
+    NotSent = 6,           // NEW (rate-limit freeze, L4 §7.3) — the port proves
+                            // that no byte of this order was written: the
+                            // 429/418 freeze refused it, on entry or right
+                            // before the write. Returned for nothing else; any
+                            // other failure before the send stays NetworkError.
 };
 
 // SubmitResponse gains fill-detail fields, populated only when outcome
@@ -866,6 +871,7 @@ enum class OrchestratorGate : std::uint8_t {
 | `Timeout` / `NetworkError` | `SubmitAmbiguous` / `SubmitNetworkError` | `Submitting → Ambiguous` (unchanged) | stays registered (unresolved) |
 | `RateLimited` (**new**, fixed round-3) | `SubmitRateLimited` (**new**) | `Submitting → Ambiguous` — **identical treatment to Timeout/NetworkError.** By the time this response exists, `Submitting`/in-flight registration already happened; nothing distinguishes a 429/418 from any other post-send uncertainty except that its cause is known (rate limiting) | **stays registered** — reconciled via L4 §6 exactly like any other `Ambiguous` order; additionally freezes all slots in `RequestWeightTrackerSet`/`RawRequestsTrackerSet`/`OrderCountTrackerSet` per L4 §7.3 so the *next* attempt waits appropriately |
 | `StaleRulesVersion` (**new**, local-only, genuinely pre-send) | `SubmitStaleRulesVersion` (**new**) | No transition — caught at Gate 1 (§2.2/§3), before `Submitting`, before in-flight registration, before `SubmitPort::call()` is ever invoked | released — this is the one outcome in this table where "never touched the network" is actually true |
+| `NotSent` (**new**, 429/418 freeze only) | `FinalAuthorizationRefused` | `Submitting → NeverSent` through a durable never-sent closure (`never_sent::Reason::SendsFrozenAfterClaim`), never `Ambiguous`. A freeze already known earlier stops the order at Gate 8, before any frame, or in the final check (`SendsFrozen`) | released only when the closure was acknowledged, else kept |
 
 **Post-send result validation.** The POST parser requires a positive `orderId`. An unknown `SubmitOutcome` value or an `Accepted` response with a nonpositive exchange order ID or an invalid order state follows the `SubmitNetworkError` path. The orchestrator retains the in-flight slot and the reservations and queues reconciliation after the durable `OrderAmbiguous` acknowledgment.
 
@@ -922,6 +928,7 @@ One durable outcome record with `resulting_state = PartialFill` and fill fields 
 | Connect timeout / read timeout | `Timeout` → `Ambiguous` | |
 | DNS failure / connection reset / TLS handshake failure | `NetworkError` → `Ambiguous` | |
 | Truncated/incomplete response body (connection dropped mid-read) | `NetworkError` → `Ambiguous` | Never assume success on partial data. |
+| The 429/418 freeze of an earlier answer (L4 §7.3) is still running when the request would be written | `NotSent` | Local, no HTTP exchange. The freeze check is the last statement before the write; the 429/418 **answer** to an order that was sent stays in the rows above (`Ambiguous`). The code reports those answers as `NetworkError`; `RateLimited` is still unclaimed. |
 | Local `rules_version` mismatch (before any request is sent) | `StaleRulesVersion` | Never reaches the network — see §2.1/L4 §5.3. This is the one condition in this table that genuinely precedes `Submitting`/in-flight registration. |
 
 ### 4.4.1 HTTP 400 error-code allowlist (fixes round-3 P1: "e.g." was not exhaustive)

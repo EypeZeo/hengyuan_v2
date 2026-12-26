@@ -118,7 +118,7 @@ public:
             err.write_line("error: the rate limiter could not be configured");
             return nullptr;
         }
-        client_ = std::make_unique<BinancePrivateRestClient>(*binding, std::move(credentials), &tracker_, EndpointWeightTable{}, client_config_);
+        client_ = std::make_unique<BinancePrivateRestClient>(*binding, std::move(credentials), freeze_, &tracker_, EndpointWeightTable{}, client_config_);
         if (trust_store_ == TrustStoreCheck::Required && !client_->init()) {
             client_.reset();
             err.write_line("error: the TLS trust store of this machine is empty, so every handshake would fail: run the tool where OpenSSL has a "
@@ -139,11 +139,12 @@ private:
         return config;
     }
 
-    // Declared in the order they must outlive each other: the loader first, the tracker before the client that points at it.
+    // Declared in the order they must outlive each other: the loader first, the tracker and the freeze before the client that points at them.
     PrivateRestConfig client_config_;
     TrustStoreCheck trust_store_;
     SecureEnvLoader loader_;
     SpotRateLimitTracker tracker_;
+    RestRateLimitFreeze freeze_;
     std::unique_ptr<BinancePrivateRestClient> client_;
     std::unique_ptr<BinanceExchangeReadPort> port_;
 };

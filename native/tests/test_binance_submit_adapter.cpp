@@ -69,7 +69,8 @@ TEST(BinanceSubmitAdapter, CompositeSubmitOrderAdapterNullUserDataReturnsNetwork
 TEST(BinanceSubmitAdapter, CompositeSubmitOrderAdapterNullClientOrderIdReturnsNetworkError) {
     // A dummy client with no bound credentials is enough here -- the null client_order_id
     // guard must fire before anything touches the client at all.
-    BinancePrivateRestClient client(EnvironmentBinding::testnet(), nullptr);
+    RestRateLimitFreeze freeze;
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), nullptr, freeze);
     SymbolRegistry registry;
     SubmitAdapterContext ctx{&client, &registry};
     const auto resp = composite_submit_order_adapter(nullptr, 1, OrderSide::Buy, OrderType::Limit,
@@ -94,7 +95,8 @@ TEST(BinanceSubmitAdapter, CompositeCurrentRulesVersionAdapterNullUserDataReturn
 }
 
 TEST(BinanceSubmitAdapter, CompositeCurrentRulesVersionAdapterNullRegistryReturnsZero) {
-    BinancePrivateRestClient client(EnvironmentBinding::testnet(), nullptr);
+    RestRateLimitFreeze freeze;
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), nullptr, freeze);
     SubmitAdapterContext ctx{&client, nullptr};
     EXPECT_EQ(composite_current_rules_version_adapter(&ctx), 0u);
 }
@@ -126,6 +128,21 @@ TEST(BinanceSubmitAdapter, MakeBinanceSubmitPortWiresBothFunctionPointersToTheSa
     EXPECT_TRUE(port.is_valid());
     EXPECT_EQ(port.current_rules_version(), registry.current_rules_version());
     EXPECT_EQ(port.current_rules_version(), 1u);
+}
+
+TEST(BinanceSubmitAdapter, ThePortReportsTheFreezeOfItsClient) {
+    EXPECT_FALSE(composite_sends_frozen_adapter(nullptr));
+    SymbolRegistry registry;
+    RestRateLimitFreeze freeze;
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), nullptr, freeze);
+    SubmitAdapterContext without_client{nullptr, &registry};
+    SubmitAdapterContext ctx{&client, &registry};
+    const SubmitPort port = make_binance_submit_port(ctx);
+    EXPECT_FALSE(port.sends_frozen());
+    freeze.record(418, RetryAfterResult{});
+    EXPECT_TRUE(port.sends_frozen());
+    EXPECT_FALSE(make_binance_submit_port(without_client).sends_frozen()) << "no client: the submit itself refuses such a context";
+    EXPECT_FALSE(SubmitPort{}.sends_frozen()) << "a port without the hook answers no";
 }
 
 // --- Tier 2: Gate 1 integration through a real SubmitPort, LiveSubmitTest-style fixture ---
@@ -377,7 +394,8 @@ TEST_F(BoundCredentialsFixture, RealSubmitDispatchThroughCompositeAdapterSignsAn
     // 5-parameter constructor (H1/H2): rate_limiter/weight_table left at their nullptr/{}
     // defaults, order_cfg supplied as default_cfg so the no-cfg submit_order() overload the
     // composite adapter actually calls picks it up automatically.
-    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), nullptr, {},
+    RestRateLimitFreeze freeze;
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), freeze, nullptr, {},
                                      order_cfg);
     // Loopback RestTestSeam: both fixtures are reached on 127.0.0.1, the fixture certificate is trusted.
     hy::BinancePrivateRestClientTestHooks::use_loopback(client,
@@ -415,7 +433,8 @@ TEST_F(BoundCredentialsFixture, RealSubmitDispatchWithoutPriorClockSyncFailsClos
     // No sync_clock() call at all -- must never attempt to sign or send anything, matching
     // BinancePrivateRestClient::submit_order()'s own fail-closed contract
     // (test_binance_private_rest.cpp's SubmitOrderFailsClosedWithoutPriorClockSync).
-    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds());
+    RestRateLimitFreeze freeze;
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), freeze);
     SymbolRegistry registry;
     FakeSymbolRegistrySink sink;
     ASSERT_TRUE(registry.refresh_from_exchange_info(

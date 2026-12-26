@@ -59,6 +59,7 @@
 #include <hengyuan/order_lifecycle.hpp>
 #include <hengyuan/order_tracker.hpp>
 #include <hengyuan/owner_cancel_approval.hpp>
+#include <hengyuan/rest_rate_limit_freeze.hpp>
 #include <hengyuan/rest_test_seam.hpp>
 #include <hengyuan/spot_rate_limit_budget.hpp>
 
@@ -178,6 +179,7 @@ enum class PrivateRestError : std::uint8_t {
                               // not published (a broken local clock or a wrong serverTime)
     RateLimitExhausted = 14, // the local rate-limit budget refused this request: nothing was sent (L4 §7.4)
     CancelNotAuthorized = 15,
+    RateLimitFrozen = 16,    // the exchange answered 429/418 and the wait is not over (L4 §7.3): nothing was sent
 };
 
 enum class TlsHandshakeFailure : std::uint8_t {
@@ -1145,6 +1147,23 @@ inline std::optional<std::uint16_t> non_success_header_status(const http::respon
     return static_cast<std::uint16_t>(parser.get().result_int());
 }
 
+// L4 §7.3: freezes every signed request of the process when the answer whose header block was just read is a 429/418. Called before the body is
+// read, so an answer whose body never arrives or is over the cap still counts. Several Retry-After headers: the strictest wins (record() only extends).
+// A header block that broke off or did not parse may be missing the one that matters, so what was read of it is not taken for the whole.
+inline void record_rate_limit_answer(const http::response_parser<http::string_body>& parser, boost::system::error_code header_error,
+                                     RestRateLimitFreeze& freeze) {
+    const unsigned status = parser.get().result_int();
+    if (!is_rate_limit_status(status)) [[likely]] return;
+    constexpr std::int64_t kNoTrustworthyUtc = 0;  // the in-process wait is steady-clock only
+    const auto now = RestRateLimitFreeze::Clock::now();
+    const auto headers = parser.get().equal_range(http::field::retry_after);
+    for (auto it = headers.first; it != headers.second; ++it) {
+        freeze.record(status, parse_retry_after(status, std::string_view(it->value().data(), it->value().size()), kNoTrustworthyUtc, now), now);
+    }
+    const bool whole_header = !header_error || header_error == http::error::body_limit;
+    if (headers.first == headers.second || !whole_header) freeze.record(status, RetryAfterResult{}, now);
+}
+
 inline net::awaitable<std::variant<ServerTimeFetchResult, PrivateRestError>>
 fetch_server_time_coro(EndpointPermit permit, RateLimitPermit budget, PrivateRestConfig cfg,
                        RestTestSeam seam, ServerTimeReadDiagnostics* diagnostics = nullptr) {
@@ -1279,8 +1298,10 @@ struct CancelWriteCheck {
     const void* context{nullptr};
 };
 
+// `freeze` (here and in fetch_signed_raw_coro) is a reference without a default on purpose: a signed request path that knows no freeze does not
+// compile. It is read right before the write and written right after the answer's headers.
 inline net::awaitable<std::variant<std::string, PrivateRestError>> fetch_signed_body_coro(
-    EndpointPermit permit, RateLimitPermit budget, std::string target, std::string api_key,
+    EndpointPermit permit, RateLimitPermit budget, RestRateLimitFreeze& freeze, std::string target, std::string api_key,
     PrivateRestConfig cfg, RestTestSeam seam, http::verb verb = http::verb::get,
     CancelWriteCheck cancel_check = {}, HttpFailureCapture* failure = nullptr) {
     static_cast<void>(budget);  // the proof is the parameter itself: see RateLimitPermit
@@ -1344,6 +1365,8 @@ inline net::awaitable<std::variant<std::string, PrivateRestError>> fetch_signed_
         if (cancel_check.permits && !cancel_check.permits(cancel_check.context)) {
             co_return PrivateRestError::CancelNotAuthorized;
         }
+        // The last thing before the write, with no suspension point in between: RateLimitFrozen is proof that no byte of this request left.
+        if (freeze.frozen()) [[unlikely]] co_return PrivateRestError::RateLimitFrozen;
         current_stage = PrivateRestError::Write;
         beast::get_lowest_layer(stream).expires_after(std::chrono::milliseconds(cfg.effective_write_timeout_ms()));
         co_await http::async_write(stream, req, net::use_awaitable);
@@ -1356,6 +1379,10 @@ inline net::awaitable<std::variant<std::string, PrivateRestError>> fetch_signed_
         // The cap of the SignedJson kind (transport_policy.hpp::response_cap_bytes): §4.3's 32-asset cap keeps
         // a real response tiny; the figure is headroom, not a reflection of an expected size.
         parser.body_limit(permit.max_body_bytes());
+        boost::system::error_code header_error;
+        co_await http::async_read_header(stream, buffer, parser, net::redirect_error(net::use_awaitable, header_error));
+        record_rate_limit_answer(parser, header_error, freeze);
+        if (header_error) co_return PrivateRestError::Read;
         co_await http::async_read(stream, buffer, parser, net::use_awaitable);
         auto res = parser.release();
 
@@ -1383,7 +1410,7 @@ inline net::awaitable<std::variant<std::string, PrivateRestError>> fetch_signed_
 // (a body over the cap is a Read failure, not a truncated answer). A separate coroutine rather than a flag on the trading path's: nothing the
 // order orchestrator and the reconciler run changes.
 inline net::awaitable<std::variant<RawHttpAnswer, PrivateRestError>> fetch_signed_raw_coro(
-    EndpointPermit permit, RateLimitPermit budget, std::string target, std::string api_key,
+    EndpointPermit permit, RateLimitPermit budget, RestRateLimitFreeze& freeze, std::string target, std::string api_key,
     PrivateRestConfig cfg, RestTestSeam seam, RestReadDiagnostics* diagnostics) {
     static_cast<void>(budget);  // the proof is the parameter itself: see RateLimitPermit
     using namespace boost::asio::experimental::awaitable_operators;
@@ -1445,6 +1472,8 @@ inline net::awaitable<std::variant<RawHttpAnswer, PrivateRestError>> fetch_signe
         req.set(http::field::user_agent, "HengYuan/0.1");
         req.set("X-MBX-APIKEY", api_key);
 
+        // Same place and same meaning as in fetch_signed_body_coro().
+        if (freeze.frozen()) [[unlikely]] co_return PrivateRestError::RateLimitFrozen;
         current_stage = PrivateRestError::Write;
         beast::get_lowest_layer(stream).expires_after(std::chrono::milliseconds(cfg.effective_write_timeout_ms()));
         co_await http::async_write(stream, req, net::use_awaitable);
@@ -1457,6 +1486,7 @@ inline net::awaitable<std::variant<RawHttpAnswer, PrivateRestError>> fetch_signe
         parser.body_limit(permit.max_body_bytes());
         boost::system::error_code header_error;
         co_await http::async_read_header(stream, buffer, parser, net::redirect_error(net::use_awaitable, header_error));
+        record_rate_limit_answer(parser, header_error, freeze);
         if (diagnostics) diagnostics->http_status = non_success_header_status(parser, header_error).value_or(0);
         if (header_error) co_return PrivateRestError::Read;
         co_await http::async_read(stream, buffer, parser, net::use_awaitable);
@@ -1603,13 +1633,19 @@ public:
     // could theoretically throw (bad_alloc), which inside a noexcept constructor would call
     // std::terminate(). Taking it by value pushes any such copy to the caller's side of this
     // function's boundary; std::string's move constructor itself never throws.
+    // freeze: the process's one 429/418 state (rest_rate_limit_freeze.hpp). Required, unlike the tracker: a client that did not know of a freeze
+    // would keep sending into a ban, so there is no default, no null and no setter to forget. Every client of a process gets the same object, which
+    // must outlive it. All signed methods refuse while it is frozen (RateLimitFrozen / NotSent, nothing signed, nothing sent, no budget spent), and
+    // each of them freezes it when the exchange answers 429/418. The unsigned ones (sync_clock(), read_server_time(), fetch_exchange_info()) do neither.
     BinancePrivateRestClient(EnvironmentBinding binding,
                               std::unique_ptr<BoundHmacCredentials> creds,
+                              RestRateLimitFreeze& freeze,
                               SpotRateLimitTracker* rate_limiter = nullptr,
                               EndpointWeightTable weight_table = {},
                               PrivateRestConfig default_cfg = {}) noexcept
         : binding_(binding),
           creds_(std::move(creds)),
+          freeze_(freeze),
           rate_limiter_(rate_limiter),
           weight_table_(weight_table),
           default_cfg_(std::move(default_cfg)) {}
@@ -1628,6 +1664,10 @@ public:
             return false;
         }
     }
+
+    // Would a signed request be refused right now because of an earlier 429/418? For a caller that wants to know before it commits to anything
+    // (SubmitPort::sends_frozen()); the signed methods ask again themselves.
+    [[nodiscard]] bool signed_sends_frozen() const noexcept { return freeze_.frozen(); }
 
     // Batch H, H2: read-only view of what every no-cfg overload below forwards to.
     const PrivateRestConfig& default_config() const noexcept { return default_cfg_; }
@@ -1771,6 +1811,7 @@ private:
         if (!creds_) return PrivateRestError::SigningFailed;
         const auto permit = endpoint_permit(ResponseKind::SignedJson);
         if (!permit) return PrivateRestError::InvalidConfig;
+        if (freeze_.frozen()) [[unlikely]] return PrivateRestError::RateLimitFrozen;
 
         const auto clock_token = issue_clock_ready_token(clock_pub_, fetch_clock_pair());
         if (!clock_token) {
@@ -1809,7 +1850,7 @@ private:
         std::variant<std::string, PrivateRestError> outcome = PrivateRestError::None;
         net::co_spawn(
             ioc,
-            detail::fetch_signed_body_coro(*permit, *budget, target,
+            detail::fetch_signed_body_coro(*permit, *budget, freeze_, target,
                                             std::string(key_buf.data(), key_len), cfg, test_seam_),
             [&outcome](std::exception_ptr eptr, std::variant<std::string, PrivateRestError> r) {
                 if (eptr) std::rethrow_exception(eptr);
@@ -1919,7 +1960,8 @@ public:
 
     // R-10: every early return BEFORE the network section below returns QueryResult::not_sent()
     // (QueryOutcome::NotSent), not a bare Inconclusive: nothing was sent, so poll_once() must not
-    // count it toward the UNKNOWN quarantine criterion. From the network section on -- a
+    // count it toward the UNKNOWN quarantine criterion. So does the 429/418 freeze, here and in the
+    // coroutine's check right before the write. From the network section on -- a
     // transport failure, an HTTP error status, an unparseable or non-matching body -- the query
     // WAS sent, and those stay Inconclusive (and counted), exactly as before. An exception caught
     // at the end is ambiguous about whether the request went out, so it also stays Inconclusive:
@@ -1946,6 +1988,7 @@ private:
         if (!creds_) return QueryResult::not_sent();
         const auto permit = endpoint_permit(ResponseKind::SignedJson);
         if (!permit) return QueryResult::not_sent();  // nothing sent (R-10)
+        if (freeze_.frozen()) [[unlikely]] return QueryResult::not_sent();
         if (expected.client_order_id.empty()) return QueryResult::not_sent();
         if (expected.rules_snapshot_at_submit.symbol[0] == '\0') return QueryResult::not_sent();
 
@@ -2011,7 +2054,7 @@ private:
             std::variant<std::string, PrivateRestError> outcome = PrivateRestError::None;
             net::co_spawn(
                 ioc,
-                detail::fetch_signed_body_coro(*permit, *budget, target,
+                detail::fetch_signed_body_coro(*permit, *budget, freeze_, target,
                                                 std::string(key_buf.data(), key_len), cfg,
                                                 test_seam_),
                 [&outcome](std::exception_ptr eptr, std::variant<std::string, PrivateRestError> r) {
@@ -2020,7 +2063,9 @@ private:
                 });
             ioc.run();
 
-            if (std::holds_alternative<PrivateRestError>(outcome)) {
+            if (const auto* error = std::get_if<PrivateRestError>(&outcome)) {
+                // A freeze that arrived while this query was connecting: refused before the write, so still NotSent.
+                if (*error == PrivateRestError::RateLimitFrozen) return QueryResult::not_sent();
                 return {};  // network/HTTP-status/JSON-transport failure -> Inconclusive
             }
 
@@ -2127,6 +2172,7 @@ private:
         const auto permit = endpoint_permit(ResponseKind::SignedJson);
         if (!permit) return not_sent(PrivateRestError::InvalidConfig);
         if (!creds_) return not_sent(PrivateRestError::SigningFailed);
+        if (freeze_.frozen()) [[unlikely]] return not_sent(PrivateRestError::RateLimitFrozen);
 
         bool started = false;
         try {
@@ -2155,7 +2201,7 @@ private:
                 ? detail::CancelWriteCheck{&CancelAuthorization::check_write, authorization} : detail::CancelWriteCheck{};
             net::co_spawn(
                 ioc,
-                detail::fetch_signed_body_coro(*permit, *budget, target, std::string(key_buf.data(), key_len),
+                detail::fetch_signed_body_coro(*permit, *budget, freeze_, target, std::string(key_buf.data(), key_len),
                                                cfg, test_seam_, http::verb::delete_, final_check),
                 [&outcome](std::exception_ptr eptr, std::variant<std::string, PrivateRestError> answer) {
                     if (eptr) std::rethrow_exception(eptr);
@@ -2166,7 +2212,8 @@ private:
 
             if (const auto* error = std::get_if<PrivateRestError>(&outcome)) {
                 if (*error == PrivateRestError::Resolve || *error == PrivateRestError::Connect ||
-                    *error == PrivateRestError::TlsHandshake || *error == PrivateRestError::CancelNotAuthorized) {
+                    *error == PrivateRestError::TlsHandshake || *error == PrivateRestError::CancelNotAuthorized ||
+                    *error == PrivateRestError::RateLimitFrozen) {
                     return not_sent(*error);
                 }
                 return {{}, *error};
@@ -2249,10 +2296,19 @@ private:
             const auto working = query_spot_cancel_order(expected, identity, cfg);
             if (working.outcome != QueryOutcome::Found || working.confirmed_state != working_state ||
                 working.filled_qty_ticks != found->filled_qty_ticks ||
-                working.avg_fill_price_ticks != found->avg_fill_price_ticks) return out;
+                working.avg_fill_price_ticks != found->avg_fill_price_ticks) {
+                if (freeze_.frozen()) out.exchange.error = PrivateRestError::RateLimitFrozen;  // refused, or answered 429/418
+                return out;
+            }
 
             if (authorization && !authorization->permits()) {
                 out.exchange.error = PrivateRestError::CancelNotAuthorized;
+                return out;
+            }
+            // Asked before anything is written: a preparation (or the one resend this open is allowed) must not be spent on a DELETE that
+            // cannot go out. A freeze that arrives after this line is refused by the send itself and closed by the rules below.
+            if (freeze_.frozen()) [[unlikely]] {
+                out.exchange.error = PrivateRestError::RateLimitFrozen;
                 return out;
             }
             out.prepared = resend ? sink.append_cancel_resend(coid, now_ms)
@@ -2321,6 +2377,10 @@ public:
     // orchestrator releases its in-flight slot. The reverse mistake -- an ambiguous answer taken for a Rejected -- is the one that risks a wrong
     // conclusion (a resting order left untracked), so the code is read strictly (leading_error_code) and anything not positively on the list,
     // including -2010 and -1021, stays Ambiguous: a misclassified Rejected only costs one GET /api/v3/order before query_order() resolves it.
+    //
+    // While the 429/418 freeze is on, the answer is NotSent: no byte of this order was written. It is the ONLY failure that says so -- the other
+    // refusals before the write keep their NetworkError. The 429/418 answer to an order that WAS sent stays NetworkError (Ambiguous) as well: the
+    // freeze it starts is about the next request, not evidence about this one.
     // No-cfg overload -- Batch H, H2 (see sync_clock()'s own overload comment above and
     // query_order()'s: submit_order_adapter() below is the intended real caller, and
     // SubmitPort::SubmitFn's fixed C-ABI signature has no PrivateRestConfig parameter
@@ -2346,6 +2406,7 @@ public:
         if (!creds_) return {SubmitOutcome::NetworkError, 0, -1};
         const auto permit = endpoint_permit(ResponseKind::SignedJson);
         if (!permit) return {SubmitOutcome::NetworkError, 0, -1};  // provably pre-send
+        if (freeze_.frozen()) [[unlikely]] return {SubmitOutcome::NotSent, 0, -1};
         if (client_order_id.empty()) return {SubmitOutcome::NetworkError, 0, -1};
         if (rules_snapshot.symbol[0] == '\0') return {SubmitOutcome::NetworkError, 0, -1};
         if (price_ticks <= 0 || qty_ticks <= 0) return {SubmitOutcome::NetworkError, 0, -1};
@@ -2406,7 +2467,7 @@ public:
             HttpFailureCapture failure;
             net::co_spawn(
                 ioc,
-                detail::fetch_signed_body_coro(*permit, RateLimitPermit::reserved_by_caller(), target,
+                detail::fetch_signed_body_coro(*permit, RateLimitPermit::reserved_by_caller(), freeze_, target,
                                                 std::string(key_buf.data(), key_len), cfg,
                                                 test_seam_, http::verb::post, {}, &failure),
                 [&outcome](std::exception_ptr eptr, std::variant<std::string, PrivateRestError> r) {
@@ -2415,7 +2476,10 @@ public:
                 });
             ioc.run();
 
-            if (std::holds_alternative<PrivateRestError>(outcome)) {
+            if (const auto* error = std::get_if<PrivateRestError>(&outcome)) {
+                // The freeze arrived while this order was connecting; the coroutine refused it right before the write. Any other failure keeps
+                // the meaning it had: the order may exist.
+                if (*error == PrivateRestError::RateLimitFrozen) return {SubmitOutcome::NotSent, 0, -1};
                 if (failure.http_status != 0) {
                     // Display only; the return value below is what it always was.
                     last_submit_error_.http_status = failure.http_status;
@@ -2557,6 +2621,7 @@ private:
         if (!creds_) return PrivateRestError::SigningFailed;
         const auto permit = endpoint_permit(kind);
         if (!permit) return PrivateRestError::InvalidConfig;
+        if (freeze_.frozen()) [[unlikely]] return PrivateRestError::RateLimitFrozen;
         try {
             const auto clock_token = issue_clock_ready_token(clock_pub_, fetch_clock_pair());
             if (!clock_token) return PrivateRestError::ClockNotFresh;
@@ -2594,7 +2659,7 @@ private:
             std::variant<RawHttpAnswer, PrivateRestError> outcome = PrivateRestError::None;
             net::co_spawn(
                 ioc,
-                detail::fetch_signed_raw_coro(*permit, *budget, std::move(target), std::string(key_buf.data(), key_len),
+                detail::fetch_signed_raw_coro(*permit, *budget, freeze_, std::move(target), std::string(key_buf.data(), key_len),
                                               default_cfg_, test_seam_, diagnostics),
                 [&outcome](std::exception_ptr eptr, std::variant<RawHttpAnswer, PrivateRestError> r) {
                     if (eptr) std::rethrow_exception(eptr);
@@ -2618,6 +2683,7 @@ private:
     EnvironmentBinding binding_;
     std::unique_ptr<BoundHmacCredentials> creds_;
     ClockOffsetPublisher clock_pub_;
+    RestRateLimitFreeze& freeze_;
     SpotRateLimitTracker* rate_limiter_{nullptr};
     EndpointWeightTable weight_table_{};
     PrivateRestConfig default_cfg_{};

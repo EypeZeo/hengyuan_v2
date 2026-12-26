@@ -29,6 +29,7 @@
 #include <cstdio>
 #include <fstream>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -48,6 +49,7 @@ using hy::EnvironmentBinding;
 using hy::PrivateRestConfig;
 using hy::PrivateRestError;
 using hy::RawHttpAnswer;
+using hy::RestRateLimitFreeze;
 using hy::test_helpers::BoundTestCredentials;
 using hy::test_helpers::TlsRoutingAcceptor;
 using Reply = TlsRoutingAcceptor::Reply;
@@ -111,6 +113,7 @@ class RawReadTest : public ::testing::Test {
 protected:
     std::string env_path_;
     std::unique_ptr<TlsRoutingAcceptor> server_;
+    std::optional<RestRateLimitFreeze> freeze_;  // a new one per wire(): each wiring stands for a process of its own
     std::unique_ptr<BinancePrivateRestClient> client_;
     hy::SpotRateLimitTracker tracker_;
     PrivateRestConfig cfg_;
@@ -166,7 +169,7 @@ protected:
             EXPECT_TRUE(tracker_.configure(reconciliation_lane * 10, 0, 100'000, 0, 100'000, 0));
             tracker = &tracker_;
         }
-        client_ = std::make_unique<BinancePrivateRestClient>(binding, with_credentials ? make_creds() : nullptr, tracker, hy::EndpointWeightTable{}, cfg_);
+        client_ = std::make_unique<BinancePrivateRestClient>(binding, with_credentials ? make_creds() : nullptr, freeze_.emplace(), tracker, hy::EndpointWeightTable{}, cfg_);
         BinancePrivateRestClientTestHooks::use_loopback(*client_, fixture_path((trust_file_.empty() ? cert_file_ : trust_file_).c_str()));
         if (fresh_clock) BinancePrivateRestClientTestHooks::publish_fresh_clock(*client_);
     }
@@ -436,7 +439,7 @@ TEST_F(RawReadTest, EachReadIsChargedItsWeightOnTheReconciliationLane) {
 TEST_F(RawReadTest, EachReadAlsoCountsAsOneRawRequest) {
     EXPECT_TRUE(tracker_.configure(100'000, 0, 0, 0, 100'000, 0));  // weight ample, raw requests none
     wire(always(Reply::answer(200, "{}")));
-    client_ = std::make_unique<BinancePrivateRestClient>(EnvironmentBinding::testnet(), make_creds(), &tracker_, hy::EndpointWeightTable{}, cfg_);
+    client_ = std::make_unique<BinancePrivateRestClient>(EnvironmentBinding::testnet(), make_creds(), freeze_.emplace(), &tracker_, hy::EndpointWeightTable{}, cfg_);
     BinancePrivateRestClientTestHooks::use_loopback(*client_, fixture_path("test_leaf_cert_testnet_host.pem"));
     BinancePrivateRestClientTestHooks::publish_fresh_clock(*client_);
     for (const NamedRead& read : reads()) {
@@ -565,7 +568,7 @@ TEST_F(RawReadTest, NothingListeningIsAConnectFailureAndNotAnAnswer) {
     wire(always(Reply::answer(200, "{}")));
     cfg_.port = "1";  // nothing listens there
     cfg_.connect_timeout_ms = 1500;
-    client_ = std::make_unique<BinancePrivateRestClient>(EnvironmentBinding::testnet(), make_creds(), nullptr, hy::EndpointWeightTable{}, cfg_);
+    client_ = std::make_unique<BinancePrivateRestClient>(EnvironmentBinding::testnet(), make_creds(), freeze_.emplace(), nullptr, hy::EndpointWeightTable{}, cfg_);
     BinancePrivateRestClientTestHooks::use_loopback(*client_, fixture_path("test_leaf_cert_testnet_host.pem"));
     BinancePrivateRestClientTestHooks::publish_fresh_clock(*client_);
     RawHttpAnswer out = sentinel();
@@ -609,7 +612,7 @@ TEST_F(RawReadTest, ACertificateForAnotherHostIsRefusedEvenIfTheClientTrustsItsI
 TEST_F(RawReadTest, ACertificateThatIsNotTrustedIsRefused) {
     wire(always(Reply::answer(200, "{}")));
     // the same exchange, a client that trusts nothing extra
-    client_ = std::make_unique<BinancePrivateRestClient>(EnvironmentBinding::testnet(), make_creds(), nullptr, hy::EndpointWeightTable{}, cfg_);
+    client_ = std::make_unique<BinancePrivateRestClient>(EnvironmentBinding::testnet(), make_creds(), freeze_.emplace(), nullptr, hy::EndpointWeightTable{}, cfg_);
     BinancePrivateRestClientTestHooks::use_loopback(*client_);
     BinancePrivateRestClientTestHooks::publish_fresh_clock(*client_);
     RawHttpAnswer out = sentinel();

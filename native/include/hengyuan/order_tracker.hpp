@@ -108,9 +108,10 @@ struct QueryResult {
     // L4 §6.3/§7.3: NEW fields, appended LAST -- existing 5-positional-arg
     // aggregate inits (test_order_tracker.cpp, test_reconcile_concurrency.cpp)
     // depend on trailing-only placement to keep compiling. binance_private_rest.hpp's
-    // query_order() never populates these this batch (no parse_retry_after() yet,
-    // §7.3 is a separate, not-yet-built rate-limiter batch) -- ABI reserved now so
-    // that batch won't need a second breaking change to this struct.
+    // query_order() does not populate these: it reads Retry-After itself and keeps
+    // the wait in RestRateLimitFreeze (rest_rate_limit_freeze.hpp), so while the
+    // freeze is on every query is NotSent and poll_once() needs no deadline of its
+    // own. ABI reserved for the UTC deadline of §7.3.1's durable freeze.
     bool retry_after_present{false};
     std::int64_t retry_after_deadline_ms{0};
 

@@ -158,7 +158,7 @@ python tools/spec_xref_check.py is_exchange_final AuditAppendResult
     块的开头，**不是**挪到整个函数最前面（spec 自己的 §3 把它排在 Audit 之前）——把它挪到最前面等于
     要连带重排 Audit/KillSwitch/DryRun/Signer/Depth 这几个既有 gate 的顺序，是单独一件更大的事。
     `SubmitOutcome::RateLimited`、`PartialFill`/`Filled` 的 fill-data 路由、L4 的限流冻结接线，全部
-    留待后续。
+    留待后续（冻结的进程内部分后来已接上，见“崩溃恢复 / Freeze 子系统”）。
   - **一个真实的 GCC-only 发现**：`live_submit_evidence_harness.cpp` 里有第二个 `switch
     (OrchestratorGate)`（`gate_name()` 辅助函数），MSVC `/W4` 没有对新增枚举值缺失 case 报警，GCC
     `-Wswitch` 报了——本仓库"两边工具链都要跑"这条规则又抓到一次真实分歧。
@@ -291,7 +291,7 @@ python tools/spec_xref_check.py is_exchange_final AuditAppendResult
   - **uid 是交易所报告的，不是配置的。** `parse_account_response()` 多一个返回 `uid` 的重载：`uid` 字段必需、必须是正整数（0 是 “没有账户”，负数、小数、字符串、超出 `uint64` 的都拒绝），
     快照与 uid **都**只在整份应答被接受时才赋值（任何失败路径上两个输出都不动）；不要 uid 的旧重载不看这个字段。`BinancePrivateRestClient::fetch_account(out, uid[, cfg])` 与旧重载共用一个实现体
     （同一个请求、同一道入口守卫、同一份预算），只在是否要求 uid 上不同。`store_binding_writer.hpp` 的头注释早就要求 “接线时传交易所对交易密钥报告的 UID”；这是那个值的来源。
-  - **`account_fetch_outcome_of()`：每个 `PrivateRestError` 一个回答。** “请求没有离开进程”的（`InvalidConfig`、`ClockNotFresh`、`SigningFailed`、`ClockSkewTooLarge`、`RateLimitExhausted`）⇒ `NotSent`；
+  - **`account_fetch_outcome_of()`：每个 `PrivateRestError` 一个回答。** “请求没有离开进程”的（`InvalidConfig`、`ClockNotFresh`、`SigningFailed`、`ClockSkewTooLarge`、`RateLimitExhausted`、`RateLimitFrozen`）⇒ `NotSent`；
     “试过网络或应答不可用”的（解析、连接、TLS、写读、HTTP 状态、JSON、格式、容量）⇒ `Failed`；`None` ⇒ `Fetched`；没人定义的值 ⇒ `Failed`，永远不是成功。逐枚举写全（`-Wswitch`
     让新枚举不会悄悄落进 `Failed`）。适配器只在整体成功时才给调用方的快照赋值（不管客户端对自己拿到的缓冲区做了什么），异常不出这个 `noexcept` 端口（算 `Failed`，单独计数），
     计数器与 `last_error` 说明发生了什么。刷新器对 `NotSent` 与 `Failed` 一视同仁（按重试间隔再试），区别只在计数器里。
@@ -1192,6 +1192,22 @@ POSIX flock/Windows 无共享 CreateFileA、每次 append 同步 fsync、本地 
 `spec_enum_diff.py`/`spec_xref_check.py` 均**零改动**——本轮零新增枚举。
 
 ### 崩溃恢复 / Freeze 子系统
+
+**[已实现：进程内部分]** `rest_rate_limit_freeze.hpp` 的 `parse_retry_after()`（L4 §7.3 的取值表）与
+`RestRateLimitFreeze`（一个进程所有私有 REST 客户端共用的 429/418 冻结状态）。不变量：
+- **只能延长**：状态是一个 `steady_clock` 截止时刻，写入取最大值；418 缺头或头不合法、以及无法表示的等待值
+  都是“直到进程退出”，进程内没有解除手段。
+- **冻结期间没有任何签名请求离开进程**，撤单也不例外。检查是写出之前的最后一步，中间没有挂起点，所以
+  `PrivateRestError::RateLimitFrozen` 等于“这次请求没有写出任何字节”。检查之后才由其他线程记下的冻结拦不住
+  这一次请求，它按交易所的真实回答分类。
+- **被冻结拒绝的下单不得记为 `Ambiguous`**：已知冻结时在 Gate 8 拒绝，不写任何帧；最终检查时拒绝写
+  `never_sent::Reason::SendsFrozen`；claim 之后由端口拒绝写 `SendsFrozenAfterClaim`。已经发出、收到 429/418
+  的订单仍是 `Ambiguous`。查询记为 `QueryOutcome::NotSent`（不计次数）；重发的撤单仍不得写
+  `OrderCancelNotSent`。
+- **忘不掉**：客户端构造函数与两个签名协程都以无默认值的引用接收冻结对象，漏传不能编译；生产代码中创建冻结对象的
+  位置由 `test_rest_freeze_guard` 固定。
+- **未实现**：冻结只在内存里，重启即丢失，直到耐久 `RateLimitFreeze` 帧（§7.3.1）接入；`FreezeProbeCredit`、操作员
+  解除、公开接口（`/time`、`exchangeInfo`）的冻结同样没有。
 
 - `FreezeProbeCredit` — 8 次总尝试上限，durable-persisted attempt count（跨崩溃循环不重置），
   exponential backoff 上限 5 分钟；持久化写入必须走 L4-owned 的

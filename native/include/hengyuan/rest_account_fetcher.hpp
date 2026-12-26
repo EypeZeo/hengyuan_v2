@@ -6,8 +6,8 @@
 // production side of that pointer: a thin adapter that asks the REST client for GET /api/v3/account, never lets an exception out (the port is noexcept),
 // and tells the refresher in three words what happened --
 //   Fetched   the exchange answered and the snapshot is complete (fetch_account() builds it whole or not at all);
-//   NotSent   the request never left the process: the entry guards, the clock gate, the local rate-limit budget or the signing refused it. Nothing was resolved,
-//             connected or paid for on the wire;
+//   NotSent   the request never left the process: the entry guards, the clock gate, the local rate-limit budget, the 429/418 freeze or the signing refused
+//             it. No request was written;
 //   Failed    the network was tried (or an answer came back that cannot be used): connect/TLS/read errors, an HTTP status other than 200, malformed JSON, an
 //             account with more assets than the snapshot holds, an exception.
 // The refresher treats NotSent and Failed alike (retry at the retry interval); the split is for the counters and for whoever reads them.
@@ -47,6 +47,7 @@ namespace hy {
         case PrivateRestError::ClockSkewTooLarge:
         case PrivateRestError::RateLimitExhausted:
         case PrivateRestError::CancelNotAuthorized:
+        case PrivateRestError::RateLimitFrozen:
             return AccountFetchOutcome::NotSent;
         // the network was tried, or the answer cannot be used
         case PrivateRestError::Resolve:

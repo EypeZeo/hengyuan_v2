@@ -49,7 +49,7 @@
 2. **对每一次撤销 R 与每个订单 o：要么 o 的 claim 线性化在 R 之前（o 可能已在途，撤销者必须按“可能已发出”处理，不得承诺撤回字节），要么 o 被拒绝。**“检查撤销”与“claim”必须是同一个线性化点；先查一遍再 claim 不构成证明（`5.9.2` 的“七次独立 load 后普通 call”）。
 3. S5 的同步实现由同一热线程持有订单、槽位与限流器。跨线程撤销与发送 claim 共同修改 `SubmitAuthority` 的一个原子 epoch：`claim(expected)` 通过 CAS 消费签发时的 epoch，`revoke()` 递增同一个值。撤销先发生时，原 claim 失败；claim 先发生时，订单进入可能已经发送的处理范围。计数达到上限后拒绝新授权。模型中的每订单决定状态由该 CAS 结果和编排器的单一分支表示。
 4. 授权同时绑定签发者、订阅代次、屏障 epoch 和熔断 revision；最终检查绑定原在途句柄的槽位代次与订单号。释放操作验证原句柄，迟到的结果不能释放复用后的槽位。当前授权由热线程直接消费；异步发送者须在实际消费线程重新实现相同的一次性判定与句柄校验。
-5. 取到 `Rejecting` 之后，同一个 COID **不得**再发送；取到 `SendClaimed` 之后，**不得**写 NotSent。
+5. 取到 `Rejecting` 之后，同一个 COID **不得**再发送；取到 `SendClaimed` 之后，**不得**写 NotSent，唯一的例外是 4.7 的限频冻结。
 
 ### 4.2.1 S5 的最终检查
 
@@ -94,6 +94,7 @@ WebSocket 会话在停止请求、连接错误、`serverShutdown` 或 `eventStre
 ### 4.7 不在本设计内
 
 - 跨越之后的 NotSent（“端口证明在第一个字节之前失败”）。claim 之后的失败一律沿用现有的 `Ambiguous` 路径；以后若要，端口必须返回一个定义极窄的 `NeverWritten` 结论，另开设计。
+  - **唯一已实现的例外（限频冻结，L4 §7.3）**：`SubmitOutcome::NotSent` 只表示“429/418 冻结在 claim 之后到达，端口在写出第一个字节之前拒绝了本单”。检查与写出在同一线程、中间没有挂起点，编排器在同一次调用里写 class B 闭合帧（`Reason::SendsFrozenAfterClaim`）；闭合帧未确认时订单保持 `Submitting` 并继续占用槽位。解析、连接、TLS、签名等其他写前失败仍走 `Ambiguous`。谁能返回它由 `test_never_sent_guard` 固定。`formal/notsent_closure.tla` 已为这条路径建模（动作 `PortRefuse`，2026-12-26）：设计配置下全部性质仍成立，新增性质 `PortRefusalKeepsOrder`（闭合帧持久之前订单不释放；崩溃后没有闭合帧则恢复为 `Ambiguous`）；第九个开关 `PortRefusalOnlyBeforeWrite` 关掉（端口在字节发出之后也能回答 NotSent）必败于 `NotSentImpliesNeverCrossed`。模型不证明冻结能拦住请求，也不覆盖 claim 之后的其他失败。
 - 撤单、看门狗（1A.7 / 1A.8）、主机围栏（6.7）、日志层 / anchor / 目录同步的分层 ACK（F.6，PERF-01）。
 
 ## 5. 格式与版本
@@ -134,7 +135,7 @@ CTest `S7ProcessRecovery` 使用两个隔离的合成存储。一组子进程在
 
 **检查的性质**（设计配置必须全部成立）：`NoDoubleSend`、`SendImpliesDurablePrepared`、`NotSentImpliesNeverCrossed`（持久 NotSent ⇒ 从未发送）、`ClosedNotSentIsTrue` 与 `ClosedNotSentIsDurable`（内存里的 NotSent 为真且有持久帧，含恢复产生的）、`ReleaseNeedsProof`、`NoClaimUnderRevoke`、`SendRequiresClaim`（只有 claim 才能跨越）、`ClaimRejectExclusive`（决定互斥）、`ReplayLegal`、`TerminalIsStable`、`FencedWriterMakesNoNewWrites`，外加三个模型自检不变量与活性 `EventualSettlement`。
 
-**八个开关**（`TRUE` = 设计；每个关掉都必须失败，这是模型不至于空转的保证）：
+**九个开关**（`TRUE` = 设计；每个关掉都必须失败，这是模型不至于空转的保证）：
 
 | 开关 | 关掉意味着 | 必败配置报告 |
 | :-- | :-- | :-- |
@@ -146,12 +147,13 @@ CTest `S7ProcessRecovery` 使用两个隔离的合成存储。一组子进程在
 | `SingleAttemptCoid` | 被 NotSent 关闭的 COID 回到 `Intent` 并再次发送 | `NotSentImpliesNeverCrossed` |
 | `RecoveryNeverClosesPrepared` | 恢复把“`Prepared` 之后没有任何帧”读成 NotSent | `ClosedNotSentIsTrue` |
 | `RecoveryWaitsForWriter` | 继任者不等前任的最后一次写入就扫描（假设 A1） | `ReplayLegal`（`notsent_closure_no_lock_safety.cfg` 证明此时其余性质仍成立） |
+| `PortRefusalOnlyBeforeWrite` | 端口在字节已写出后仍返回“未发出”（4.7 的限频冻结例外） | `NotSentImpliesNeverCrossed` |
 
 **两个环境假设各有一对配置**：`RecoveryWaitsForWriter`（A1）——`notsent_closure_no_lock_bug.cfg` 必败于 `ReplayLegal`，`notsent_closure_no_lock_safety.cfg` 证明其余性质仍成立；`ReconcileConcludesAbsent`（A6，今天为假）——`notsent_closure_no_absent_safety.cfg` 证明安全性质仍成立，`notsent_closure_no_absent_liveness.cfg` 必败于活性 `EventualSettlement`。
 
-另有三个可达性探针（必败）：`NotSentNeverDurable`、`LateNotSentNeverLands`（NotSent 在调用方被告知失败或崩溃**之后**落盘）、`SentWhileRevokedNeverHappens`（先 claim 后撤销：订单在途，设计只承诺“先到的撤销会赢”，不承诺撤回）。结果表与运行方法见 `formal/README.md`。
+另有五个可达性探针（必败，后两个为端口拒绝：被持久闭合、闭合帧丢失后按 `Ambiguous` 恢复）：`NotSentNeverDurable`、`LateNotSentNeverLands`（NotSent 在调用方被告知失败或崩溃**之后**落盘）、`SentWhileRevokedNeverHappens`（先 claim 后撤销：订单在途，设计只承诺“先到的撤销会赢”，不承诺撤回）。结果表与运行方法见 `formal/README.md`。
 
-**不在模型里的东西**（不是遗漏，各有归属）：帧布局与版本规则（§5，实现时用测试验证）；日志 / anchor / 目录分层（一个 `landed` 布尔，与旧模型一致；F.5 的 `Acked ⇒ LogCovers ∧ AnchorCovers` 与 F.6 属 PERF-01）；多节点与主机围栏（F.5 的 `count(CanSubmit) ≤ 1`，任务 6.7）；异步写入器的请求号与槽位代次（§4.5，PERF-01）；`Intent` 帧与孤儿计数（SAFE-07）；时间与截止；一个撤销闩锁代表所有拒绝原因。
+**不在模型里的东西**（不是遗漏，各有归属）：帧布局与版本规则（§5，实现时用测试验证）；日志 / anchor / 目录分层（一个 `landed` 布尔，与旧模型一致；F.5 的 `Acked ⇒ LogCovers ∧ AnchorCovers` 与 F.6 属 PERF-01）；多节点与主机围栏（F.5 的 `count(CanSubmit) ≤ 1`，任务 6.7）；异步写入器的请求号与槽位代次（§4.5，PERF-01）；`Intent` 帧与孤儿计数（SAFE-07）；时间与截止；一个撤销闩锁代表所有 claim 之前的拒绝原因（claim 之后只有限频冻结这一种，单独建模）。
 
 **模型不证明实现。**它证明的是：这套协议的**每个设计决定**都是承重的（关掉就出反例），而设计本身在它的状态空间里成立。代码是否照此实现，由后续切片的测试、TSan 与变异检查证明。
 

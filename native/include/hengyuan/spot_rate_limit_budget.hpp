@@ -24,7 +24,7 @@
 // file models exactly one interval per dimension -- Binance's real ORDERS limit has
 // BOTH a 10s and a 1-day window; only the 10s one is tracked here, a named residual
 // risk), EndpointWeightConfig operator-reload, and bootstrap/FreezeProbeCredit/
-// TimeResyncCredit/Retry-After handling. (The private REST client's own calls -- clock
+// TimeResyncCredit handling; Retry-After (HTTP 429/418) is rest_rate_limit_freeze.hpp's. (The private REST client's own calls -- clock
 // sync, account, exchangeInfo, order query -- are counted on the
 // Reconciliation lane since SAFE-01 slice 4, through the RateLimitPermit below; with no
 // TimeResyncCredit lane yet, the clock sync shares that lane.)
@@ -55,6 +55,11 @@
 #include <type_traits>
 
 namespace hy {
+
+// The windows of the two IP-scoped buckets, in seconds. configure() below uses them, and so does the wait after a 429 that does not name one
+// (rest_rate_limit_freeze.hpp: the longest of the two, plus a pad), so the two cannot drift apart.
+inline constexpr std::uint32_t kRequestWeightWindowSeconds = 60;
+inline constexpr std::uint32_t kRawRequestsWindowSeconds = 300;
 
 // --- Endpoint enum: numeric values pinned to match L4 spec §7.4's PrivateRestEndpoint
 // (docs/BINANCE_PRIVATE_REST_L4_SPEC.md:2313) exactly, checked build-time by
@@ -306,8 +311,8 @@ public:
                    std::uint32_t raw_limit, std::uint32_t raw_safety_margin,
                    std::uint32_t orders_limit, std::uint32_t orders_safety_margin,
                    RateLimitBudgetSplit split = RateLimitBudgetSplit::default_split(),
-                   TimePoint now = Clock::now(), std::uint32_t weight_window_s = 60,
-                   std::uint32_t raw_window_s = 300, std::uint32_t orders_window_s = 10) noexcept {
+                   TimePoint now = Clock::now(), std::uint32_t weight_window_s = kRequestWeightWindowSeconds,
+                   std::uint32_t raw_window_s = kRawRequestsWindowSeconds, std::uint32_t orders_window_s = 10) noexcept {
         if (configuration_ == std::numeric_limits<std::uint64_t>::max()) return false;
         ++configuration_;
         const bool ok_w = weight_.reset(weight_limit, weight_safety_margin, split, now, weight_window_s);

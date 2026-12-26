@@ -99,6 +99,25 @@ FunctionText function_text(const std::string& code, std::string_view head) {
     return {};
 }
 
+// The same for a function whose parameters have default arguments: the first brace after `head` may be a `= {}`, so the parameter list is skipped first.
+FunctionText function_text_after_parameters(const std::string& code, std::string_view head) {
+    const std::size_t at = code.find(head);
+    if (at == std::string::npos) return {};
+    std::size_t depth = 0;
+    for (std::size_t i = code.find('(', at); i < code.size(); ++i) {
+        if (code[i] == '(') {
+            ++depth;
+        } else if (code[i] == ')' && --depth == 0) {
+            const std::string tail = code.substr(i);  // from the closing parenthesis on, so that the first brace is the body's
+            const FunctionText fn = function_text(tail, ")");
+            if (fn.body.empty()) return {};
+            const std::string_view all(code);
+            return {all.substr(at, i + 1 - at), all.substr(i + fn.signature.size(), fn.body.size())};
+        }
+    }
+    return {};
+}
+
 struct SourceFile {
     std::string rel;   // relative to native/, forward slashes
     std::string code;  // code_only() of the file
@@ -373,6 +392,58 @@ TEST(RestFreezeGuardClockToken, EveryTimestampASignedRequestIsSignedWithWasIssue
     ASSERT_NE(f, nullptr);
     EXPECT_EQ(count_of(f->code, "build_signed_query("), 5u);
     EXPECT_EQ(count_of(f->code, "issue_clock_ready_token("), 5u);
+}
+
+// --- FI-012 / FI-013: HTTP 429/418 stops every signed request ----------------------------------------------------
+
+TEST(RestFreezeGuardRateLimitFreeze, EverySignedCoroutineAsksTheFreezeLastBeforeTheWriteAndTellsItRightAfterTheHeaders) {
+    const SourceFile* f = find_source("include/hengyuan/binance_private_rest.hpp");
+    ASSERT_NE(f, nullptr);
+    // A signed request is one that carries an API key. Two coroutines take one; a third has to be added here with its two freeze lines.
+    EXPECT_EQ(count_of(f->code, "std::string api_key,"), 2u);
+    for (const char* head : {"fetch_signed_body_coro(", "fetch_signed_raw_coro("}) {
+        const FunctionText fn = function_text_after_parameters(f->code, head);
+        ASSERT_FALSE(fn.body.empty()) << head << " was renamed or its braces no longer balance";
+        EXPECT_EQ(count_of(std::string(fn.signature), "RestRateLimitFreeze& freeze"), 1u) << head;
+        const std::string body(fn.body);
+        constexpr std::string_view kCheck = "if (freeze.frozen()) [[unlikely]] co_return PrivateRestError::RateLimitFrozen;";
+        const std::size_t check = body.find(kCheck);
+        const std::size_t write = body.find("co_await http::async_write(");
+        ASSERT_NE(check, std::string::npos) << head;
+        ASSERT_NE(write, std::string::npos) << head;
+        ASSERT_LT(check, write) << head;
+        EXPECT_EQ(count_of(body, "async_write("), 1u) << head;
+        const std::string between = body.substr(check + kCheck.size(), write - check - kCheck.size());
+        EXPECT_EQ(count_of(between, "co_await"), 0u) << head << ": a suspension point between the check and the write lets a freeze slip in";
+
+        const std::size_t headers = body.find("co_await http::async_read_header(");
+        const std::size_t record = body.find("record_rate_limit_answer(parser, header_error, freeze);");
+        const std::size_t rest = body.find("co_await http::async_read(");
+        ASSERT_NE(headers, std::string::npos) << head;
+        ASSERT_NE(record, std::string::npos) << head;
+        ASSERT_NE(rest, std::string::npos) << head;
+        EXPECT_LT(headers, record) << head;
+        EXPECT_LT(record, rest) << head << ": an answer whose body never arrives must count";
+        EXPECT_EQ(count_of(body.substr(headers + 8, record - headers - 8), "co_"), 0u) << head << ": no way out before the answer is recorded";
+    }
+}
+
+TEST(RestFreezeGuardRateLimitFreeze, EachProcessCreatesExactlyOneFreeze) {
+    // Exchange limits are per IP: two freezes in one process means a client that keeps sending into the other one's ban. An object (as opposed to a
+    // reference to the shared one) is the type's name followed by something other than & or ::.
+    constexpr std::string_view kType = "RestRateLimitFreeze";
+    constexpr std::string_view kOwner = "include/hengyuan/rest_rate_limit_freeze.hpp";
+    for (const SourceFile& f : production_sources()) {
+        if (f.rel == kOwner) continue;
+        std::size_t objects = 0;
+        for (std::size_t at = f.code.find(kType); at != std::string::npos; at = f.code.find(kType, at + 1)) {
+            const std::size_t next = f.code.find_first_not_of(" \t\r\n", at + kType.size());
+            if (next == std::string::npos || (f.code[next] != '&' && f.code[next] != ':')) ++objects;
+        }
+        const bool owns_one = f.rel == "src/live_submit_preflight_harness.cpp" ||                  // the harness's one client
+                              f.rel == "include/hengyuan/operator_resolution_real_exchange.hpp";  // the operator tool's one client
+        EXPECT_EQ(objects, owns_one ? 1u : 0u) << f.rel << ": a client takes the process's freeze, it does not bring one";
+    }
 }
 
 // --- D5 R3b-1: the raw GET of the offline operator tool stays a GET, and stays behind one door ---------------

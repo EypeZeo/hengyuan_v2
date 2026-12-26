@@ -360,6 +360,7 @@ private:
             case PrivateRestError::ClockSkewTooLarge: return "ClockSkewTooLarge: exchange and local clocks differ too much";
             case PrivateRestError::RateLimitExhausted: return "local rate limit reached";
             case PrivateRestError::CancelNotAuthorized: return "cancel authority unavailable";
+            case PrivateRestError::RateLimitFrozen: return "not sent: an earlier HTTP 429/418 has not run out";
             case PrivateRestError::InvalidConfig: return "invalid REST configuration";
             case PrivateRestError::ClockNotFresh: return "signing clock is not fresh";
             case PrivateRestError::SigningFailed: return "request signing failed";

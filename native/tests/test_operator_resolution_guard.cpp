@@ -942,10 +942,11 @@ TEST(OperatorResolutionGuard, ReadOnlyBindingsAreLimitedToTheResolverAndResetMod
     ASSERT_NE(bound, std::string::npos);
     ASSERT_NE(wiped, std::string::npos);
     EXPECT_LT(bound, wiped) << "the loader is wiped once the credentials hold their own copies";
-    EXPECT_NE(squeeze(open_body).find("std::make_unique<BinancePrivateRestClient>(*binding, std::move(credentials), &tracker_, "
+    EXPECT_NE(squeeze(open_body).find("std::make_unique<BinancePrivateRestClient>(*binding, std::move(credentials), freeze_, &tracker_, "
                                       "EndpointWeightTable{}, client_config_);"),
               std::string::npos)
-        << "the client is built from the binding of the chosen environment, charges the tracker and takes the configuration it was given";
+        << "the client is built from the binding of the chosen environment, obeys the 429/418 freeze of this run, charges the tracker and takes the "
+           "configuration it was given";
     EXPECT_EQ(count_identifier(open_body, "TrustStoreCheck"), 1u);
 }
 
