@@ -80,7 +80,9 @@ jobs:
 
       - name: Build
         working-directory: native
-        run: cmake --build build-asan -j$(nproc)
+        # -j3, not -j$(nproc): an instrumented translation unit can need about 3 GB. Runs have
+        # lost the hosted runner during this step; memory pressure is the suspected cause.
+        run: cmake --build build-asan -j3
 
       - name: Test
         working-directory: native/build-asan
