@@ -1310,6 +1310,13 @@ if(HY_BUILD_TESTS)
     hengyuan_set_warnings(test_spot_rate_limit_budget)
     gtest_discover_tests(test_spot_rate_limit_budget)
 
+    # FI-012 / FI-013: parse_retry_after() and the 429/418 freeze the private REST clients of a process share (L4 7.3), without a network. Labelled
+    # concurrency: the freeze is one lock-free word written and read by different threads. Its use by the client is test_rest_rate_limit_freeze_wire below.
+    add_executable(test_rest_rate_limit_freeze tests/test_rest_rate_limit_freeze.cpp)
+    target_link_libraries(test_rest_rate_limit_freeze PRIVATE hengyuan_core GTest::gtest_main Threads::Threads)
+    hengyuan_set_warnings(test_rest_rate_limit_freeze)
+    gtest_discover_tests(test_rest_rate_limit_freeze PROPERTIES LABELS concurrency)
+
     # TODO 1A.3 follow-up: minimal net-quantity PositionTruth
     add_executable(test_position_truth tests/test_position_truth.cpp)
     target_link_libraries(test_position_truth PRIVATE hengyuan_core GTest::gtest_main)
@@ -2058,6 +2065,21 @@ if(HY_BUILD_TESTS)
         hengyuan_set_warnings(test_binance_submit_adapter)
         hengyuan_allow_third_party_tsan_fences(test_binance_submit_adapter)
         gtest_discover_tests(test_binance_submit_adapter)
+
+        # FI-012 / FI-013: HTTP 429/418 over a local TLS exchange -- every signed call of the private client, the reconcile loop and the order submit path
+        # must put nothing more on the wire until the wait is over (L4 7.3).
+        add_executable(test_rest_rate_limit_freeze_wire tests/test_rest_rate_limit_freeze_wire.cpp)
+        target_link_libraries(test_rest_rate_limit_freeze_wire PRIVATE
+            hengyuan_dataplane Boost::system OpenSSL::SSL OpenSSL::Crypto ${HY_OPENSSL_WIN32_LIBS}
+            Threads::Threads GTest::gtest_main)
+        target_include_directories(test_rest_rate_limit_freeze_wire SYSTEM PRIVATE
+            ${Boost_INCLUDE_DIRS} ${OPENSSL_INCLUDE_DIR})
+        target_include_directories(test_rest_rate_limit_freeze_wire PRIVATE tests)
+        target_compile_definitions(test_rest_rate_limit_freeze_wire PRIVATE
+            HY_TEST_FIXTURE_DIR="${HY_TEST_FIXTURE_DIR}")
+        hengyuan_set_warnings(test_rest_rate_limit_freeze_wire)
+        hengyuan_allow_third_party_tsan_fences(test_rest_rate_limit_freeze_wire)
+        gtest_discover_tests(test_rest_rate_limit_freeze_wire)
 
     endif()
 

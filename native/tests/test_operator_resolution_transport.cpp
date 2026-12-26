@@ -331,6 +331,7 @@ class TransportFixture : public ::testing::Test {
 protected:
     std::string env_path_;
     std::unique_ptr<TlsRoutingAcceptor> server_;
+    std::optional<RestRateLimitFreeze> freeze_;  // a new one per wire(): each wiring stands for a run of its own
     std::unique_ptr<BinancePrivateRestClient> client_;
     hy::SpotRateLimitTracker tracker_;
     PrivateRestConfig cfg_;
@@ -381,7 +382,7 @@ protected:
             EXPECT_TRUE(tracker_.configure(reconciliation_lane * 10, 0, 100'000, 0, 100'000, 0));
             tracker = &tracker_;
         }
-        client_ = std::make_unique<BinancePrivateRestClient>(EnvironmentBinding::testnet(), with_credentials ? make_creds() : nullptr, tracker,
+        client_ = std::make_unique<BinancePrivateRestClient>(EnvironmentBinding::testnet(), with_credentials ? make_creds() : nullptr, freeze_.emplace(), tracker,
                                                              hy::EndpointWeightTable{}, cfg_);
         if (tls.trusted_certificate.empty()) {
             BinancePrivateRestClientTestHooks::use_loopback(*client_);

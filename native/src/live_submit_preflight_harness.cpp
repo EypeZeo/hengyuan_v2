@@ -535,6 +535,7 @@ const char* private_rest_error_name(PrivateRestError e) noexcept {
         case PrivateRestError::ClockSkewTooLarge: return "ClockSkewTooLarge";
         case PrivateRestError::RateLimitExhausted: return "RateLimitExhausted";
         case PrivateRestError::CancelNotAuthorized: return "CancelNotAuthorized";
+        case PrivateRestError::RateLimitFrozen: return "RateLimitFrozen";
     }
     return "?";
 }
@@ -1227,8 +1228,12 @@ int main(int argc, char* argv[]) {
     SpotRateLimitTracker rate_limiter;
     rate_limiter.configure(/*weight*/ 6000, 500, /*raw*/ 60000, 5000, /*orders*/ 100, 10);
 
+    // The process's one 429/418 state (L4 7.3): every private REST client made in this process must get this object. In memory only: a restart
+    // forgets it.
+    RestRateLimitFreeze rest_freeze;
+
     SymbolRegistry registry;
-    BinancePrivateRestClient client(binding, std::move(creds), &rate_limiter);
+    BinancePrivateRestClient client(binding, std::move(creds), rest_freeze, &rate_limiter);
     {
         // Before the first account read (the uid read below, then the refresher's fetches): the declared scope, set once on the thread that owns the client.
         AccountAssetScope account_scope;

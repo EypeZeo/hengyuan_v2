@@ -192,6 +192,8 @@ SEARCH_FILES = [
     REPO_ROOT / "native" / "include" / "hengyuan" / "never_sent_runtime_budget.hpp",
     REPO_ROOT / "native" / "include" / "hengyuan" / "submit_authority.hpp",
     REPO_ROOT / "native" / "include" / "hengyuan" / "spot_rate_limit_budget.hpp",
+    # The in-process 429/418 freeze (docs/SPEC_INVARIANTS.md, the freeze subsystem section): RestRateLimitFreeze and parse_retry_after live here.
+    REPO_ROOT / "native" / "include" / "hengyuan" / "rest_rate_limit_freeze.hpp",
 ]
 
 _LEDGER_SECTION_START = "## 不变量清单"

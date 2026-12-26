@@ -248,6 +248,7 @@ inline SubmitResponse drill_submit(const char* coid, std::uint32_t symbol_id, Or
         case SubmitOutcome::Timeout: return SubmitResponse{SubmitOutcome::Timeout, 0, 0};
         case SubmitOutcome::NetworkError: return SubmitResponse{SubmitOutcome::NetworkError, 0, 0};
         case SubmitOutcome::StaleRulesVersion: return SubmitResponse{SubmitOutcome::NetworkError, 0, -1};
+        case SubmitOutcome::NotSent: return SubmitResponse{SubmitOutcome::NetworkError, 0, -1};  // no drill answers this: the drill's port was called
     }
     return SubmitResponse{SubmitOutcome::NetworkError, 0, -1};
 }

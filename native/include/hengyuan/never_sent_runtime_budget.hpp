@@ -104,6 +104,8 @@ private:
             case Reason::ReadinessRevoked:
             case Reason::ReservationLost:
             case Reason::RestrictedExitRefused:
+            case Reason::SendsFrozen:
+            case Reason::SendsFrozenAfterClaim:
             case Reason::SlotOwnershipLost:
             case Reason::TradeScopeBudgetExhausted:
             case Reason::TradeScopeInvalidated:

@@ -113,6 +113,7 @@ using hy::SpotCancelResult;
 using hy::StoreEnvironment;
 using hy::WrappedKeyRecord;
 using hy::RecoveryScanStatus;
+using hy::RestRateLimitFreeze;
 using hy::SymbolRules;
 using hy::build_spot_cancel_query;
 using hy::classify_submit_http_failure;
@@ -912,6 +913,7 @@ TEST(AccountSnapshotFuzz, FI033MalformedAccountDataNeverBecomesAMalformedSnapsho
             case PrivateRestError::ClockSkewTooLarge:
             case PrivateRestError::RateLimitExhausted:
             case PrivateRestError::CancelNotAuthorized:
+            case PrivateRestError::RateLimitFrozen:
             case PrivateRestError::InvalidConfig:
             case PrivateRestError::ClockNotFresh:
             case PrivateRestError::SigningFailed:
@@ -2002,7 +2004,8 @@ TEST(BinancePrivateRestClientInit, DoesNotThrowAndReturnsABool) {
     // Wiring smoke test only -- the underlying check's own true/false correctness is covered
     // deterministically above; init()'s ambient result is platform-dependent (see
     // DiagnoseAmbientSystemDefaultPaths), so this does not assert which value it returns.
-    BinancePrivateRestClient client(EnvironmentBinding::testnet(), nullptr);
+    RestRateLimitFreeze freeze;
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), nullptr, freeze);
     EXPECT_NO_THROW({ (void)client.init(); });
 }
 
@@ -2010,7 +2013,8 @@ TEST(BinancePrivateRestClientInit, DoesNotThrowAndReturnsABool) {
 
 TEST_F(BoundCredentialsFixture, SyncClockTlsHandshakeStageTimeout) {
     hy::test_helpers::PlainBlackholeAcceptor blackhole;
-    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds());
+    RestRateLimitFreeze freeze;
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), freeze);
     use_plain_fixtures(client);
 
     PrivateRestConfig cfg;
@@ -2024,7 +2028,8 @@ TEST_F(BoundCredentialsFixture, SyncClockReadStageTimeoutAfterSuccessfulHandshak
     hy::test_helpers::TlsBlackholeAcceptor tls_blackhole(
         fixture_path("test_leaf_cert_testnet_host.pem"),
         fixture_path("test_leaf_key_testnet_host.pem"));
-    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds());
+    RestRateLimitFreeze freeze;
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), freeze);
     use_fixtures(client);
 
     PrivateRestConfig cfg;
@@ -2042,7 +2047,8 @@ TEST_F(BoundCredentialsFixture, SyncClockCustomShortReadTimeoutFiresFast) {
     hy::test_helpers::TlsBlackholeAcceptor tls_blackhole(
         fixture_path("test_leaf_cert_testnet_host.pem"),
         fixture_path("test_leaf_key_testnet_host.pem"));
-    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds());
+    RestRateLimitFreeze freeze;
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), freeze);
     use_fixtures(client);
 
     PrivateRestConfig cfg;
@@ -2092,7 +2098,8 @@ TEST_F(BoundCredentialsFixture, SyncClockRealSuccessPathPublishesOffset) {
         fixture_path("test_leaf_cert_testnet_host.pem"),
         fixture_path("test_leaf_key_testnet_host.pem"), 200,
         hy::test_helpers::current_server_time_body());
-    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds());
+    RestRateLimitFreeze freeze;
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), freeze);
     use_fixtures(client);
 
     PrivateRestConfig cfg;
@@ -2113,7 +2120,8 @@ TEST_F(BoundCredentialsFixture, SyncClockRealSuccessPathPublishesOffset) {
 // --- BinancePrivateRestClient::fetch_account() -- §4, network-layer ---
 
 TEST_F(BoundCredentialsFixture, FetchAccountFailsClosedWithoutPriorClockSync) {
-    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds());
+    RestRateLimitFreeze freeze;
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), freeze);
     AccountSnapshot out = sentinel_snapshot(2);
     // No sync_clock() call at all -- clock_publisher() has never published anything (seq==0),
     // so is_snapshot_fresh() must reject it and fetch_account() must never attempt to sign or
@@ -2130,7 +2138,8 @@ TEST_F(BoundCredentialsFixture, FetchAccountRealSuccessPathSignsAndParses) {
         fixture_path("test_leaf_cert_testnet_host.pem"),
         fixture_path("test_leaf_key_testnet_host.pem"), 200,
         hy::test_helpers::current_server_time_body());
-    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds());
+    RestRateLimitFreeze freeze;
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), freeze);
     use_fixtures(client);
     PrivateRestConfig sync_cfg;
     sync_cfg.port = std::to_string(time_server.port());
@@ -2164,7 +2173,8 @@ TEST_F(BoundCredentialsFixture, FetchAccountWithUidReturnsTheExchangesUid) {
         fixture_path("test_leaf_cert_testnet_host.pem"),
         fixture_path("test_leaf_key_testnet_host.pem"), 200,
         hy::test_helpers::current_server_time_body());
-    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds());
+    RestRateLimitFreeze freeze;
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), freeze);
     use_fixtures(client);
     PrivateRestConfig sync_cfg;
     sync_cfg.port = std::to_string(time_server.port());
@@ -2193,7 +2203,8 @@ TEST_F(BoundCredentialsFixture, FetchAccountWithUidRefusesAnAnswerWithoutOneAndM
         fixture_path("test_leaf_cert_testnet_host.pem"),
         fixture_path("test_leaf_key_testnet_host.pem"), 200,
         hy::test_helpers::current_server_time_body());
-    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds());
+    RestRateLimitFreeze freeze;
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), freeze);
     use_fixtures(client);
     PrivateRestConfig sync_cfg;
     sync_cfg.port = std::to_string(time_server.port());
@@ -2218,7 +2229,8 @@ TEST_F(BoundCredentialsFixture, FetchAccountWithUidRefusesAnAnswerWithoutOneAndM
 }
 
 TEST_F(BoundCredentialsFixture, FetchAccountWithUidFailsClosedWithoutPriorClockSync) {
-    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds());
+    RestRateLimitFreeze freeze;
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), freeze);
     AccountSnapshot out = sentinel_snapshot(2);
     std::uint64_t uid = 4242;
     EXPECT_EQ(client.fetch_account(out, uid), PrivateRestError::ClockNotFresh);
@@ -2231,7 +2243,8 @@ TEST_F(BoundCredentialsFixture, FetchAccountHttpErrorStatusRejected) {
         fixture_path("test_leaf_cert_testnet_host.pem"),
         fixture_path("test_leaf_key_testnet_host.pem"), 200,
         hy::test_helpers::current_server_time_body());
-    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds());
+    RestRateLimitFreeze freeze;
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), freeze);
     use_fixtures(client);
     PrivateRestConfig sync_cfg;
     sync_cfg.port = std::to_string(time_server.port());
@@ -2251,7 +2264,8 @@ TEST_F(BoundCredentialsFixture, FetchAccountHttpErrorStatusRejected) {
 // --- BinancePrivateRestClient::set_account_scope() / fetch_account() with a declared asset scope (the first joint run, 2026-11-06) ---
 
 TEST_F(BoundCredentialsFixture, AnEmptyAccountScopeIsRefusedAndTheClientKeepsWhatItHad) {
-    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds());
+    RestRateLimitFreeze freeze;
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), freeze);
     EXPECT_FALSE(client.account_scope().active()) << "a client starts with no scope: the original all-or-fail contract";
     EXPECT_EQ(client.last_account_report().entries, 0u);
     EXPECT_FALSE(client.set_account_scope(AccountAssetScope{}));
@@ -2271,7 +2285,8 @@ TEST_F(BoundCredentialsFixture, FetchAccountReadsTheTestnetShapedAnswerOnlyOnceA
         fixture_path("test_leaf_cert_testnet_host.pem"),
         fixture_path("test_leaf_key_testnet_host.pem"), 200,
         hy::test_helpers::current_server_time_body());
-    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds());
+    RestRateLimitFreeze freeze;
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), freeze);
     use_fixtures(client);
     PrivateRestConfig sync_cfg;
     sync_cfg.port = std::to_string(time_server.port());
@@ -2322,7 +2337,8 @@ TEST_F(BoundCredentialsFixture, AFailedFetchLeavesTheLastAccountReportAlone) {
         fixture_path("test_leaf_cert_testnet_host.pem"),
         fixture_path("test_leaf_key_testnet_host.pem"), 200,
         hy::test_helpers::current_server_time_body());
-    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds());
+    RestRateLimitFreeze freeze;
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), freeze);
     use_fixtures(client);
     PrivateRestConfig sync_cfg;
     sync_cfg.port = std::to_string(time_server.port());
@@ -2372,7 +2388,8 @@ TEST_F(BoundCredentialsFixture, AFailedFetchLeavesTheLastAccountReportAlone) {
 // --- BinancePrivateRestClient::query_order() -- L4 §6, network-layer ---
 
 TEST_F(BoundCredentialsFixture, QueryOrderFailsClosedWithoutPriorClockSync) {
-    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds());
+    RestRateLimitFreeze freeze;
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), freeze);
     const auto expected = make_btcusdt_expectation("coid-no-clock");
     // No sync_clock() call -- must never attempt to sign or send anything, and (R-10) that
     // must be visible to the reconcile loop as NotSent, not as a counted inconclusive query.
@@ -2384,7 +2401,8 @@ TEST_F(BoundCredentialsFixture, QueryOrderRealSuccessPathSignsAndParses) {
         fixture_path("test_leaf_cert_testnet_host.pem"),
         fixture_path("test_leaf_key_testnet_host.pem"), 200,
         hy::test_helpers::current_server_time_body());
-    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds());
+    RestRateLimitFreeze freeze;
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), freeze);
     use_fixtures(client);
     PrivateRestConfig sync_cfg;
     sync_cfg.port = std::to_string(time_server.port());
@@ -2436,7 +2454,8 @@ TEST_F(BoundCredentialsFixture, QueryOrderRealSuccessPathSignsAndParses) {
 TEST_F(BoundCredentialsFixture, CancelTestnetSpotOrderUsesEmergencyDeleteWithBothIdentities) {
     hy::SpotRateLimitTracker limiter;
     ASSERT_TRUE(limiter.configure(1000, 0, 1000, 0, 1000, 0));
-    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), &limiter);
+    RestRateLimitFreeze freeze;
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), freeze, &limiter);
     use_fixtures(client);
     hy::BinancePrivateRestClientTestHooks::publish_fresh_clock(client);
 
@@ -2480,7 +2499,8 @@ TEST_F(BoundCredentialsFixture, CancelTestnetSpotOrderUsesEmergencyDeleteWithBot
 TEST_F(BoundCredentialsFixture, CancelTestnetSpotOrderPreservesInconclusiveAfterHttpFailure) {
     hy::SpotRateLimitTracker limiter;
     ASSERT_TRUE(limiter.configure(1000, 0, 1000, 0, 1000, 0));
-    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), &limiter);
+    RestRateLimitFreeze freeze;
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), freeze, &limiter);
     use_fixtures(client);
     hy::BinancePrivateRestClientTestHooks::publish_fresh_clock(client);
     const auto expected = make_btcusdt_expectation(kSpotCancelOriginalClientId);
@@ -2498,7 +2518,8 @@ TEST_F(BoundCredentialsFixture, CancelTestnetSpotOrderPreservesInconclusiveAfter
 }
 
 TEST_F(BoundCredentialsFixture, QuerySpotCancelOrderUsesNumericIdAndValidatesCanceledIdentity) {
-    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds());
+    RestRateLimitFreeze freeze;
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), freeze);
     use_fixtures(client);
     hy::BinancePrivateRestClientTestHooks::publish_fresh_clock(client);
     const auto expected = make_btcusdt_expectation(kSpotCancelOriginalClientId);
@@ -2526,7 +2547,8 @@ TEST_F(BoundCredentialsFixture, QuerySpotCancelOrderUsesNumericIdAndValidatesCan
 }
 
 TEST_F(BoundCredentialsFixture, CancelTestnetSpotOrderRequiresTrackerAndSendsNothingWithoutOne) {
-    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds());
+    RestRateLimitFreeze freeze;
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), freeze);
     use_fixtures(client);
     hy::BinancePrivateRestClientTestHooks::publish_fresh_clock(client);
 
@@ -2549,7 +2571,8 @@ TEST_F(BoundCredentialsFixture, QuerySpotCancelOrderRejectsWrongOrderIdListAndWo
     for (const auto& [label, body] : invalid_bodies) {
         hy::test_helpers::TlsResponseAcceptor server(
             fixture_path("test_leaf_cert_testnet_host.pem"), fixture_path("test_leaf_key_testnet_host.pem"), 200, body);
-        BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds());
+        RestRateLimitFreeze freeze;
+        BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), freeze);
         use_fixtures(client);
         hy::BinancePrivateRestClientTestHooks::publish_fresh_clock(client);
         PrivateRestConfig cfg;
@@ -2569,7 +2592,8 @@ TEST_F(BoundCredentialsFixture, QuerySpotCancelOrderRecognizesOriginalClientIdSt
                                                 kSpotCancelOriginalClientId);
     hy::test_helpers::TlsResponseAcceptor server(
         fixture_path("test_leaf_cert_testnet_host.pem"), fixture_path("test_leaf_key_testnet_host.pem"), 200, body);
-    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds());
+    RestRateLimitFreeze freeze;
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), freeze);
     use_fixtures(client);
     hy::BinancePrivateRestClientTestHooks::publish_fresh_clock(client);
     PrivateRestConfig cfg;
@@ -2584,7 +2608,8 @@ TEST_F(BoundCredentialsFixture, QuerySpotCancelOrderRecognizesOriginalClientIdSt
 TEST_F(BoundCredentialsFixture, CancelTestnetSpotOrderConsumesOnlyEmergencyBudget) {
     hy::SpotRateLimitTracker limiter;
     ASSERT_TRUE(limiter.configure(10, 0, 10, 0, 10, 0));  // one request in the 10% Emergency lane
-    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), &limiter);
+    RestRateLimitFreeze freeze;
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), freeze, &limiter);
     use_fixtures(client);
     hy::BinancePrivateRestClientTestHooks::publish_fresh_clock(client);
     const auto expected = make_btcusdt_expectation(kSpotCancelOriginalClientId);
@@ -2613,7 +2638,8 @@ TEST_F(BoundCredentialsFixture, CancelTestnetSpotOrderConsumesOnlyEmergencyBudge
 TEST_F(BoundCredentialsFixture, CancelTestnetSpotOrderRefusesWithoutEmergencyBudget) {
     hy::SpotRateLimitTracker limiter;
     ASSERT_TRUE(limiter.configure(0, 0, 0, 0, 0, 0));
-    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), &limiter);
+    RestRateLimitFreeze freeze;
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), freeze, &limiter);
     use_fixtures(client);
     hy::BinancePrivateRestClientTestHooks::publish_fresh_clock(client);
     const auto result = client.cancel_testnet_spot_order(
@@ -2807,7 +2833,8 @@ TEST_F(DurableCancelFixture, NotSentClosureRestoresWorkingCheckpointAndAllowsRes
 
     const auto server = make_server(200);
 
-    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), &limiter);
+    RestRateLimitFreeze freeze;
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), freeze, &limiter);
     use_fixtures(client);
     hy::BinancePrivateRestClientTestHooks::publish_fresh_clock(client);
     ASSERT_TRUE(client.set_account_scope(scope_of({"BTC", "USDT"})));
@@ -2864,7 +2891,8 @@ TEST_F(DurableCancelFixture, InconclusiveDeletePersistsPreparationAndRerunSendsN
     ASSERT_TRUE(limiter.configure(1000, 0, 1000, 0, 1000, 0));
     const auto server = make_server(504);
 
-    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), &limiter);
+    RestRateLimitFreeze freeze;
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), freeze, &limiter);
     use_fixtures(client);
     hy::BinancePrivateRestClientTestHooks::publish_fresh_clock(client);
     ASSERT_TRUE(client.set_account_scope(scope_of({"BTC", "USDT"})));
@@ -2916,7 +2944,8 @@ TEST_F(DurableCancelFixture, NotSentClosureWriteFailureKeepsPreparedCancelAcross
 
     const auto server = make_server(200);
 
-    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), &limiter);
+    RestRateLimitFreeze freeze;
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), freeze, &limiter);
     use_fixtures(client);
     hy::BinancePrivateRestClientTestHooks::publish_fresh_clock(client);
     ASSERT_TRUE(client.set_account_scope(scope_of({"BTC", "USDT"})));
@@ -2959,7 +2988,8 @@ TEST_F(DurableCancelFixture, OwnerAuthorizedRecoveredCancelPersistsBeforeOneDele
     ASSERT_TRUE(limiter.configure(1000, 0, 1000, 0, 1000, 0));
     const auto server = make_server(200);
 
-    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), &limiter);
+    RestRateLimitFreeze freeze;
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), freeze, &limiter);
     use_fixtures(client);
     hy::BinancePrivateRestClientTestHooks::publish_fresh_clock(client);
     ASSERT_TRUE(client.set_account_scope(scope_of({"BTC", "USDT"})));
@@ -3007,7 +3037,8 @@ TEST_F(DurableCancelFixture, OwnerAuthorizedRecoveredCancelRejectsIdentityBefore
     ASSERT_TRUE(limiter.configure(1000, 0, 1000, 0, 1000, 0));
     const auto server = make_server(200);
 
-    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), &limiter);
+    RestRateLimitFreeze freeze;
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), freeze, &limiter);
     use_fixtures(client);
     hy::BinancePrivateRestClientTestHooks::publish_fresh_clock(client);
     ASSERT_TRUE(client.set_account_scope(scope_of({"BTC", "USDT"})));
@@ -3049,7 +3080,8 @@ TEST_F(DurableCancelFixture, OwnerRevocationStopsRecoveredCancelBeforeNetwork) {
     ASSERT_TRUE(limiter.configure(1000, 0, 1000, 0, 1000, 0));
     const auto server = make_server(200);
 
-    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), &limiter);
+    RestRateLimitFreeze freeze;
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), freeze, &limiter);
     use_fixtures(client);
     hy::BinancePrivateRestClientTestHooks::publish_fresh_clock(client);
     ASSERT_TRUE(client.set_account_scope(scope_of({"BTC", "USDT"})));
@@ -3090,7 +3122,8 @@ TEST_F(DurableCancelFixture, AuthorizationExpiresAfterPreparationAndTlsWritesNoD
     OwnerCancelSigningFixture signer;
     hy::SpotRateLimitTracker limiter;
     ASSERT_TRUE(limiter.configure(1000, 0, 1000, 0, 1000, 0));
-    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), &limiter);
+    RestRateLimitFreeze freeze;
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), freeze, &limiter);
     use_fixtures(client);
     hy::BinancePrivateRestClientTestHooks::publish_fresh_clock(client);
     ASSERT_TRUE(client.set_account_scope(scope_of({"BTC", "USDT"})));
@@ -3158,7 +3191,8 @@ TEST_F(DurableCancelFixture, HandedOffCancelRefreshesAfterAppendAndKeepsExclusiv
         return Server::BeforeHandshakeAction::Continue;
     });
 
-    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), &limiter);
+    RestRateLimitFreeze freeze;
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), freeze, &limiter);
     use_fixtures(client);
     hy::BinancePrivateRestClientTestHooks::publish_fresh_clock(client);
     ASSERT_TRUE(client.set_account_scope(scope_of({"BTC", "USDT"})));
@@ -3222,7 +3256,8 @@ TEST_F(DurableCancelFixture, HandedOffTerminalRefreshNeverCancelsTheStaleWorking
     ASSERT_TRUE(limiter.configure(1000, 0, 1000, 0, 1000, 0));
     const auto server = make_server(200);
 
-    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), &limiter);
+    RestRateLimitFreeze freeze;
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), freeze, &limiter);
     use_fixtures(client);
     hy::BinancePrivateRestClientTestHooks::publish_fresh_clock(client);
     ASSERT_TRUE(client.set_account_scope(scope_of({"BTC", "USDT"})));
@@ -3285,7 +3320,8 @@ TEST_F(DurableCancelFixture, HandedOffUncertainDeleteReopensByNumericIdWithoutSe
     ASSERT_TRUE(limiter.configure(1000, 0, 1000, 0, 1000, 0));
     const auto server = make_server(504);
 
-    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), &limiter);
+    RestRateLimitFreeze freeze;
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), freeze, &limiter);
     use_fixtures(client);
     hy::BinancePrivateRestClientTestHooks::publish_fresh_clock(client);
     ASSERT_TRUE(client.set_account_scope(scope_of({"BTC", "USDT"})));
@@ -3432,7 +3468,8 @@ protected:
                 return Server::Reply::answer(404, "{}");
             });
 
-        BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), &limiter);
+        RestRateLimitFreeze freeze;
+        BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), freeze, &limiter);
         use_fixtures(client);
         hy::BinancePrivateRestClientTestHooks::publish_fresh_clock(client);
         ASSERT_TRUE(client.set_account_scope(scope_of({"BTC", "USDT"})));
@@ -3552,7 +3589,8 @@ TEST_F(DurableCancelFixture, PartialFillBetweenReadAndDeleteIsRecordedWithTheCan
             return Server::Reply::answer(404, "{}");
         });
 
-    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), &limiter);
+    RestRateLimitFreeze freeze;
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), freeze, &limiter);
     use_fixtures(client);
     hy::BinancePrivateRestClientTestHooks::publish_fresh_clock(client);
     ASSERT_TRUE(client.set_account_scope(scope_of({"BTC", "USDT"})));
@@ -3599,7 +3637,8 @@ TEST_F(DurableCancelFixture, UnappliedDeleteIsReportedCancelUnknownUntilTheExcha
             return Server::Reply::answer(404, "{}");
         });
 
-    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), &limiter);
+    RestRateLimitFreeze freeze;
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), freeze, &limiter);
     use_fixtures(client);
     hy::BinancePrivateRestClientTestHooks::publish_fresh_clock(client);
     ASSERT_TRUE(client.set_account_scope(scope_of({"BTC", "USDT"})));
@@ -3732,7 +3771,8 @@ TEST_F(DurableCancelResendTest, TheSameDeleteGoesOutOncePerOpenAndClosesTheOrder
     ASSERT_TRUE(limiter.configure(1000, 0, 1000, 0, 1000, 0));
     const auto server = make_resend_server(200, make_spot_cancel_response());
 
-    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), &limiter);
+    RestRateLimitFreeze freeze;
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), freeze, &limiter);
     use_fixtures(client);
     hy::BinancePrivateRestClientTestHooks::publish_fresh_clock(client);
     ASSERT_TRUE(client.set_account_scope(scope_of({"BTC", "USDT"})));
@@ -3788,7 +3828,8 @@ TEST_F(DurableCancelResendTest, TheOwnerAuthorizedResendNeedsALiveGrantAndReuses
     ASSERT_TRUE(limiter.configure(1000, 0, 1000, 0, 1000, 0));
     const auto server = make_resend_server(200, make_spot_cancel_response());
 
-    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), &limiter);
+    RestRateLimitFreeze freeze;
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), freeze, &limiter);
     use_fixtures(client);
     hy::BinancePrivateRestClientTestHooks::publish_fresh_clock(client);
     ASSERT_TRUE(client.set_account_scope(scope_of({"BTC", "USDT"})));
@@ -3845,7 +3886,8 @@ TEST_F(DurableCancelResendTest, AResendThatLosesToTheFirstDeleteLeavesTheCancelP
     ASSERT_TRUE(limiter.configure(1000, 0, 1000, 0, 1000, 0));
     const auto server = make_resend_server(400, R"({"code":-2011,"msg":"Unknown order sent."})");
 
-    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), &limiter);
+    RestRateLimitFreeze freeze;
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), freeze, &limiter);
     use_fixtures(client);
     hy::BinancePrivateRestClientTestHooks::publish_fresh_clock(client);
     ASSERT_TRUE(client.set_account_scope(scope_of({"BTC", "USDT"})));
@@ -3882,7 +3924,8 @@ TEST_F(DurableCancelResendTest, NothingIsResentOnceTheOrderNoLongerShowsAsWorkin
     ASSERT_TRUE(limiter.configure(1000, 0, 1000, 0, 1000, 0));
     const auto server = make_resend_server(200, make_spot_cancel_response());
 
-    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), &limiter);
+    RestRateLimitFreeze freeze;
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), freeze, &limiter);
     use_fixtures(client);
     hy::BinancePrivateRestClientTestHooks::publish_fresh_clock(client);
     ASSERT_TRUE(client.set_account_scope(scope_of({"BTC", "USDT"})));
@@ -3916,7 +3959,8 @@ TEST_F(DurableCancelResendTest, AResendThatIsNotSentLeavesTheCancelPending) {
     ASSERT_TRUE(limiter.configure(1000, 0, 1000, 0, 1000, 0));
     const auto server = make_resend_server(200, make_spot_cancel_response());
 
-    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), &limiter);
+    RestRateLimitFreeze freeze;
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), freeze, &limiter);
     use_fixtures(client);
     hy::BinancePrivateRestClientTestHooks::publish_fresh_clock(client);
     ASSERT_TRUE(client.set_account_scope(scope_of({"BTC", "USDT"})));
@@ -3949,13 +3993,214 @@ TEST_F(DurableCancelResendTest, AResendThatIsNotSentLeavesTheCancelPending) {
     EXPECT_TRUE(restarted.recovered_checkpoints()[0].pending_cancel.present());
 }
 
+// ── The 429/418 freeze and the durable cancel (L4 7.3) ──────────────────────────────────────────────────────────────────────
+
+// The freeze as the first 429 of another request would leave it: an hour from now.
+void freeze_for_an_hour(RestRateLimitFreeze& freeze) { freeze.record(429, hy::parse_retry_after(429, "3600", 0)); }
+
+TEST_F(DurableCancelFixture, AFreezeKnownBeforehandPreparesNoCancelAndSendsNothing) {
+    seed_working_order();
+    hy::SpotRateLimitTracker limiter;
+    ASSERT_TRUE(limiter.configure(1000, 0, 1000, 0, 1000, 0));
+    const auto server = make_server(200);
+    RestRateLimitFreeze freeze;
+    freeze_for_an_hour(freeze);
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), freeze, &limiter);
+    use_fixtures(client);
+    hy::BinancePrivateRestClientTestHooks::publish_fresh_clock(client);
+    ASSERT_TRUE(client.set_account_scope(scope_of({"BTC", "USDT"})));
+    PrivateRestConfig cfg;
+    cfg.port = std::to_string(server->port());
+
+    DurableAuditSink sink(audit_path_, *key_ring_, 1);
+    const auto frames = sink.frame_count();
+    const auto result = client.cancel_recovered_testnet_order(
+        sink, kSpotCancelOriginalClientId, make_spot_cancel_identity().cancel_client_order_id, make_btcusdt_rules(), 2000, cfg);
+    EXPECT_EQ(result.exchange.error, PrivateRestError::RateLimitFrozen);
+    EXPECT_EQ(result.exchange.observation.outcome, QueryOutcome::NotSent);
+    EXPECT_FALSE(result.prepared.acked());
+    EXPECT_FALSE(result.not_sent.acked());
+    EXPECT_EQ(sink.frame_count(), frames);
+    EXPECT_EQ(server->connection_count(), 0u);
+}
+
+TEST_F(DurableCancelFixture, AFreezeThatArrivesDuringTheReadsPreparesNoCancel) {
+    // The working-order read is answered normally, but another request of the process has met a 429 by then: a preparation written now would only have to
+    // be closed again.
+    seed_working_order();
+    hy::SpotRateLimitTracker limiter;
+    ASSERT_TRUE(limiter.configure(1000, 0, 1000, 0, 1000, 0));
+    RestRateLimitFreeze freeze;
+    Server server(fixture_path("test_leaf_cert_testnet_host.pem"), fixture_path("test_leaf_key_testnet_host.pem"), [&freeze](const auto& request) {
+        if (request.target.starts_with("/api/v3/account?")) return Server::Reply::answer(200, durable_cancel_account_body());
+        freeze_for_an_hour(freeze);
+        return Server::Reply::answer(200, working_order_body());
+    });
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), freeze, &limiter);
+    use_fixtures(client);
+    hy::BinancePrivateRestClientTestHooks::publish_fresh_clock(client);
+    ASSERT_TRUE(client.set_account_scope(scope_of({"BTC", "USDT"})));
+    PrivateRestConfig cfg;
+    cfg.port = std::to_string(server.port());
+
+    DurableAuditSink sink(audit_path_, *key_ring_, 1);
+    const auto frames = sink.frame_count();
+    const auto result = client.cancel_recovered_testnet_order(
+        sink, kSpotCancelOriginalClientId, make_spot_cancel_identity().cancel_client_order_id, make_btcusdt_rules(), 2000, cfg);
+    EXPECT_EQ(result.exchange.error, PrivateRestError::RateLimitFrozen);
+    EXPECT_FALSE(result.prepared.acked());
+    EXPECT_EQ(sink.frame_count(), frames);
+    EXPECT_EQ(server.request_count(), 2u) << "the account and the working order; no DELETE";
+}
+
+TEST_F(DurableCancelFixture, AFreezeThatArrivesAfterThePreparationClosesTheFreshCancelAsNotSent) {
+    seed_working_order();
+    hy::SpotRateLimitTracker limiter;
+    ASSERT_TRUE(limiter.configure(1000, 0, 1000, 0, 1000, 0));
+    RestRateLimitFreeze freeze;
+    const auto server = make_server(200, [&freeze](std::size_t connection) {
+        if (connection == 3) freeze_for_an_hour(freeze);  // the DELETE is prepared and connecting
+        return Server::BeforeHandshakeAction::Continue;
+    });
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), freeze, &limiter);
+    use_fixtures(client);
+    hy::BinancePrivateRestClientTestHooks::publish_fresh_clock(client);
+    ASSERT_TRUE(client.set_account_scope(scope_of({"BTC", "USDT"})));
+    PrivateRestConfig cfg;
+    cfg.port = std::to_string(server->port());
+    {
+        DurableAuditSink sink(audit_path_, *key_ring_, 1);
+        const auto result = client.cancel_recovered_testnet_order(
+            sink, kSpotCancelOriginalClientId, make_spot_cancel_identity().cancel_client_order_id, make_btcusdt_rules(), 2000, cfg);
+        ASSERT_TRUE(result.prepared.acked());
+        EXPECT_TRUE(result.not_sent.acked());
+        EXPECT_FALSE(result.terminal.acked());
+        EXPECT_EQ(result.exchange.error, PrivateRestError::RateLimitFrozen);
+        EXPECT_EQ(result.exchange.observation.outcome, QueryOutcome::NotSent);
+    }
+    EXPECT_EQ(server->connection_count(), 3u);
+    EXPECT_EQ(server->request_count(), 2u) << "no byte of the DELETE was written";
+    const DurableAuditSink restarted(audit_path_, *key_ring_, 1);
+    ASSERT_EQ(restarted.recovered_checkpoints().size(), 1u);
+    EXPECT_EQ(restarted.recovered_checkpoints()[0].resulting_state, OrderState::Accepted);
+    EXPECT_FALSE(restarted.recovered_checkpoints()[0].pending_cancel.present());
+}
+
+TEST_F(DurableCancelFixture, ADeleteAnswered429StaysUnknownAndFreezesTheProcess) {
+    seed_working_order();
+    hy::SpotRateLimitTracker limiter;
+    ASSERT_TRUE(limiter.configure(1000, 0, 1000, 0, 1000, 0));
+    const auto server = make_server(429);
+    RestRateLimitFreeze freeze;
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), freeze, &limiter);
+    use_fixtures(client);
+    hy::BinancePrivateRestClientTestHooks::publish_fresh_clock(client);
+    ASSERT_TRUE(client.set_account_scope(scope_of({"BTC", "USDT"})));
+    PrivateRestConfig cfg;
+    cfg.port = std::to_string(server->port());
+    {
+        DurableAuditSink sink(audit_path_, *key_ring_, 1);
+        const auto result = client.cancel_recovered_testnet_order(
+            sink, kSpotCancelOriginalClientId, make_spot_cancel_identity().cancel_client_order_id, make_btcusdt_rules(), 2000, cfg);
+        ASSERT_TRUE(result.prepared.acked());
+        EXPECT_FALSE(result.not_sent.acked()) << "it was sent";
+        EXPECT_FALSE(result.terminal.acked());
+        EXPECT_EQ(result.exchange.error, PrivateRestError::HttpStatus);
+        EXPECT_EQ(result.exchange.observation.outcome, QueryOutcome::Inconclusive);
+    }
+    EXPECT_TRUE(client.signed_sends_frozen());
+    AccountSnapshot account;
+    EXPECT_EQ(client.fetch_account(account, cfg), PrivateRestError::RateLimitFrozen);
+    EXPECT_EQ(server->request_count(), 3u);
+    const DurableAuditSink restarted(audit_path_, *key_ring_, 1);
+    ASSERT_EQ(restarted.recovered_checkpoints().size(), 1u);
+    EXPECT_TRUE(restarted.recovered_checkpoints()[0].pending_cancel.present());
+}
+
+// Nothing may follow a resend with OrderCancelNotSent: the first DELETE may have arrived. And a freeze known in time does not cost the one resend an
+// open of the log allows.
+TEST_F(DurableCancelResendTest, AFreezeNeverClosesAResendAndDoesNotSpendItWhenKnownInTime) {
+    seed_working_order();
+    hy::SpotRateLimitTracker limiter;
+    ASSERT_TRUE(limiter.configure(1000, 0, 1000, 0, 1000, 0));
+    const auto server = make_resend_server(200, make_spot_cancel_response());
+    PrivateRestConfig cfg;
+    cfg.port = std::to_string(server->port());
+    {
+        RestRateLimitFreeze freeze;
+        BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), freeze, &limiter);
+        use_fixtures(client);
+        hy::BinancePrivateRestClientTestHooks::publish_fresh_clock(client);
+        ASSERT_TRUE(client.set_account_scope(scope_of({"BTC", "USDT"})));
+        DurableAuditSink sink(audit_path_, *key_ring_, 1);
+        ASSERT_TRUE(client.cancel_recovered_testnet_order(
+                              sink, kSpotCancelOriginalClientId, make_spot_cancel_identity().cancel_client_order_id,
+                              make_btcusdt_rules(), 2000, cfg)
+                        .prepared.acked());
+    }
+    ASSERT_EQ(delete_count(), 1u);
+
+    // The freeze arrives while the resent DELETE is connecting.
+    {
+        RestRateLimitFreeze freeze;
+        const auto proxy = make_server(200, [&freeze](std::size_t connection) {
+            if (connection == 3) freeze_for_an_hour(freeze);
+            return Server::BeforeHandshakeAction::Continue;
+        });
+        PrivateRestConfig proxy_cfg;
+        proxy_cfg.port = std::to_string(proxy->port());
+        BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), freeze, &limiter);
+        use_fixtures(client);
+        hy::BinancePrivateRestClientTestHooks::publish_fresh_clock(client);
+        ASSERT_TRUE(client.set_account_scope(scope_of({"BTC", "USDT"})));
+        DurableAuditSink sink(audit_path_, *key_ring_, 1);
+        const auto resent = client.resend_recovered_testnet_cancel(sink, kSpotCancelOriginalClientId, make_btcusdt_rules(), 3000, proxy_cfg);
+        EXPECT_TRUE(resent.prepared.acked());
+        EXPECT_EQ(resent.exchange.error, PrivateRestError::RateLimitFrozen);
+        EXPECT_EQ(resent.exchange.observation.outcome, QueryOutcome::NotSent);
+        EXPECT_FALSE(resent.not_sent.acked()) << "it says nothing about the first DELETE";
+        EXPECT_EQ(proxy->connection_count(), 3u);
+        EXPECT_EQ(proxy->request_count(), 2u);
+    }
+
+    // Known before the resend is recorded: nothing is written, and the same open can still resend once the wait is over (a new freeze stands for that).
+    {
+        DurableAuditSink sink(audit_path_, *key_ring_, 1);
+        ASSERT_EQ(sink.recovered_checkpoints().size(), 1u);
+        ASSERT_TRUE(sink.recovered_checkpoints()[0].pending_cancel.present());
+        const auto frames = sink.frame_count();
+        RestRateLimitFreeze frozen;
+        freeze_for_an_hour(frozen);
+        BinancePrivateRestClient refused(EnvironmentBinding::testnet(), make_creds(), frozen, &limiter);
+        use_fixtures(refused);
+        hy::BinancePrivateRestClientTestHooks::publish_fresh_clock(refused);
+        ASSERT_TRUE(refused.set_account_scope(scope_of({"BTC", "USDT"})));
+        const auto held = refused.resend_recovered_testnet_cancel(sink, kSpotCancelOriginalClientId, make_btcusdt_rules(), 4000, cfg);
+        EXPECT_FALSE(held.prepared.acked());
+        EXPECT_EQ(held.exchange.error, PrivateRestError::RateLimitFrozen);
+        EXPECT_EQ(sink.frame_count(), frames);
+        EXPECT_EQ(delete_count(), 1u);
+
+        RestRateLimitFreeze over;
+        BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), over, &limiter);
+        use_fixtures(client);
+        hy::BinancePrivateRestClientTestHooks::publish_fresh_clock(client);
+        ASSERT_TRUE(client.set_account_scope(scope_of({"BTC", "USDT"})));
+        const auto resent = client.resend_recovered_testnet_cancel(sink, kSpotCancelOriginalClientId, make_btcusdt_rules(), 5000, cfg);
+        EXPECT_TRUE(resent.prepared.acked());
+        EXPECT_TRUE(resent.terminal.acked());
+        EXPECT_EQ(delete_count(), 2u);
+    }
+}
+
 // R-10: a locally refused reservation is NotSent, not Inconclusive. poll_once() counts every
 // non-NotSent answer toward the UNKNOWN quarantine criterion, so under the old behaviour a
 // throttled reconcile loop could quarantine an order it never even asked about.
 TEST_F(BoundCredentialsFixture, QueryOrderExhaustedRateLimiterReturnsNotSentWithoutNetworkAttempt) {
     hy::SpotRateLimitTracker limiter;
     ASSERT_TRUE(limiter.configure(0, 0, 0, 0, 0, 0));  // zero budget in every lane -- exhausted
-    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), &limiter);
+    RestRateLimitFreeze freeze;
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), freeze, &limiter);
     use_fixtures(client);
     // The clock is made fresh through the test hook, not by sync_clock(): sync_clock() is budgeted too now
     // (SAFE-01 slice 4), so against an exhausted tracker it would be refused before it could set the scene.
@@ -3975,7 +4220,8 @@ TEST_F(BoundCredentialsFixture, QueryOrderRateLimiterWithBudgetStillSendsRealReq
         hy::test_helpers::current_server_time_body());
     hy::SpotRateLimitTracker limiter;
     ASSERT_TRUE(limiter.configure(1000, 0, 1000, 0, 1000, 0));  // ample budget every lane
-    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), &limiter);
+    RestRateLimitFreeze freeze;
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), freeze, &limiter);
     use_fixtures(client);
     PrivateRestConfig sync_cfg;
     sync_cfg.port = std::to_string(time_server.port());
@@ -4001,7 +4247,8 @@ TEST_F(BoundCredentialsFixture, QueryOrderHttpErrorStatusIsInconclusiveNotFailur
         fixture_path("test_leaf_cert_testnet_host.pem"),
         fixture_path("test_leaf_key_testnet_host.pem"), 200,
         hy::test_helpers::current_server_time_body());
-    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds());
+    RestRateLimitFreeze freeze;
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), freeze);
     use_fixtures(client);
     PrivateRestConfig sync_cfg;
     sync_cfg.port = std::to_string(time_server.port());
@@ -4026,7 +4273,8 @@ TEST_F(BoundCredentialsFixture, QueryOrderMalformedJsonIsInconclusive) {
         fixture_path("test_leaf_cert_testnet_host.pem"),
         fixture_path("test_leaf_key_testnet_host.pem"), 200,
         hy::test_helpers::current_server_time_body());
-    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds());
+    RestRateLimitFreeze freeze;
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), freeze);
     use_fixtures(client);
     PrivateRestConfig sync_cfg;
     sync_cfg.port = std::to_string(time_server.port());
@@ -4043,13 +4291,15 @@ TEST_F(BoundCredentialsFixture, QueryOrderMalformedJsonIsInconclusive) {
 }
 
 TEST(QueryOrderEntryGuards, NullCredentialsFoldsIntoNotSentWithoutNetworkAttempt) {
-    BinancePrivateRestClient client(EnvironmentBinding::testnet(), nullptr);
+    RestRateLimitFreeze freeze;
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), nullptr, freeze);
     const auto expected = make_btcusdt_expectation("coid-null-creds");
     EXPECT_EQ(client.query_order(expected).outcome, QueryOutcome::NotSent);
 }
 
 TEST_F(BoundCredentialsFixture, QueryOrderEmptyClientOrderIdAndEmptySymbolAreNotSentEither) {
-    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds());
+    RestRateLimitFreeze freeze;
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), freeze);
     auto no_coid = make_btcusdt_expectation("x");
     no_coid.client_order_id = {};
     EXPECT_EQ(client.query_order(no_coid).outcome, QueryOutcome::NotSent);
@@ -4068,7 +4318,8 @@ TEST(QueryOrderAdapter, NullUserDataFoldsIntoNotSent) {
 // --- BinancePrivateRestClient::submit_order() -- TODO 1A.3, network-layer ---
 
 TEST_F(BoundCredentialsFixture, SubmitOrderFailsClosedWithoutPriorClockSync) {
-    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds());
+    RestRateLimitFreeze freeze;
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), freeze);
     const auto rules = make_btcusdt_rules();
     // No sync_clock() call -- must never attempt to sign or send anything.
     const auto resp = client.submit_order("coid-no-clock", 1, OrderSide::Buy, OrderType::Limit,
@@ -4081,7 +4332,8 @@ TEST_F(BoundCredentialsFixture, SubmitOrderRealSuccessPathSignsAndParses) {
         fixture_path("test_leaf_cert_testnet_host.pem"),
         fixture_path("test_leaf_key_testnet_host.pem"), 200,
         hy::test_helpers::current_server_time_body());
-    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds());
+    RestRateLimitFreeze freeze;
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), freeze);
     use_fixtures(client);
     PrivateRestConfig sync_cfg;
     sync_cfg.port = std::to_string(time_server.port());
@@ -4123,7 +4375,8 @@ TEST_F(BoundCredentialsFixture, SubmitOrderHttpErrorStatusIsNetworkErrorNotRejec
         fixture_path("test_leaf_cert_testnet_host.pem"),
         fixture_path("test_leaf_key_testnet_host.pem"), 200,
         hy::test_helpers::current_server_time_body());
-    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds());
+    RestRateLimitFreeze freeze;
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), freeze);
     use_fixtures(client);
     PrivateRestConfig sync_cfg;
     sync_cfg.port = std::to_string(time_server.port());
@@ -4150,7 +4403,8 @@ TEST_F(BoundCredentialsFixture, SubmitOrderKeepsTheStatusAndTheExchangeCodeOfAnE
         fixture_path("test_leaf_cert_testnet_host.pem"),
         fixture_path("test_leaf_key_testnet_host.pem"), 200,
         hy::test_helpers::current_server_time_body());
-    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds());
+    RestRateLimitFreeze freeze;
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), freeze);
     use_fixtures(client);
     PrivateRestConfig sync_cfg;
     sync_cfg.port = std::to_string(time_server.port());
@@ -4183,15 +4437,21 @@ TEST_F(BoundCredentialsFixture, SubmitOrderKeepsTheStatusAndTheExchangeCodeOfAnE
         {418, R"({"code":-1003,"msg":"Way too many requests"})", -1003, "a ban", SubmitOutcome::NetworkError},
         {400, long_before_code, 0, "a code beyond the bounded capture is not read", SubmitOutcome::NetworkError},
     };
+    // The ban gets a client of its own: it freezes the one it answers (L4 7.3), and no case after it would be sent.
+    RestRateLimitFreeze banned_freeze;
+    BinancePrivateRestClient banned_client(EnvironmentBinding::testnet(), make_creds(), banned_freeze);
+    use_fixtures(banned_client);
+    hy::BinancePrivateRestClientTestHooks::publish_fresh_clock(banned_client);
     for (const auto& c : cases) {
+        BinancePrivateRestClient& submitter = c.status == 418 ? banned_client : client;
         hy::test_helpers::TlsResponseAcceptor server(fixture_path("test_leaf_cert_testnet_host.pem"),
                                                      fixture_path("test_leaf_key_testnet_host.pem"), c.status, c.body);
         PrivateRestConfig cfg;
         cfg.port = std::to_string(server.port());
-        const auto resp = client.submit_order("coid-detail", 1, OrderSide::Buy, OrderType::Limit, 5'000'012, 100'000, rules, cfg);
+        const auto resp = submitter.submit_order("coid-detail", 1, OrderSide::Buy, OrderType::Limit, 5'000'012, 100'000, rules, cfg);
         EXPECT_EQ(resp.outcome, c.outcome) << c.why;
-        EXPECT_EQ(client.last_submit_error().http_status, c.status) << c.why;
-        EXPECT_EQ(client.last_submit_error().exchange_code, c.code) << c.why;
+        EXPECT_EQ(submitter.last_submit_error().http_status, c.status) << c.why;
+        EXPECT_EQ(submitter.last_submit_error().exchange_code, c.code) << c.why;
     }
 
     // The detail describes the latest call only: one refused before anything is sent clears it.
@@ -4299,20 +4559,22 @@ TEST_F(BoundCredentialsFixture, SubmitOrderIsRejectedOnlyForHttp400WithAnAllowli
         fixture_path("test_leaf_cert_testnet_host.pem"),
         fixture_path("test_leaf_key_testnet_host.pem"), 200,
         hy::test_helpers::current_server_time_body());
-    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds());
+    RestRateLimitFreeze freeze;
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), freeze);
     use_fixtures(client);
     PrivateRestConfig sync_cfg;
     sync_cfg.port = std::to_string(time_server.port());
     ASSERT_EQ(client.sync_clock(sync_cfg), PrivateRestError::None);
     const auto rules = make_btcusdt_rules();
 
-    const auto submit = [&](int status, const std::string& body) {
+    const auto submit_with = [&rules](BinancePrivateRestClient& submitter, int status, const std::string& body) {
         hy::test_helpers::TlsResponseAcceptor server(fixture_path("test_leaf_cert_testnet_host.pem"),
                                                      fixture_path("test_leaf_key_testnet_host.pem"), status, body);
         PrivateRestConfig cfg;
         cfg.port = std::to_string(server.port());
-        return client.submit_order("coid-allowlist", 1, OrderSide::Buy, OrderType::Limit, 5'000'012, 100'000, rules, cfg);
+        return submitter.submit_order("coid-allowlist", 1, OrderSide::Buy, OrderType::Limit, 5'000'012, 100'000, rules, cfg);
     };
+    const auto submit = [&](int status, const std::string& body) { return submit_with(client, status, body); };
 
     for (const auto code : kSpecAllowlist) {
         const auto resp = submit(400, R"({"code":)" + std::to_string(code) + R"(,"msg":"rejected before the engine"})");
@@ -4323,9 +4585,14 @@ TEST_F(BoundCredentialsFixture, SubmitOrderIsRejectedOnlyForHttp400WithAnAllowli
         EXPECT_EQ(client.last_submit_error().exchange_code, code);
     }
 
-    // The same allowlisted body on any other status is NOT a definite rejection.
+    // The same allowlisted body on any other status is NOT a definite rejection. A client per status: 418 and 429 freeze the one they answer (L4 7.3).
     for (const int status : {401, 403, 404, 405, 409, 418, 429, 500, 502, 503, 504}) {
-        EXPECT_EQ(submit(status, R"({"code":-1013,"msg":"Filter failure"})").outcome, SubmitOutcome::NetworkError) << "status " << status;
+        RestRateLimitFreeze own_freeze;
+        BinancePrivateRestClient own_client(EnvironmentBinding::testnet(), make_creds(), own_freeze);
+        use_fixtures(own_client);
+        hy::BinancePrivateRestClientTestHooks::publish_fresh_clock(own_client);
+        EXPECT_EQ(submit_with(own_client, status, R"({"code":-1013,"msg":"Filter failure"})").outcome, SubmitOutcome::NetworkError)
+            << "status " << status;
     }
     // HTTP 400 with a code that is not on the list, or that is not readable as the leading code, stays Ambiguous.
     const std::string bodies[] = {
@@ -4350,7 +4617,8 @@ TEST_F(BoundCredentialsFixture, SubmitOrderMalformedJsonIsNetworkError) {
         fixture_path("test_leaf_cert_testnet_host.pem"),
         fixture_path("test_leaf_key_testnet_host.pem"), 200,
         hy::test_helpers::current_server_time_body());
-    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds());
+    RestRateLimitFreeze freeze;
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), freeze);
     use_fixtures(client);
     PrivateRestConfig sync_cfg;
     sync_cfg.port = std::to_string(time_server.port());
@@ -4369,7 +4637,8 @@ TEST_F(BoundCredentialsFixture, SubmitOrderMalformedJsonIsNetworkError) {
 }
 
 TEST(SubmitOrderEntryGuards, NullCredentialsFoldsIntoNetworkErrorWithoutNetworkAttempt) {
-    BinancePrivateRestClient client(EnvironmentBinding::testnet(), nullptr);
+    RestRateLimitFreeze freeze;
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), nullptr, freeze);
     const auto rules = make_btcusdt_rules();
     const auto resp = client.submit_order("coid-null-creds", 1, OrderSide::Buy, OrderType::Limit,
                                            5'000'012, 100'000, rules);
@@ -4377,7 +4646,8 @@ TEST(SubmitOrderEntryGuards, NullCredentialsFoldsIntoNetworkErrorWithoutNetworkA
 }
 
 TEST(SubmitOrderEntryGuards, NonPositivePriceOrQtyRejected) {
-    BinancePrivateRestClient client(EnvironmentBinding::testnet(), nullptr);
+    RestRateLimitFreeze freeze;
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), nullptr, freeze);
     const auto rules = make_btcusdt_rules();
     EXPECT_EQ(client.submit_order("coid-a", 1, OrderSide::Buy, OrderType::Limit, 0, 100'000, rules)
                   .outcome,
@@ -4397,7 +4667,8 @@ TEST(SubmitOrderAdapter, NullUserDataFoldsIntoNetworkError) {
 }
 
 TEST(SubmitOrderAdapter, NullClientOrderIdFoldsIntoNetworkError) {
-    BinancePrivateRestClient client(EnvironmentBinding::testnet(), nullptr);
+    RestRateLimitFreeze freeze;
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), nullptr, freeze);
     const auto rules = make_btcusdt_rules();
     const auto resp = submit_order_adapter(nullptr, 1, OrderSide::Buy, OrderType::Limit,
                                             5'000'012, 100'000, rules, &client);
@@ -4440,7 +4711,8 @@ TEST_F(BoundCredentialsFixture, FetchExchangeInfoRealSuccessPathParsesAndUsesNoA
     hy::test_helpers::TlsResponseAcceptor server(
         fixture_path("test_leaf_cert_testnet_host.pem"),
         fixture_path("test_leaf_key_testnet_host.pem"), 200, std::string(body));
-    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds());
+    RestRateLimitFreeze freeze;
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), freeze);
     use_fixtures(client);
 
     PrivateRestConfig cfg;
@@ -4469,7 +4741,8 @@ TEST_F(BoundCredentialsFixture, FetchExchangeInfoSingleSymbolUsesShortFormTarget
         fixture_path("test_leaf_cert_testnet_host.pem"),
         fixture_path("test_leaf_key_testnet_host.pem"), 200,
         R"({"serverTime":1700000000000,"symbols":[]})");
-    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds());
+    RestRateLimitFreeze freeze;
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), freeze);
     use_fixtures(client);
 
     PrivateRestConfig cfg;
@@ -4487,7 +4760,8 @@ TEST_F(BoundCredentialsFixture, FetchExchangeInfoSingleSymbolUsesShortFormTarget
 TEST_F(BoundCredentialsFixture, FetchExchangeInfoInvalidSymbolFailsClosedWithoutNetworkAttempt) {
     // No TlsResponseAcceptor at all -- build_exchange_info_target() must reject this before any
     // connection is even attempted.
-    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds());
+    RestRateLimitFreeze freeze;
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), freeze);
     use_plain_fixtures(client);
     PrivateRestConfig cfg;
 
@@ -4502,7 +4776,8 @@ TEST_F(BoundCredentialsFixture, FetchExchangeInfoHttpErrorStatusRejected) {
     hy::test_helpers::TlsResponseAcceptor server(
         fixture_path("test_leaf_cert_testnet_host.pem"),
         fixture_path("test_leaf_key_testnet_host.pem"), 503, R"({"msg":"unavailable"})");
-    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds());
+    RestRateLimitFreeze freeze;
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), freeze);
     use_fixtures(client);
 
     PrivateRestConfig cfg;
@@ -4521,7 +4796,8 @@ TEST_F(BoundCredentialsFixture, FetchExchangeInfoHttpErrorStatusRejected) {
 // clock the unguarded code gets past the clock gate and dereferences the null pointer: a crash, not
 // an assertion failure -- which is exactly the point of reaching it.
 TEST(FetchAccountEntryGuards, NullCredentialsFailsClosedEvenWithAFreshClock) {
-    BinancePrivateRestClient client(EnvironmentBinding::testnet(), nullptr);
+    RestRateLimitFreeze freeze;
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), nullptr, freeze);
     hy::BinancePrivateRestClientTestHooks::publish_fresh_clock(client);
     AccountSnapshot out = sentinel_snapshot(1);
     EXPECT_EQ(client.fetch_account(out), PrivateRestError::SigningFailed);
@@ -4529,7 +4805,8 @@ TEST(FetchAccountEntryGuards, NullCredentialsFailsClosedEvenWithAFreshClock) {
 }
 
 TEST(FetchAccountEntryGuards, NullCredentialsFailsClosedWithAUidToo) {
-    BinancePrivateRestClient client(EnvironmentBinding::testnet(), nullptr);
+    RestRateLimitFreeze freeze;
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), nullptr, freeze);
     hy::BinancePrivateRestClientTestHooks::publish_fresh_clock(client);
     AccountSnapshot out = sentinel_snapshot(1);
     std::uint64_t uid = 4242;
@@ -4558,12 +4835,13 @@ protected:
                                                   fixture_path("test_leaf_key_testnet_host.pem"),
                                                   200, hy::test_helpers::current_server_time_body()};
     PrivateRestConfig cfg_;
+    RestRateLimitFreeze freeze_;
     std::unique_ptr<BinancePrivateRestClient> client_;
 
     void SetUp() override {
         BoundCredentialsFixture::SetUp();
         cfg_.port = std::to_string(server_.port());
-        client_ = std::make_unique<BinancePrivateRestClient>(blocked_testnet_binding(), make_creds());
+        client_ = std::make_unique<BinancePrivateRestClient>(blocked_testnet_binding(), make_creds(), freeze_);
         use_fixtures(*client_);
         hy::BinancePrivateRestClientTestHooks::publish_fresh_clock(*client_);
     }
@@ -4606,7 +4884,8 @@ TEST_F(BlockedEndpointFixture, SubmitOrderIsRefusedAndNothingReachesTheNetwork) 
 // The control: the genuine binding passes its own check, so the tests above are not passing
 // because the whole client is broken.
 TEST_F(BlockedEndpointFixture, TheGenuineBindingStillReachesTheNetwork) {
-    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds());
+    RestRateLimitFreeze freeze;
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), freeze);
     use_fixtures(client);
     EXPECT_EQ(client.sync_clock(cfg_), PrivateRestError::None);
     EXPECT_EQ(server_.requests().size(), 1u);
@@ -4634,7 +4913,8 @@ TEST_F(BoundCredentialsFixture, SyncClockPublishesAnOffsetInsideTheRecvWindowEve
         hy::test_helpers::TlsResponseAcceptor server(
             fixture_path("test_leaf_cert_testnet_host.pem"),
             fixture_path("test_leaf_key_testnet_host.pem"), 200, server_time_body_offset_by(delta));
-        BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds());
+        RestRateLimitFreeze freeze;
+        BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), freeze);
         use_fixtures(client);
         PrivateRestConfig cfg;
         cfg.port = std::to_string(server.port());
@@ -4655,7 +4935,8 @@ TEST_F(BoundCredentialsFixture, SyncClockRefusesAnOffsetBeyondTheRecvWindowAndPu
         hy::test_helpers::TlsResponseAcceptor server(
             fixture_path("test_leaf_cert_testnet_host.pem"),
             fixture_path("test_leaf_key_testnet_host.pem"), 200, server_time_body_offset_by(delta));
-        BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds());
+        RestRateLimitFreeze freeze;
+        BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), freeze);
         use_fixtures(client);
         PrivateRestConfig cfg;
         cfg.port = std::to_string(server.port());
@@ -4672,7 +4953,8 @@ TEST_F(BoundCredentialsFixture, ARefusedSyncLeavesThePreviouslyPublishedSnapshot
     hy::test_helpers::TlsResponseAcceptor good(
         fixture_path("test_leaf_cert_testnet_host.pem"),
         fixture_path("test_leaf_key_testnet_host.pem"), 200, server_time_body_offset_by(0));
-    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds());
+    RestRateLimitFreeze freeze;
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), freeze);
     use_fixtures(client);
     PrivateRestConfig good_cfg;
     good_cfg.port = std::to_string(good.port());
@@ -4700,7 +4982,8 @@ TEST_F(BoundCredentialsFixture, ARefusedOffsetLeavesEverySignedCallFailingClosed
     hy::test_helpers::TlsResponseAcceptor time_server(
         fixture_path("test_leaf_cert_testnet_host.pem"),
         fixture_path("test_leaf_key_testnet_host.pem"), 200, server_time_body_offset_by(3'600'000));
-    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds());
+    RestRateLimitFreeze freeze;
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), freeze);
     use_fixtures(client);
     PrivateRestConfig sync_cfg;
     sync_cfg.port = std::to_string(time_server.port());
@@ -4739,6 +5022,7 @@ class BudgetedClientFixture : public BoundCredentialsFixture {
 protected:
     hy::SpotRateLimitTracker tracker_;
     std::unique_ptr<hy::test_helpers::TlsResponseAcceptor> server_;
+    RestRateLimitFreeze freeze_;
     std::unique_ptr<BinancePrivateRestClient> client_;
     PrivateRestConfig cfg_;
 
@@ -4750,7 +5034,7 @@ protected:
             fixture_path("test_leaf_cert_testnet_host.pem"), fixture_path("test_leaf_key_testnet_host.pem"), 200,
             std::move(body));
         cfg_.port = std::to_string(server_->port());
-        client_ = std::make_unique<BinancePrivateRestClient>(EnvironmentBinding::testnet(), make_creds(), &tracker_);
+        client_ = std::make_unique<BinancePrivateRestClient>(EnvironmentBinding::testnet(), make_creds(), freeze_, &tracker_);
         use_fixtures(*client_);
         hy::BinancePrivateRestClientTestHooks::publish_fresh_clock(*client_);
     }
@@ -4849,7 +5133,8 @@ TEST_F(BudgetedClientFixture, SubmitOrderIsCountedByTheOrchestratorNotByTheClien
 TEST_F(BudgetedClientFixture, ACallThatFailsClosedBeforeTheNetworkCostsNothing) {
     wire(20, "{}");  // the Reconciliation lane holds exactly 20 weight; raw requests and ORDERS are ample
     {
-        BinancePrivateRestClient blocked(blocked_testnet_binding(), make_creds(), &tracker_);
+        RestRateLimitFreeze freeze;
+        BinancePrivateRestClient blocked(blocked_testnet_binding(), make_creds(), freeze, &tracker_);
         use_fixtures(blocked);
         hy::BinancePrivateRestClientTestHooks::publish_fresh_clock(blocked);
         hy::AccountSnapshot account;
@@ -4862,7 +5147,8 @@ TEST_F(BudgetedClientFixture, ACallThatFailsClosedBeforeTheNetworkCostsNothing) 
                   QueryOutcome::NotSent);
     }
     {
-        BinancePrivateRestClient stale(EnvironmentBinding::testnet(), make_creds(), &tracker_);
+        RestRateLimitFreeze freeze;
+        BinancePrivateRestClient stale(EnvironmentBinding::testnet(), make_creds(), freeze, &tracker_);
         use_fixtures(stale);  // no fresh clock was ever published for this one
         hy::AccountSnapshot account;
         EXPECT_EQ(stale.fetch_account(account, cfg_), PrivateRestError::ClockNotFresh);
@@ -4876,7 +5162,8 @@ TEST_F(BudgetedClientFixture, ACallThatFailsClosedBeforeTheNetworkCostsNothing) 
 TEST_F(BoundCredentialsFixture, AClientWithoutATrackerIsNotCountedAndNotRefused) {
     // the pre-H1 default, unchanged: no tracker wired in means no local rate-limit awareness (explicitly
     // Unaccounted in the permit), and the existing success-path tests above are all this shape
-    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds());
+    RestRateLimitFreeze freeze;
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), freeze);
     use_fixtures(client);
     for (int i = 0; i < 50; ++i) {
         // A fresh responder per call: its body carries the time of its own construction. One responder for all 50
@@ -4920,7 +5207,8 @@ TEST_F(BoundCredentialsFixture, TheServerTimeAnswerIsReadUpToItsCapAndNotOneByte
         hy::test_helpers::TlsResponseAcceptor server(
             fixture_path("test_leaf_cert_testnet_host.pem"), fixture_path("test_leaf_key_testnet_host.pem"), 200,
             padded_to(hy::test_helpers::current_server_time_body(), total));
-        BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds());
+        RestRateLimitFreeze freeze;
+        BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), freeze);
         use_fixtures(client);
         PrivateRestConfig cfg;
         cfg.port = std::to_string(server.port());
@@ -4934,7 +5222,8 @@ TEST_F(BoundCredentialsFixture, ASignedAnswerIsReadUpToItsCapAndNotOneByteMore) 
         hy::test_helpers::TlsResponseAcceptor server(
             fixture_path("test_leaf_cert_testnet_host.pem"), fixture_path("test_leaf_key_testnet_host.pem"), 200,
             padded_to(kPaddedAccountBody, total));
-        BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds());
+        RestRateLimitFreeze freeze;
+        BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), freeze);
         use_fixtures(client);
         hy::BinancePrivateRestClientTestHooks::publish_fresh_clock(client);
         PrivateRestConfig cfg;
@@ -4953,7 +5242,8 @@ TEST_F(BoundCredentialsFixture, TheExchangeInfoAnswerIsReadUpToOneMiBAndNotOneBy
         hy::test_helpers::TlsResponseAcceptor server(
             fixture_path("test_leaf_cert_testnet_host.pem"), fixture_path("test_leaf_key_testnet_host.pem"), 200,
             padded_to(kPaddedExchangeInfoBody, total));
-        BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds());
+        RestRateLimitFreeze freeze;
+        BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), freeze);
         use_fixtures(client);
         PrivateRestConfig cfg;
         cfg.port = std::to_string(server.port());
@@ -4976,7 +5266,8 @@ TEST_F(BoundCredentialsFixture, ThePolicyCeilingBoundsTheReadBelowTheCapOfTheKin
         hy::test_helpers::TlsResponseAcceptor server(
             fixture_path("test_leaf_cert_testnet_host.pem"), fixture_path("test_leaf_key_testnet_host.pem"), 200,
             padded_to(hy::test_helpers::current_server_time_body(), total));
-        BinancePrivateRestClient client(tight, make_creds());
+        RestRateLimitFreeze freeze;
+        BinancePrivateRestClient client(tight, make_creds(), freeze);
         use_fixtures(client);
         PrivateRestConfig cfg;
         cfg.port = std::to_string(server.port());
@@ -4988,7 +5279,8 @@ TEST_F(BoundCredentialsFixture, ThePolicyCeilingBoundsTheReadBelowTheCapOfTheKin
     hy::test_helpers::TlsResponseAcceptor server(
         fixture_path("test_leaf_cert_testnet_host.pem"), fixture_path("test_leaf_key_testnet_host.pem"), 200,
         padded_to(hy::test_helpers::current_server_time_body(), kCeiling + 1));
-    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds());
+    RestRateLimitFreeze freeze;
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), freeze);
     use_fixtures(client);
     PrivateRestConfig cfg;
     cfg.port = std::to_string(server.port());
@@ -4999,8 +5291,9 @@ TEST_F(BoundCredentialsFixture, AZeroPolicyCeilingRefusesEveryNetworkMethodBefor
     hy::test_helpers::TlsResponseAcceptor server(
         fixture_path("test_leaf_cert_testnet_host.pem"), fixture_path("test_leaf_key_testnet_host.pem"), 200,
         hy::test_helpers::current_server_time_body());
+    RestRateLimitFreeze freeze;
     BinancePrivateRestClient client(
-        hy::EnvironmentBindingTestHooks::with_max_response_bytes(EnvironmentBinding::testnet(), 0), make_creds());
+        hy::EnvironmentBindingTestHooks::with_max_response_bytes(EnvironmentBinding::testnet(), 0), make_creds(), freeze);
     use_fixtures(client);
     hy::BinancePrivateRestClientTestHooks::publish_fresh_clock(client);
     PrivateRestConfig cfg;
@@ -5264,7 +5557,8 @@ TEST_F(BoundCredentialsFixture, SubmitOrderRefusesLocallyBeforeAnythingIsSentAnd
         fixture_path("test_leaf_cert_testnet_host.pem"),
         fixture_path("test_leaf_key_testnet_host.pem"), 200,
         hy::test_helpers::current_server_time_body());
-    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds());
+    RestRateLimitFreeze freeze;
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), freeze);
     use_fixtures(client);
     PrivateRestConfig sync_cfg;
     sync_cfg.port = std::to_string(time_server.port());
@@ -5315,7 +5609,8 @@ TEST_F(BoundCredentialsFixture, SubmitOrderRefusesLocallyBeforeAnythingIsSentAnd
 }
 
 TEST_F(BoundCredentialsFixture, SubmitOrderWithoutAFreshClockReportsTheCompleteFailureShape) {
-    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds());
+    RestRateLimitFreeze freeze;
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), freeze);
     expect_untrusted_submit_reply(client.submit_order("coid-no-clock", 1, OrderSide::Buy, OrderType::Limit, 5'000'012, 100'000, make_btcusdt_rules()),
                                   "no clock sync");
 }
@@ -5391,7 +5686,8 @@ protected:
                           }
                           return Server::Reply::answer(404, "{}");
                       });
-        BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), &limiter);
+        RestRateLimitFreeze freeze;
+        BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), freeze, &limiter);
         use_fixtures(client);
         hy::BinancePrivateRestClientTestHooks::publish_fresh_clock(client);
         EXPECT_TRUE(client.set_account_scope(scope_of({"BTC", "USDT"})));
@@ -5422,7 +5718,8 @@ protected:
         hy::SpotRateLimitTracker limiter;
         EXPECT_TRUE(limiter.configure(1000, 0, 1000, 0, 1000, 0));
         const auto server = make_server(200);
-        BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), &limiter);
+        RestRateLimitFreeze freeze;
+        BinancePrivateRestClient client(EnvironmentBinding::testnet(), make_creds(), freeze, &limiter);
         use_fixtures(client);
         hy::BinancePrivateRestClientTestHooks::publish_fresh_clock(client);
         EXPECT_TRUE(client.set_account_scope(scope_of({"BTC", "USDT"})));

@@ -131,6 +131,8 @@ enum class Reason : std::int64_t {
     PreconditionsChanged = 38,
     TradeScopeInvalidated = 39,
     AccountPeriodChanged = 40,
+    SendsFrozen = 41,            // the exchange answered 429/418 and the wait is not over: refused before the claim
+    SendsFrozenAfterClaim = 42,  // ...and the freeze arrived after the claim: the port refused before the first byte
 };
 
 // What the owner of a class A order knows of it: its Intent frame was acknowledged and NOTHING else happened -- no Prepared frame, no

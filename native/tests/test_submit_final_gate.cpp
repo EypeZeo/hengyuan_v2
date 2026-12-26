@@ -140,6 +140,7 @@ enum class PreparedMutation : std::uint8_t {
     ReconfigureLimiter,
     MutateContextOrder,
     ChangeRulesVersion,
+    FreezeSends,
 };
 
 struct MutationState {
@@ -159,6 +160,7 @@ struct MutationState {
     bool invoked{false};
     bool limiter_configured{false};
     bool replacement_registered{false};
+    bool sends_frozen{false};
     hy::PersistentResetResult scope_reset_result{hy::PersistentResetResult::StateChanged};
 };
 
@@ -215,6 +217,7 @@ void mutate_after_prepared(void* user_data, const AuditRecord&) noexcept {
             state.context->qty_ticks = 20;
             break;
         case PreparedMutation::ChangeRulesVersion: ++state.rules->rules_version; break;
+        case PreparedMutation::FreezeSends: state.sends_frozen = true; break;
     }
 }
 
@@ -266,6 +269,12 @@ protected:
         ctx_.monotonic_clock = &clock_;
         ctx_.authorization_ttl_ms = 100;
         ASSERT_TRUE(rate_limiter_.configure(1, 0, 1, 0, 1, 0, hy::RateLimitBudgetSplit{100, 0, 0}));
+        ctx_.submit_port.sends_frozen_fn = &SubmitFinalGateTest::sends_frozen;
+    }
+
+    // The 429/418 freeze as the submit port reports it; the port's user_data is the base fixture.
+    static bool sends_frozen(void* user_data) {
+        return static_cast<SubmitFinalGateTest*>(static_cast<NeverSentOrchestratorFixture*>(user_data))->mutation_.sends_frozen;
     }
 
     void use_dynamic_readiness() noexcept { ctx_.readiness = &dynamic_readiness_.readiness(); }
@@ -298,7 +307,8 @@ protected:
         fake_audit_.hook_user_data = &mutation_;
     }
 
-    OrchestratorResult run_refusal(Reason reason, ClosureAppendStatus status = ClosureAppendStatus::Appended) {
+    // `submit_calls`: 0 for a refusal before the claim; 1 when the port itself was called and proved that it wrote nothing. Everything else is the same.
+    OrchestratorResult run_refusal(Reason reason, ClosureAppendStatus status = ClosureAppendStatus::Appended, std::size_t submit_calls = 0) {
         fake_audit_.closure_status = status;
         if (status == ClosureAppendStatus::NotWired) ctx_.durable_audit.closure_fn = nullptr;
         const OrchestratorResult result = hy::orchestrate_submit(ctx_);
@@ -307,7 +317,7 @@ protected:
         EXPECT_EQ(result.closure, status);
         EXPECT_EQ(intent_orphan_budget_.total(), 0u) << "a Prepared class-B refusal is never an Intent orphan";
         EXPECT_TRUE(mutation_.invoked);
-        EXPECT_EQ(submit_calls_, 0u);
+        EXPECT_EQ(submit_calls_, submit_calls);
         EXPECT_EQ(fake_audit_.trace[0].record.event_type, AuditEventType::OrderIntentCreated);
         EXPECT_EQ(fake_audit_.trace[1].record.event_type, AuditEventType::OrderSubmitPrepared);
         EXPECT_EQ(fake_audit_.trace[1].durable_status, hy::AuditAppendResult::Status::Acked);
@@ -589,6 +599,50 @@ TEST_F(SubmitFinalGateTest, RefusedClosureRetainsSubmittingResources) {
     (void)run_refusal(Reason::ReadinessRevoked, ClosureAppendStatus::Refused);
 }
 
+// --- the 429/418 freeze (L4 7.3): before the frames, before the claim, after the claim ---
+
+TEST_F(SubmitFinalGateTest, AFreezeKnownAtTheRateLimitGateWritesNothingForTheOrder) {
+    mutation_.sends_frozen = true;
+    const auto result = hy::orchestrate_submit(ctx_);
+    EXPECT_EQ(result.gate, OrchestratorGate::RateLimitExhausted);
+    EXPECT_FALSE(result.final_refusal.has_value());
+    EXPECT_EQ(result.order.state, OrderState::Intent);
+    EXPECT_EQ(fake_audit_.durable_append_calls, 0u);
+    EXPECT_EQ(submit_calls_, 0u);
+    EXPECT_EQ(in_flight_.count(), 0u);
+    EXPECT_TRUE(rate_limiter_.can_send_order(hy::RateLimitLane::Strategy, 1));
+    ASSERT_GT(audit_.count(), 0u);
+    const AuditRecord* last = audit_.at(audit_.count() - 1);
+    ASSERT_NE(last, nullptr);
+    EXPECT_EQ(last->event_type, AuditEventType::RateLimitApproaching);
+    EXPECT_NE(std::string_view(last->detail_msg).find("429/418"), std::string_view::npos) << "an operator can tell it from an empty budget";
+}
+
+TEST_F(SubmitFinalGateTest, AFreezeThatArrivesAfterPreparedRefusesThePreparedOrder) {
+    arm_mutation(PreparedMutation::FreezeSends);
+    const auto result = run_refusal(Reason::SendsFrozen);
+    EXPECT_EQ(result.not_ready_reason, hy::NotReadyReason::FinalCheckFailed);
+}
+
+TEST_F(SubmitFinalGateTest, APortThatProvesNothingWasSentAfterTheClaimClosesTheOrderAsNeverSent) {
+    submit_response_ = {hy::SubmitOutcome::NotSent, 0, -1};
+    arm_mutation(PreparedMutation::None);
+    const auto result = run_refusal(Reason::SendsFrozenAfterClaim, ClosureAppendStatus::Appended, 1);
+    EXPECT_EQ(result.not_ready_reason, hy::NotReadyReason::None) << "the claim had been won";
+}
+
+TEST_F(SubmitFinalGateTest, WithoutAnAcknowledgedClosureTheUnsentOrderKeepsItsSlotFillContextAndReservation) {
+    submit_response_ = {hy::SubmitOutcome::NotSent, 0, -1};
+    arm_mutation(PreparedMutation::None);
+    (void)run_refusal(Reason::SendsFrozenAfterClaim, ClosureAppendStatus::Failed, 1);
+}
+
+TEST_F(SubmitFinalGateTest, AnUnsentOrderIsNotReleasedWhenClosuresAreNotEnabled) {
+    submit_response_ = {hy::SubmitOutcome::NotSent, 0, -1};
+    arm_mutation(PreparedMutation::None);
+    (void)run_refusal(Reason::SendsFrozenAfterClaim, ClosureAppendStatus::NotEnabled, 1);
+}
+
 TEST_F(SubmitFinalGateTest, FailedPreparedAppendDoesNotClaimAuthorizationOrWriteClosure) {
     arm_mutation(PreparedMutation::AuthorityRevoke);
     fake_audit_.prepared_should_fail = true;
@@ -674,6 +728,25 @@ TEST_F(SubmitFinalGateDurableTest, AcknowledgedClassBClosureIsRecoveredAsNeverSe
     EXPECT_EQ(sink_->recovery_status(), hy::RecoveryScanStatus::Clean);
     EXPECT_EQ(sink_->recovered_never_sent(), 1u);
     EXPECT_EQ(sink_->recovered_intent_orphans(), 0u);
+    EXPECT_TRUE(sink_->recovered_checkpoints().empty());
+}
+
+TEST_F(SubmitFinalGateDurableTest, AClosureWrittenAfterTheClaimIsRecoveredAsNeverSent) {
+    open_sink(8);
+    submit_response_ = {hy::SubmitOutcome::NotSent, 0, -1};
+    const auto result = hy::orchestrate_submit(ctx_);
+    ASSERT_EQ(result.gate, OrchestratorGate::FinalAuthorizationRefused);
+    ASSERT_EQ(result.final_refusal, Reason::SendsFrozenAfterClaim);
+    ASSERT_EQ(result.closure, ClosureAppendStatus::Appended);
+    ASSERT_EQ(result.order.state, OrderState::NeverSent);
+    EXPECT_EQ(sink_->frame_count(), 3u) << "Intent, Prepared, the closure: nothing says Ambiguous";
+    EXPECT_EQ(submit_calls_, 1u);
+    EXPECT_EQ(in_flight_.count(), 0u);
+
+    sink_.reset();
+    open_sink(8);
+    EXPECT_EQ(sink_->recovery_status(), hy::RecoveryScanStatus::Clean);
+    EXPECT_EQ(sink_->recovered_never_sent(), 1u);
     EXPECT_TRUE(sink_->recovered_checkpoints().empty());
 }
 

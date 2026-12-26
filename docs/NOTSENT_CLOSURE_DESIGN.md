@@ -49,7 +49,7 @@
 2. **对每一次撤销 R 与每个订单 o：要么 o 的 claim 线性化在 R 之前（o 可能已在途，撤销者必须按“可能已发出”处理，不得承诺撤回字节），要么 o 被拒绝。**“检查撤销”与“claim”必须是同一个线性化点；先查一遍再 claim 不构成证明（`5.9.2` 的“七次独立 load 后普通 call”）。
 3. S5 的同步实现由同一热线程持有订单、槽位与限流器。跨线程撤销与发送 claim 共同修改 `SubmitAuthority` 的一个原子 epoch：`claim(expected)` 通过 CAS 消费签发时的 epoch，`revoke()` 递增同一个值。撤销先发生时，原 claim 失败；claim 先发生时，订单进入可能已经发送的处理范围。计数达到上限后拒绝新授权。模型中的每订单决定状态由该 CAS 结果和编排器的单一分支表示。
 4. 授权同时绑定签发者、订阅代次、屏障 epoch 和熔断 revision；最终检查绑定原在途句柄的槽位代次与订单号。释放操作验证原句柄，迟到的结果不能释放复用后的槽位。当前授权由热线程直接消费；异步发送者须在实际消费线程重新实现相同的一次性判定与句柄校验。
-5. 取到 `Rejecting` 之后，同一个 COID **不得**再发送；取到 `SendClaimed` 之后，**不得**写 NotSent。
+5. 取到 `Rejecting` 之后，同一个 COID **不得**再发送；取到 `SendClaimed` 之后，**不得**写 NotSent，唯一的例外是 4.7 的限频冻结。
 
 ### 4.2.1 S5 的最终检查
 
@@ -94,6 +94,7 @@ WebSocket 会话在停止请求、连接错误、`serverShutdown` 或 `eventStre
 ### 4.7 不在本设计内
 
 - 跨越之后的 NotSent（“端口证明在第一个字节之前失败”）。claim 之后的失败一律沿用现有的 `Ambiguous` 路径；以后若要，端口必须返回一个定义极窄的 `NeverWritten` 结论，另开设计。
+  - **唯一已实现的例外（限频冻结，L4 §7.3）**：`SubmitOutcome::NotSent` 只表示“429/418 冻结在 claim 之后到达，端口在写出第一个字节之前拒绝了本单”。检查与写出在同一线程、中间没有挂起点，编排器在同一次调用里写 class B 闭合帧（`Reason::SendsFrozenAfterClaim`）；闭合帧未确认时订单保持 `Submitting` 并继续占用槽位。解析、连接、TLS、签名等其他写前失败仍走 `Ambiguous`。谁能返回它由 `test_never_sent_guard` 固定。`formal/notsent_closure.tla` 没有为这条路径建模。
 - 撤单、看门狗（1A.7 / 1A.8）、主机围栏（6.7）、日志层 / anchor / 目录同步的分层 ACK（F.6，PERF-01）。
 
 ## 5. 格式与版本

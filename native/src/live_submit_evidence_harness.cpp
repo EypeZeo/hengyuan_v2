@@ -77,6 +77,8 @@ SubmitResponse mock_submit(const char* /*coid*/, std::uint32_t /*sym*/,
         // ordering (Gate 1 catches it before call() is ever invoked). Included
         // only so this switch stays exhaustive under -Wswitch.
         case SubmitOutcome::StaleRulesVersion: return {SubmitOutcome::NetworkError, 0, -1};
+        // Only the 429/418 freeze of the real client answers this, and this mock was called.
+        case SubmitOutcome::NotSent: return {SubmitOutcome::NetworkError, 0, -1};
     }
     return {SubmitOutcome::NetworkError, 0, -1};
 }

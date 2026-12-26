@@ -707,6 +707,11 @@ TEST(VerifiedDrillHelpers, TheScriptedPortRecordsTheCallAndAnswersAsScripted) {
     r = detail::drill_submit("COID-1", 5, OrderSide::Buy, OrderType::Limit, 1, 1, rules, &s);
     EXPECT_EQ(r.outcome, SubmitOutcome::NetworkError);
     EXPECT_EQ(r.error_code, -1);
+    // NotSent is the real port's proof that no byte left; a script proves nothing of the sort.
+    s.answer = SubmitOutcome::NotSent;
+    r = detail::drill_submit("COID-1", 5, OrderSide::Buy, OrderType::Limit, 1, 1, rules, &s);
+    EXPECT_EQ(r.outcome, SubmitOutcome::NetworkError);
+    EXPECT_EQ(r.error_code, -1);
 
     EXPECT_EQ(detail::drill_rules_version(nullptr), kDrillRulesVersion);
 }

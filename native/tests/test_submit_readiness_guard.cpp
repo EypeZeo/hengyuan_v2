@@ -690,8 +690,9 @@ struct OrderGatePin {
 };
 
 const OrderGatePin kOrderGates[] = {
-    {"include/hengyuan/live_submit_orchestrator.hpp", 1, 5,
-     "orchestrate_submit(): captures confirmation once for both checks; validates the port before Intent and again after Prepared, checks its rules version, and calls it"},
+    {"include/hengyuan/live_submit_orchestrator.hpp", 1, 7,
+     "orchestrate_submit(): captures confirmation once for both checks; validates the port before Intent and again after Prepared, checks its rules version, asks it "
+     "twice whether the 429/418 freeze holds (Gate 8 and the final check), and calls it"},
     {"include/hengyuan/preflight_probe.hpp", 1, 1,
      "fill_preflight_order(): resets the confirmation to the default (not confirmed) and installs the mock port it is handed"},
     {"include/hengyuan/verified_dry_run_evidence.hpp", 8, 1,

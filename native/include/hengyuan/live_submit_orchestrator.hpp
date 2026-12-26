@@ -76,6 +76,11 @@ enum class SubmitOutcome : std::uint8_t {
     // the next free slot — RateLimited is out of scope for this round
     // (tools/spec_enum_diff.py tracks it as MISSING_IN_CODE, not a conflict).
     StaleRulesVersion = 5,
+    // The port PROVES that no byte of this order was written: today only the 429/418 freeze says so (rest_rate_limit_freeze.hpp), checked right
+    // before the write. The orchestrator closes the order as never sent on this answer, so a port that returns it for anything it is not sure of
+    // turns an order that may exist into one nobody looks for. A failure that is merely "probably before the send" is NetworkError.
+    // test_never_sent_guard.cpp pins who may return it.
+    NotSent = 6,
 };
 
 struct SubmitResponse {
@@ -93,10 +98,10 @@ struct SubmitResponse {
                                                           // was parsed (§4.2)
     std::int64_t filled_qty_ticks{0};
     std::int64_t avg_fill_price_ticks{0};
-    // Not populated this batch (no response-header parsing / 429 detection
-    // exists yet -- matches spot_rate_limit_budget.hpp's own already-landed
-    // "ABI reserved, not yet filled" precedent for the identically-shaped
-    // QueryResult::retry_after_* fields). retry_after_deadline_ms is ABSOLUTE
+    // Not populated: the private REST client reads Retry-After itself and keeps the
+    // wait in RestRateLimitFreeze (rest_rate_limit_freeze.hpp, steady clock), and it
+    // makes no UTC deadline up -- ABI reserved, like the identically-shaped
+    // QueryResult::retry_after_* fields. retry_after_deadline_ms is ABSOLUTE
     // UTC wall-clock ms, never a steady-clock value, per spec §4.1.
     bool retry_after_present{false};
     std::int64_t retry_after_deadline_ms{0};
@@ -127,6 +132,9 @@ struct SubmitPort {
     // check, or in-flight registration. Never used for wire formatting.
     using CurrentRulesVersionFn = std::uint32_t(*)(void* user_data);
 
+    // "Would fn refuse right now because the exchange answered 429/418 earlier?" Same kind of query: no side effect, no network.
+    using SendsFrozenFn = bool(*)(void* user_data);
+
     SubmitFn fn{nullptr};
     void* user_data{nullptr};
     // Placed after the two original fields (not between them) so existing
@@ -134,6 +142,9 @@ struct SubmitPort {
     // keep defaulting to nullptr here -- a real implementation must supply this
     // explicitly to get real version-fencing instead of the fail-closed default.
     CurrentRulesVersionFn current_rules_version_fn{nullptr};
+    // Appended last for the same reason. It only lets the orchestrator refuse an order before it writes frames for it; the refusal itself is fn's
+    // (SubmitOutcome::NotSent), so a port without it (a mock) loses no protection. make_binance_submit_port() always sets it.
+    SendsFrozenFn sends_frozen_fn{nullptr};
 
     SubmitResponse call(const char* coid, std::uint32_t sym,
                         OrderSide side, OrderType type,
@@ -151,6 +162,8 @@ struct SubmitPort {
         if (!current_rules_version_fn) return 0;
         return current_rules_version_fn(user_data);
     }
+
+    bool sends_frozen() const noexcept { return sends_frozen_fn != nullptr && sends_frozen_fn(user_data); }
 
     bool is_valid() const noexcept { return fn != nullptr; }
 };
@@ -263,8 +276,9 @@ enum class OrchestratorGate : std::uint8_t {
     SubmitPartialFill = 18,
     SubmitFilled = 19,
     // = 20 (SubmitRateLimited) remains deliberately unclaimed -- matches
-    // SubmitOutcome::RateLimited's own still-unclaimed status (see below):
-    // no header-parsing/429-detection exists yet to ever produce it.
+    // SubmitOutcome::RateLimited's own still-unclaimed status (see above): a 429/418
+    // answer to an order that was sent is a SubmitNetworkError (Ambiguous) like any
+    // other non-200, and freezes the next requests inside the REST client.
     //
     // = 21, not 18: matches the spec's own numbering exactly (spec line
     // 835-842 — SubmitPartialFill=18, SubmitFilled=19, SubmitRateLimited=20 sit
@@ -727,13 +741,17 @@ inline OrchestratorResult orchestrate_submit(OrchestratorContext& ctx) noexcept 
     // already out of budget, without charging weight for an attempt that may
     // still be rejected by CONFIRM/port-validity below. The real charge
     // happens at Gate 12c, right before the network call is actually made.
-    if (!ctx.rate_limiter ||
+    // The 429/418 freeze stops the order here as well: it can last days, and every
+    // attempt that got further would write an Intent frame and its closure.
+    const bool sends_frozen = ctx.submit_port.sends_frozen();
+    if (sends_frozen || !ctx.rate_limiter ||
         !ctx.rate_limiter->can_send_order(RateLimitLane::Strategy, ctx.order_weight)) {
         result.gate = OrchestratorGate::RateLimitExhausted;
         AuditRecord ar{};
         ar.timestamp_ms = ctx.now_ms;
         ar.event_type = AuditEventType::RateLimitApproaching;
         ar.mode = ctx.mode;
+        if (sends_frozen) ar.set_detail("HTTP 429/418 freeze - no signed request leaves");
         ctx.audit->append(ar);
         return result;
     }
@@ -1043,6 +1061,8 @@ inline OrchestratorResult orchestrate_submit(OrchestratorContext& ctx) noexcept 
                        !ctx.durable_audit.is_valid() || ctx.durable_audit.fenced() || !ctx.submit_port.is_valid() ||
                        ctx.submit_port.current_rules_version() != result.order.rules_snapshot_at_submit.rules_version) {
                 final_refusal = never_sent::Reason::PreconditionsChanged;
+            } else if (ctx.submit_port.sends_frozen()) {
+                final_refusal = never_sent::Reason::SendsFrozen;
             }
         }
         return !final_refusal.has_value();
@@ -1065,10 +1085,12 @@ inline OrchestratorResult orchestrate_submit(OrchestratorContext& ctx) noexcept 
     if (result.not_ready_reason != NotReadyReason::None && !final_refusal) {
         final_refusal = never_sent::Reason::ReadinessRevoked;
     }
-    if (final_refusal) {
+    // A prepared order nothing was written of: close it durably, and only an acknowledged closure gives back the slot, the fill context and the
+    // reservation. Two callers: the refusals above, before the claim, and the port's own proof after it (SubmitOutcome::NotSent below).
+    const auto close_unsent_prepared = [&](never_sent::Reason reason) noexcept {
         result.gate = OrchestratorGate::FinalAuthorizationRefused;
-        result.final_refusal = *final_refusal;
-        result.closure = detail::close_never_sent(ctx, intent_frame, *final_refusal, result.order);
+        result.final_refusal = reason;
+        result.closure = detail::close_never_sent(ctx, intent_frame, reason, result.order);
         if (result.closure == ClosureAppendStatus::Appended) {
             const bool released = slot_owner->mark_resolved_handle(in_flight_handle, coid.view());
             if (fill_owner && (released || !slot_owner->is_in_flight(coid.view()))) {
@@ -1076,6 +1098,9 @@ inline OrchestratorResult orchestrate_submit(OrchestratorContext& ctx) noexcept 
             }
             reservation_owner->release_order(*reservation);
         }
+    };
+    if (final_refusal) {
+        close_unsent_prepared(*final_refusal);
         return result;
     }
     {
@@ -1282,6 +1307,13 @@ inline OrchestratorResult orchestrate_submit(OrchestratorContext& ctx) noexcept 
                 // error-reporting channel back to the caller.
                 (void)ctx.to_reconcile->try_push(ReconcileIngress{in_flight_handle, result.order});
             }
+            break;
+        }
+
+        case SubmitOutcome::NotSent: {
+            // The 429/418 freeze arrived after the claim, while the port was still connecting, and the port refused before the first byte
+            // (docs/NOTSENT_CLOSURE_DESIGN.md 4.7). Never Ambiguous: there is nothing at the exchange to ask about.
+            close_unsent_prepared(never_sent::Reason::SendsFrozenAfterClaim);
             break;
         }
 

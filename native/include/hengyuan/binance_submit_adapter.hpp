@@ -68,12 +68,19 @@ inline std::uint32_t composite_current_rules_version_adapter(void* user_data) no
     return ctx->registry->current_rules_version();
 }
 
+// Bridges SubmitAdapterContext to SubmitPort::SendsFrozenFn. Nothing wired = nothing that could be frozen; composite_submit_order_adapter() refuses
+// such a context on its own.
+inline bool composite_sends_frozen_adapter(void* user_data) noexcept {
+    const auto* ctx = static_cast<const SubmitAdapterContext*>(user_data);
+    return ctx != nullptr && ctx->client != nullptr && ctx->client->signed_sends_frozen();
+}
+
 // Production wiring: `SubmitPort port = make_binance_submit_port(submit_ctx);` where
 // `submit_ctx` is a named lvalue that outlives `port`. Lvalue-only on purpose -- see the
 // deleted rvalue overload immediately below.
 inline SubmitPort make_binance_submit_port(SubmitAdapterContext& ctx) noexcept {
     return SubmitPort{&composite_submit_order_adapter, static_cast<void*>(&ctx),
-                       &composite_current_rules_version_adapter};
+                       &composite_current_rules_version_adapter, &composite_sends_frozen_adapter};
 }
 
 // Deleted to prevent binding a temporary SubmitAdapterContext: a temporary constructed

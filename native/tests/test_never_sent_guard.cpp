@@ -31,6 +31,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <map>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -269,7 +270,13 @@ TEST(NeverSentGuard, TheClosureWriterIsReachedOnlyThroughThePortAndReviewedRunti
                          {{kSink, 1, "the definition"},
                           {kPort, 1, "the port's method: a null function pointer answers NotWired"},
                           {kOrchestrator, 2, "the sink adapter of the port, and detail::close_never_sent() (the one caller)"}});
-    expect_named_only_in("close_never_sent", {{kOrchestrator, 3, "the generic definition, its class-A wrapper, and the S5 final authorization refusal"}});
+    expect_named_only_in("close_never_sent", {{kOrchestrator, 3, "the generic definition, its class-A wrapper, and close_unsent_prepared() (class B)"}});
+    // Class B has two callers since the 429/418 freeze (L4 7.3): the S5 final authorization refusal, before the claim, and the port's own proof
+    // after it that the order was not written (docs/NOTSENT_CLOSURE_DESIGN.md 4.7). A third one needs a proof of its own.
+    expect_named_only_in("close_unsent_prepared", {{kOrchestrator, 3, "the definition, the final refusal, and case SubmitOutcome::NotSent"}});
+    expect_named_only_in("SendsFrozenAfterClaim", {{kRules, 1, "the enumerator"},
+                                                   {kOrchestrator, 1, "case SubmitOutcome::NotSent"},
+                                                   {"include/hengyuan/never_sent_runtime_budget.hpp", 1, "its budget class"}});
     expect_named_only_in("close_class_a_never_sent",
                          {{kOrchestrator, 10, "the class-A wrapper and local refusals, including the account policy"}});
     // The frame is built and judged in one place: the rules header's class_a_* functions, used by the orchestrator's helper alone.
@@ -287,6 +294,28 @@ TEST(NeverSentGuard, TheClosureWriterIsReachedOnlyThroughThePortAndReviewedRunti
     EXPECT_NE(function_body(sink->code, "append_never_sent").find("never_sent_writes_ != NeverSentWrites::Enabled"),
               std::string::npos)
         << "the writer's first check refuses everything but Enabled";
+}
+
+TEST(NeverSentGuard, OnlyTheRestClientsOwnFreezeRefusalMaySayThatASubmittedOrderWasNotSent) {
+    // SubmitOutcome::NotSent makes the orchestrator close an order as never sent AFTER the claim, so whoever returns it must have proof that no byte
+    // left. Today that is submit_order() alone, for the 429/418 freeze: refused on entry, and refused by the check right before the write.
+    constexpr const char* kPrivateRest = "include/hengyuan/binance_private_rest.hpp";
+    std::map<std::string, std::size_t> named;
+    for (const SourceFile& f : production_sources()) {
+        std::size_t n = 0;
+        for (std::size_t at = f.code.find("SubmitOutcome::NotSent"); at != std::string::npos; at = f.code.find("SubmitOutcome::NotSent", at + 1)) ++n;
+        if (n != 0) named[f.rel] = n;
+    }
+    EXPECT_EQ(named, (std::map<std::string, std::size_t>{
+                         {kPrivateRest, 2},                                    // the two returns, pinned below
+                         {kOrchestrator, 1},                                   // the case that closes the order
+                         {"include/hengyuan/verified_dry_run_evidence.hpp", 1},  // a script may not say it: mapped to NetworkError
+                         {kEvidenceHarness, 1},                                // likewise
+                     }));
+    const SourceFile* rest = find_source(kPrivateRest);
+    ASSERT_NE(rest, nullptr);
+    EXPECT_NE(rest->code.find("if (freeze_.frozen()) [[unlikely]] return {SubmitOutcome::NotSent, 0, -1};"), std::string::npos);
+    EXPECT_NE(rest->code.find("if (*error == PrivateRestError::RateLimitFrozen) return {SubmitOutcome::NotSent, 0, -1};"), std::string::npos);
 }
 
 TEST(NeverSentGuard, TheResolvedPredicateIsAppliedByTheRecoveryScanAlone) {

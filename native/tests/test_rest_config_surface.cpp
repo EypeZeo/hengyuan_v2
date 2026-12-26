@@ -18,8 +18,10 @@
 
 #include "test_helpers/rest_test_seam_builder.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -31,6 +33,7 @@ using hy::PrivateRestConfig;
 using hy::PublicRestConfig;
 using hy::RateLimitPermit;
 using hy::ResponseKind;
+using hy::RestRateLimitFreeze;
 using hy::RestSnapshotConfig;
 using hy::RestTestSeam;
 using hy::RestTestSeamBuilder;
@@ -67,6 +70,8 @@ template <class... A>
 constexpr bool server_time_coro_callable = requires(A... a) { hy::detail::fetch_server_time_coro(a...); };
 template <class... A>
 constexpr bool signed_body_coro_callable = requires(A... a) { hy::detail::fetch_signed_body_coro(a...); };
+template <class... A>
+constexpr bool signed_raw_coro_callable = requires(A... a) { hy::detail::fetch_signed_raw_coro(a...); };
 template <class... A>
 constexpr bool public_body_coro_callable = requires(A... a) { hy::detail::fetch_public_body_coro(a...); };
 template <class... A>
@@ -169,9 +174,9 @@ TEST(RestFreezeGuardTypes, TheServerTimeCoroutineTakesAPermitAndNoHostString) {
 }
 
 TEST(RestFreezeGuardTypes, TheSignedBodyCoroutineTakesAPermitAndNoHostString) {
-    EXPECT_TRUE((signed_body_coro_callable<EndpointPermit, RateLimitPermit, std::string, std::string,
+    EXPECT_TRUE((signed_body_coro_callable<EndpointPermit, RateLimitPermit, RestRateLimitFreeze&, std::string, std::string,
                                            PrivateRestConfig, RestTestSeam>));
-    EXPECT_FALSE((signed_body_coro_callable<std::string, RateLimitPermit, std::string, std::string,
+    EXPECT_FALSE((signed_body_coro_callable<std::string, RateLimitPermit, RestRateLimitFreeze&, std::string, std::string,
                                             PrivateRestConfig, RestTestSeam>));
     EXPECT_FALSE((signed_body_coro_callable<std::string, std::string, std::string, PrivateRestConfig>))
         << "the pre-fix shape";
@@ -206,7 +211,7 @@ TEST(RestFreezeGuardTypes, ThePermitCannotBeIssuedWithoutTheKindOfAnswerItIsFor)
 TEST(RestFreezeGuardTypes, ThePrivateClientCoroutinesCannotBeCalledWithoutABudgetPermit) {
     EXPECT_FALSE((server_time_coro_callable<EndpointPermit, PrivateRestConfig, RestTestSeam>))
         << "the pre-slice-4 shape: a request nobody counted";
-    EXPECT_FALSE((signed_body_coro_callable<EndpointPermit, std::string, std::string, PrivateRestConfig,
+    EXPECT_FALSE((signed_body_coro_callable<EndpointPermit, RestRateLimitFreeze&, std::string, std::string, PrivateRestConfig,
                                             RestTestSeam>))
         << "the pre-slice-4 shape: a request nobody counted";
     EXPECT_FALSE(
@@ -217,10 +222,37 @@ TEST(RestFreezeGuardTypes, ThePrivateClientCoroutinesCannotBeCalledWithoutABudge
 TEST(RestFreezeGuardTypes, ThePrivateClientCoroutinesCannotBeHandedANumberAsABudget) {
     EXPECT_FALSE((server_time_coro_callable<EndpointPermit, std::uint32_t, PrivateRestConfig, RestTestSeam>));
     EXPECT_FALSE((server_time_coro_callable<EndpointPermit, bool, PrivateRestConfig, RestTestSeam>));
-    EXPECT_FALSE((signed_body_coro_callable<EndpointPermit, std::uint32_t, std::string, std::string,
+    EXPECT_FALSE((signed_body_coro_callable<EndpointPermit, std::uint32_t, RestRateLimitFreeze&, std::string, std::string,
                                             PrivateRestConfig, RestTestSeam>));
     EXPECT_FALSE((public_body_coro_callable<EndpointPermit, std::uint32_t, std::string, PrivateRestConfig,
                                             RestTestSeam>));
+}
+
+// --- FI-012 / FI-013: no signed request without the 429/418 freeze ------------------------------------------
+//
+// The client and both signed coroutines take the process's RestRateLimitFreeze by non-const reference, without a default: leaving it out, handing
+// over a null, or handing over a temporary (a private freeze nobody else sees) does not compile.
+
+TEST(RestFreezeGuardTypes, TheSignedCoroutinesCannotBeCalledWithoutTheRateLimitFreeze) {
+    EXPECT_TRUE((signed_raw_coro_callable<EndpointPermit, RateLimitPermit, RestRateLimitFreeze&, std::string, std::string, PrivateRestConfig,
+                                          RestTestSeam, hy::RestReadDiagnostics*>));
+    EXPECT_FALSE((signed_raw_coro_callable<EndpointPermit, RateLimitPermit, std::string, std::string, PrivateRestConfig, RestTestSeam,
+                                           hy::RestReadDiagnostics*>));
+    EXPECT_FALSE((signed_body_coro_callable<EndpointPermit, RateLimitPermit, std::string, std::string, PrivateRestConfig, RestTestSeam>));
+}
+
+TEST(RestFreezeGuardTypes, ThePrivateClientCannotBeMadeWithoutTheRateLimitFreeze) {
+    using Client = hy::BinancePrivateRestClient;
+    using Creds = std::unique_ptr<hy::BoundHmacCredentials>;
+    EXPECT_TRUE((std::is_constructible_v<Client, EnvironmentBinding, Creds, RestRateLimitFreeze&>));
+    EXPECT_TRUE((std::is_constructible_v<Client, EnvironmentBinding, Creds, RestRateLimitFreeze&, hy::SpotRateLimitTracker*>));
+    EXPECT_FALSE((std::is_constructible_v<Client, EnvironmentBinding, Creds>)) << "the shape before the freeze existed";
+    EXPECT_FALSE((std::is_constructible_v<Client, EnvironmentBinding, Creds, hy::SpotRateLimitTracker*>));
+    EXPECT_FALSE((std::is_constructible_v<Client, EnvironmentBinding, Creds, std::nullptr_t>));
+    EXPECT_FALSE((std::is_constructible_v<Client, EnvironmentBinding, Creds, RestRateLimitFreeze>)) << "a temporary would dangle";
+    EXPECT_FALSE(std::is_copy_constructible_v<RestRateLimitFreeze>);
+    EXPECT_FALSE(std::is_move_constructible_v<RestRateLimitFreeze>);
+    EXPECT_FALSE(std::is_copy_assignable_v<RestRateLimitFreeze>);
 }
 
 TEST(RestFreezeGuardTypes, TheRateLimitPermitCannotBeMadeFromProductionCodeExceptByTheTwoFactories) {

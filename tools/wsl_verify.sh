@@ -150,6 +150,7 @@ run_thread() {
         test_sweep_concurrency test_account_refresh_concurrency \
         test_private_stream_pipeline_concurrency test_submit_authority_concurrency \
         test_durable_kill_switch test_user_data_hold_relay_concurrency \
+        test_rest_rate_limit_freeze \
         tsan_control_relaxed_ring tsan_control_export_worker_dual_consumer \
         tsan_control_relaxed_mailbox tsan_control_relaxed_submit_authority
 

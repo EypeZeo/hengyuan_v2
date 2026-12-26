@@ -75,7 +75,7 @@ constexpr PrivateRestError kAllErrors[] = {
     PrivateRestError::TlsHandshake,  PrivateRestError::Write,             PrivateRestError::Read,              PrivateRestError::HttpStatus,
     PrivateRestError::JsonParse,     PrivateRestError::MalformedResponse, PrivateRestError::CapacityExceeded,  PrivateRestError::ClockNotFresh,
     PrivateRestError::SigningFailed, PrivateRestError::ClockSkewTooLarge, PrivateRestError::RateLimitExhausted,
-    PrivateRestError::CancelNotAuthorized,
+    PrivateRestError::CancelNotAuthorized, PrivateRestError::RateLimitFrozen,
 };
 
 }  // namespace
@@ -92,7 +92,8 @@ TEST(AccountFetchOutcomeOf, EveryErrorHasItsAnswer) {
             case PrivateRestError::SigningFailed:
             case PrivateRestError::ClockSkewTooLarge:
             case PrivateRestError::RateLimitExhausted:
-            case PrivateRestError::CancelNotAuthorized: expected = AccountFetchOutcome::NotSent; break;
+            case PrivateRestError::CancelNotAuthorized:
+            case PrivateRestError::RateLimitFrozen: expected = AccountFetchOutcome::NotSent; break;
             case PrivateRestError::Resolve:
             case PrivateRestError::Connect:
             case PrivateRestError::TlsHandshake:
@@ -108,6 +109,7 @@ TEST(AccountFetchOutcomeOf, EveryErrorHasItsAnswer) {
     }
     static_assert(account_fetch_outcome_of(PrivateRestError::None) == AccountFetchOutcome::Fetched);
     static_assert(account_fetch_outcome_of(PrivateRestError::RateLimitExhausted) == AccountFetchOutcome::NotSent);
+    static_assert(account_fetch_outcome_of(PrivateRestError::RateLimitFrozen) == AccountFetchOutcome::NotSent);
     static_assert(account_fetch_outcome_of(PrivateRestError::HttpStatus) == AccountFetchOutcome::Failed);
 }
 
@@ -254,10 +256,11 @@ constexpr const char* kAccountBody = R"({"uid":354937868,"canTrade":true,"balanc
 class RealClientTest : public ::testing::Test {
 protected:
     hy::test_helpers::BoundTestCredentials creds_{"restfetch"};
+    RestRateLimitFreeze freeze_;
 
     std::unique_ptr<BinancePrivateRestClient> make_client(const PrivateRestConfig& cfg, bool fresh_clock = true) {
         EXPECT_TRUE(creds_.ok());
-        auto client = std::make_unique<BinancePrivateRestClient>(EnvironmentBinding::testnet(), creds_.release(), nullptr, EndpointWeightTable{}, cfg);
+        auto client = std::make_unique<BinancePrivateRestClient>(EnvironmentBinding::testnet(), creds_.release(), freeze_, nullptr, EndpointWeightTable{}, cfg);
         BinancePrivateRestClientTestHooks::use_loopback(*client, fixture_path("test_leaf_cert_testnet_host.pem"));
         if (fresh_clock) BinancePrivateRestClientTestHooks::publish_fresh_clock(*client);
         return client;
@@ -316,7 +319,8 @@ TEST_F(RealClientTest, WithoutAFreshClockNothingIsSent) {
 
 TEST_F(RealClientTest, WithoutCredentialsNothingIsSent) {
     auto srv = server(200, kAccountBody);
-    BinancePrivateRestClient client(EnvironmentBinding::testnet(), nullptr, nullptr, EndpointWeightTable{}, config_for(*srv));
+    RestRateLimitFreeze freeze;
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), nullptr, freeze, nullptr, EndpointWeightTable{}, config_for(*srv));
     BinancePrivateRestClientTestHooks::use_loopback(client, fixture_path("test_leaf_cert_testnet_host.pem"));
     BinancePrivateRestClientTestHooks::publish_fresh_clock(client);
     RestAccountFetcher fetcher{client};
@@ -341,7 +345,8 @@ TEST(RealClientThread, CredentialsBoundOnAnotherThreadCannotSignSoNothingIsSent)
                                               kAccountBody);
     PrivateRestConfig cfg;
     cfg.port = std::to_string(srv.port());
-    BinancePrivateRestClient client(EnvironmentBinding::testnet(), std::move(creds), nullptr, EndpointWeightTable{}, cfg);
+    RestRateLimitFreeze freeze;
+    BinancePrivateRestClient client(EnvironmentBinding::testnet(), std::move(creds), freeze, nullptr, EndpointWeightTable{}, cfg);
     BinancePrivateRestClientTestHooks::use_loopback(client, fixture_path("test_leaf_cert_testnet_host.pem"));
     BinancePrivateRestClientTestHooks::publish_fresh_clock(client);
 
