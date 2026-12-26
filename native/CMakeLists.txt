@@ -922,6 +922,29 @@ if(HY_BUILD_TESTS)
     hengyuan_set_warnings(test_never_sent_writer)
     gtest_discover_tests(test_never_sent_writer)
 
+    # FI-001/002/003/031/058: orchestrate_submit() over a real DurableAuditSink, a process that leaves through std::_Exit around the
+    # submit, and new processes that recover the same store. Fake local submit and query ports, no network.
+    add_executable(order_submit_crash_probe tests/helpers/order_submit_crash_probe.cpp)
+    target_link_libraries(order_submit_crash_probe PRIVATE hengyuan_core)
+    hengyuan_set_warnings(order_submit_crash_probe)
+    function(hengyuan_order_submit_crash_test name scenario)
+        add_test(NAME ${name}
+            COMMAND ${CMAKE_COMMAND}
+                "-DPROBE=$<TARGET_FILE:order_submit_crash_probe>"
+                "-DSCRATCH_ROOT=${CMAKE_CURRENT_BINARY_DIR}"
+                "-DSCENARIO=${scenario}"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_order_submit_crash_recovery.cmake")
+    endfunction()
+    hengyuan_order_submit_crash_test(OrderSubmitCrashAfterIntent after-intent)
+    hengyuan_order_submit_crash_test(OrderSubmitCrashAfterPrepared after-prepared)
+    hengyuan_order_submit_crash_test(OrderSubmitCrashAfterSend after-send)
+    hengyuan_order_submit_crash_test(OrderSubmitCrashAfterPartialFillReply after-reply-partial)
+    hengyuan_order_submit_crash_test(OrderSubmitCrashAfterFilledReply after-reply-filled)
+    hengyuan_order_submit_crash_test(OrderSubmitCrashBeforeFinalAck before-final-ack)
+    hengyuan_order_submit_crash_test(OrderSubmitCrashAfterFinalAck after-final-ack)
+    hengyuan_order_submit_crash_test(OrderSubmitCrashBadReplyBeforeOutcome bad-reply-before-outcome)
+    hengyuan_order_submit_crash_test(OrderSubmitCrashBadReplyAfterOutcome bad-reply-after-outcome)
+
     add_executable(s7_process_recovery_probe tests/helpers/s7_process_recovery_probe.cpp)
     target_link_libraries(s7_process_recovery_probe PRIVATE hengyuan_core)
     hengyuan_set_warnings(s7_process_recovery_probe)
