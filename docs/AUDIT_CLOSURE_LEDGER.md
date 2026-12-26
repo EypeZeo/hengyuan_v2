@@ -205,7 +205,7 @@ Code 与 Contract 两段永不可 `NA`。仓库至今没有任何真实或测试
 | **FI-036** | PRE_D3 | L0 | IMPLEMENTED | PASS | PASS | a9a20e4 |
 | **FI-037** | PRE_D3 | L0 | IMPLEMENTED | PASS | PASS | 8de0dad |
 | **FI-038** | PRE_D3 | L1 | PARTIAL | NOT_RUN | BLOCKED | 6cb56bd |
-| **FI-039** | PRE_D3 | L1 | NOT_TESTABLE_YET | NOT_RUN | BLOCKED | 6cb56bd |
+| **FI-039** | PRE_D3 | L1 | PARTIAL | NOT_RUN | BLOCKED | 9ed492c |
 | **FI-040** | PRE_D3 | L1 | IMPLEMENTED | PASS | PASS | a0a7eed |
 | **FI-041** | PRE_D3 | L0 | PARTIAL | NOT_RUN | BLOCKED | 6cb56bd |
 | **FI-042** | PRE_D3 | L1 | PARTIAL | NOT_RUN | BLOCKED | 6cb56bd |
@@ -230,11 +230,11 @@ Code 与 Contract 两段永不可 `NA`。仓库至今没有任何真实或测试
 
 | 门禁标签 | 适用用例 | IMPLEMENTED | PARTIAL | NOT_TESTABLE_YET | 门禁结果 |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| PRE_D3 | 38 | 5 | 25 | 8 | BLOCKED |
+| PRE_D3 | 38 | 5 | 26 | 7 | BLOCKED |
 | PRE_OWNER_LIVE | 16 | 0 | 6 | 10 | BLOCKED |
 | CANARY | 6 | 0 | 0 | 6 | BLOCKED |
 
-故障用例计数：NOT_TESTABLE_YET 24，PARTIAL 31，IMPLEMENTED 5，合计 60，其中门禁 PASS 5 条。
+故障用例计数：NOT_TESTABLE_YET 23，PARTIAL 32，IMPLEMENTED 5，合计 60，其中门禁 PASS 5 条。
 <!-- overview:end -->
 
 ## 3 复验发现（与蓝图原文不一致之处）
@@ -1369,13 +1369,13 @@ gate_tag: PRE_D3
 scope: 现货
 stage: 1A
 level: L1
-status: NOT_TESTABLE_YET
+status: PARTIAL
 result: NOT_RUN
 gate_result: BLOCKED
-baseline: 6cb56bd
-open: open:native/include/hengyuan/symbol_registry.hpp#"positionally keyed by symbol_id"
-refs: test:native/tests/test_symbol_registry.cpp#SecondSuccessfulRefreshIncrementsVersionAndReplacesTable
-note: 注册表按位置给标的编号，保持顺序一致由调用方负责；刷新时没有按外部标的身份核对，也就没有“无法保真则拒绝发布”。
+baseline: 9ed492c
+open: absent:native/include/hengyuan/symbol_registry.hpp#recovered_symbol_name
+refs: test:native/tests/test_symbol_registry.cpp#ReorderedSymbolsAreRefused test:native/tests/test_symbol_registry.cpp#RemovedSymbolInTheMiddleIsRefused test:native/tests/test_symbol_registry.cpp#RemovedTrailingSymbolIsRefusedSoItsIdCannotBeReused test:native/tests/test_symbol_registry.cpp#AppendedSymbolIsPublishedAndPublishedIdsKeepTheirNames test:native/tests/test_symbol_registry.cpp#DuplicateNameIsRefused code:native/include/hengyuan/symbol_registry.hpp#identity_refusal
+note: 同一个注册表对象内，刷新在持久写入与发布之前按名字核对已发布的 symbol_id：改名、重排、前插、删除与重名一律整批拒绝，原快照保留，拒因经 SymbolRefreshRefusal 返回；只允许在尾部追加新标的。仍缺：映射不跨进程持久——新进程的首次刷新接受任意顺序，不与控制面日志里的旧快照核对。
 ```
 
 ```ledger

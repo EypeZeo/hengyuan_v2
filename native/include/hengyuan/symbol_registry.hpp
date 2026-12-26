@@ -24,9 +24,35 @@
 
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <shared_mutex>
+#include <string_view>
 
 namespace hy {
+
+// Why refresh_from_exchange_info() published nothing. None means it published.
+enum class SymbolRefreshRefusal : std::uint8_t {
+    None = 0,
+    CapacityExceeded = 1,      // more entries than kMaxSymbols
+    InvalidName = 2,           // an entry's name is empty or not NUL-terminated
+    DuplicateName = 3,         // one name at two positions, i.e. two symbol_ids for one symbol
+    BoundIdRemoved = 4,        // fewer entries than there are published symbol_ids
+    BoundIdRenamed = 5,        // a published symbol_id would name a different symbol
+    DurableWriteNotAcked = 6,  // the snapshot append was not Acked
+};
+
+constexpr const char* symbol_refresh_refusal_name(SymbolRefreshRefusal r) noexcept {
+    switch (r) {
+        case SymbolRefreshRefusal::None: return "None";
+        case SymbolRefreshRefusal::CapacityExceeded: return "CapacityExceeded";
+        case SymbolRefreshRefusal::InvalidName: return "InvalidName";
+        case SymbolRefreshRefusal::DuplicateName: return "DuplicateName";
+        case SymbolRefreshRefusal::BoundIdRemoved: return "BoundIdRemoved";
+        case SymbolRefreshRefusal::BoundIdRenamed: return "BoundIdRenamed";
+        case SymbolRefreshRefusal::DurableWriteNotAcked: return "DurableWriteNotAcked";
+    }
+    return "?";
+}
 
 class SymbolRegistry {
 public:
@@ -79,6 +105,8 @@ public:
     // §5.3.1's mandatory three-step sequence. `parsed` is already-fetched-and-parsed data
     // (BinancePrivateRestClient::fetch_exchange_info(), binance_private_rest.hpp); this function
     // performs no network I/O of its own.
+    //   0. identity_refusal(): a list that would not keep every published symbol_id on its symbol
+    //      is refused here, before anything is written or published.
     //   1. Build the new snapshot in a LOCAL array. table_ is not touched yet.
     //   2. sink.append_snapshot(...) — durably write and require Ack. Not Acked -> return false
     //      immediately; table_, registered_count_, and published_version_ are all left exactly
@@ -93,19 +121,21 @@ public:
     // already takes for its own single-thread contract): only the owner actor thread may call
     // this, and only after finishing a RefreshRegistry task.
     //
-    // A second contract this function relies on but does not itself enforce: `parsed.symbols`
-    // is treated as positionally keyed by symbol_id -- parsed.symbols[i] becomes the rules for
-    // symbol_id == i. The caller is responsible for requesting exchangeInfo's `symbols` filter
-    // in the same order on every refresh so a given symbol_id keeps naming the same symbol
-    // across refreshes (the same "stable index space" convention this codebase already uses
-    // elsewhere for symbol_id, e.g. hot_thread.hpp's books_[symbol_id]).
+    // `parsed.symbols` is positionally keyed by symbol_id -- parsed.symbols[i] becomes the rules
+    // for symbol_id == i (the same "stable index space" convention hot_thread.hpp's
+    // books_[symbol_id] uses). FI-039: once this object has published a symbol_id, a later list
+    // must carry the same name at that position, or the whole refresh is refused and the previous
+    // snapshot stays. New symbols may only be appended after the published ids. A reordered list
+    // is refused, not remapped. The binding lives in this object only: the first refresh of a new
+    // process accepts whatever order it is given (it is not checked against the durable log).
+    //
+    // On a false return `refusal` (if given) says why; on true it is None.
     bool refresh_from_exchange_info(DurableControlPlaneSink& sink,
-                                     const ParsedExchangeInfo& parsed) noexcept {
-        // Defensive re-check: fetch_exchange_info() is documented to already fail closed with
-        // CapacityExceeded before ever writing past kMaxSymbols, but this is a public entry
-        // point taking externally-sourced data -- verify the invariant here too rather than
-        // trust the one producer never to violate it.
-        if (parsed.symbol_count > kMaxSymbols) return false;
+                                     const ParsedExchangeInfo& parsed,
+                                     SymbolRefreshRefusal* refusal = nullptr) noexcept {
+        const SymbolRefreshRefusal identity = identity_refusal(parsed);
+        if (refusal != nullptr) *refusal = identity;
+        if (identity != SymbolRefreshRefusal::None) [[unlikely]] return false;
 
         // rules_version 0 is reserved for "unknown/unavailable" (account_truth.hpp); the first
         // successful refresh must therefore publish version 1, and every later refresh strictly
@@ -125,7 +155,10 @@ public:
 
         const auto result = sink.append_snapshot(
             snap, std::span<const SymbolRules>(new_table.data(), parsed.symbol_count));
-        if (!result.acked()) return false;
+        if (!result.acked()) {
+            if (refusal != nullptr) *refusal = SymbolRefreshRefusal::DurableWriteNotAcked;
+            return false;
+        }
 
         {
             std::unique_lock lock(mu_);
@@ -137,6 +170,33 @@ public:
     }
 
 private:
+    // Reads table_ and registered_count_ without mu_: only the owner thread that calls
+    // refresh_from_exchange_info() writes them.
+    SymbolRefreshRefusal identity_refusal(const ParsedExchangeInfo& parsed) const noexcept {
+        // Defensive re-check: fetch_exchange_info() is documented to already fail closed with
+        // CapacityExceeded before ever writing past kMaxSymbols, but this is a public entry
+        // point taking externally-sourced data -- verify the invariant here too rather than
+        // trust the one producer never to violate it.
+        if (parsed.symbol_count > kMaxSymbols) return SymbolRefreshRefusal::CapacityExceeded;
+
+        std::array<std::string_view, kMaxSymbols> names{};
+        for (std::size_t i = 0; i < parsed.symbol_count; ++i) {
+            const char* name = parsed.symbols[i].symbol;
+            const void* end = std::memchr(name, '\0', kSymbolNameLen);
+            if (end == nullptr || end == name) return SymbolRefreshRefusal::InvalidName;
+            names[i] = std::string_view(name, static_cast<std::size_t>(static_cast<const char*>(end) - name));
+            for (std::size_t j = 0; j < i; ++j) {
+                if (names[j] == names[i]) return SymbolRefreshRefusal::DuplicateName;
+            }
+        }
+
+        if (parsed.symbol_count < registered_count_) return SymbolRefreshRefusal::BoundIdRemoved;
+        for (std::size_t i = 0; i < registered_count_; ++i) {
+            if (names[i] != table_[i].symbol_name()) return SymbolRefreshRefusal::BoundIdRenamed;
+        }
+        return SymbolRefreshRefusal::None;
+    }
+
     mutable std::shared_mutex mu_;
     std::array<SymbolRules, kMaxSymbols> table_{};
     std::size_t registered_count_{0};

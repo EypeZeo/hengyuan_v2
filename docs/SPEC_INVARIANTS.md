@@ -427,6 +427,16 @@ python tools/spec_xref_check.py is_exchange_final AuditAppendResult
     扫描器自身与表的判断 21 个（词边界、两个视图的接线、豁免的范围与数值、扫描根与后缀、字面量检查反向等）。动手前按分析补强了三处——标识符左右词边界各一个负控、两个视图的接线断言、排空表的判断函数与它的负控——补强前的版本没有跑过变异。
     其它：spec_xref_check、spec_enum_diff、concurrency_targets_check、closure_ledger_check、doc_site 的 build_site.py --check 通过。没有对交易所做任何事：被删的代码本来就不能对它成功。
 
+### 标的身份（`SymbolRegistry`，FI-039）
+
+- `refresh_from_exchange_info()` — `symbol_id` 是列表位置。同一个 `SymbolRegistry` 对象发布过的每个
+  `symbol_id`，之后的刷新必须在同一位置给出同一个名字，否则整批拒绝：不追加持久快照、不发布、版本号不变，旧快照继续生效。
+  改名、重排、在已发布序号之前插入、条数变少（含只删尾部，否则该序号之后会被别的标的占用）、重名、空名或无结尾的名字都拒绝；
+  只允许在尾部追加新名字；拒因经可选的出参返回。重排按拒绝处理，不做按名字重映射。检查由 owner 线程在持久写入之前完成，发布仍在 `mu_` 写锁内。
+  - **没有覆盖**：映射只存在于进程内。新进程的首次刷新接受任意顺序，不与控制面日志里的旧快照核对（蓝图 L-50 的相邻问题）。
+  - **拒绝之后做什么没有规定**：旧快照（含已下架标的的 `is_trading`）继续生效，`current_rules_version()` 不变；目前没有运行期
+    刷新调度，唯一的生产调用者是预检线束的冷启动。
+
 ### 容量 / 生命周期
 
 - `InFlightRegistry` / `kMaxInFlight` — 容量 64，`register_submit()` 在满时**失败关闭**（拒绝第 65 笔，

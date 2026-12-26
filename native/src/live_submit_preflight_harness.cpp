@@ -1256,8 +1256,10 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    if (!registry.refresh_from_exchange_info(cp_sink, parsed)) {
-        std::fprintf(stderr, "ERROR: SymbolRegistry::refresh_from_exchange_info() failed.\n");
+    SymbolRefreshRefusal refresh_refusal{};
+    if (!registry.refresh_from_exchange_info(cp_sink, parsed, &refresh_refusal)) {
+        std::fprintf(stderr, "ERROR: SymbolRegistry::refresh_from_exchange_info() failed (SymbolRefreshRefusal=%s).\n",
+                     symbol_refresh_refusal_name(refresh_refusal));
         return 1;
     }
 

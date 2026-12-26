@@ -6,8 +6,13 @@
 #include <gtest/gtest.h>
 #include "test_symbol_registry_fakes.hpp"
 
+#include <cstring>
+#include <initializer_list>
+#include <string_view>
+
 using hy::FakeSymbolRegistrySink;
 using hy::ParsedExchangeInfo;
+using hy::SymbolRefreshRefusal;
 using hy::SymbolRegistry;
 using hy::SymbolRules;
 using hy::kMaxSymbols;
@@ -124,6 +129,156 @@ TEST(SymbolRegistry, SymbolCountAboveCapacityIsRejectedWithoutTouchingSink) {
                                              // independently-set field -- the defensive check
                                              // must catch a caller passing a bad count directly.
 
-    EXPECT_FALSE(registry.refresh_from_exchange_info(sink, parsed));
+    SymbolRefreshRefusal why = SymbolRefreshRefusal::None;
+    EXPECT_FALSE(registry.refresh_from_exchange_info(sink, parsed, &why));
+    EXPECT_EQ(why, SymbolRefreshRefusal::CapacityExceeded);
     EXPECT_EQ(sink.append_snapshot_call_count(), 0u);
+}
+
+// --- FI-039: a published symbol_id keeps its symbol, or nothing is published ---
+
+namespace {
+
+// min_notional_ticks = base + position, so a test can tell which refresh a published entry came from.
+ParsedExchangeInfo make_named(std::initializer_list<std::string_view> names, std::int64_t base = 100) {
+    ParsedExchangeInfo parsed{};
+    parsed.server_time_ms = 1000;
+    for (const std::string_view name : names) {
+        SymbolRules& r = parsed.symbols[parsed.symbol_count];
+        std::memcpy(r.symbol, name.data(), name.size());
+        r.is_trading = true;
+        r.min_notional_ticks = base + static_cast<std::int64_t>(parsed.symbol_count);
+        ++parsed.symbol_count;
+    }
+    return parsed;
+}
+
+// A registry that has published BTCUSDT, ETHUSDT, BNBUSDT as ids 0, 1, 2 (version 1).
+struct PublishedThree {
+    SymbolRegistry registry;
+    FakeSymbolRegistrySink sink;
+
+    PublishedThree() {
+        EXPECT_TRUE(registry.refresh_from_exchange_info(sink, make_named({"BTCUSDT", "ETHUSDT", "BNBUSDT"})));
+    }
+
+    // Refused for `expected`: nothing written, and the version 1 snapshot is still what readers get.
+    void expect_refused(const ParsedExchangeInfo& parsed, SymbolRefreshRefusal expected) {
+        SymbolRefreshRefusal why = SymbolRefreshRefusal::None;
+        EXPECT_FALSE(registry.refresh_from_exchange_info(sink, parsed, &why));
+        EXPECT_EQ(why, expected) << hy::symbol_refresh_refusal_name(why);
+        EXPECT_EQ(sink.append_snapshot_call_count(), 1u);
+        EXPECT_EQ(registry.current_rules_version(), 1u);
+        const char* const names[] = {"BTCUSDT", "ETHUSDT", "BNBUSDT"};
+        for (std::uint32_t id = 0; id < 3; ++id) {
+            const SymbolRules r = registry.current_rules(id);
+            EXPECT_EQ(r.symbol_name(), names[id]) << "id " << id;
+            EXPECT_EQ(r.rules_version, 1u) << "id " << id;
+            EXPECT_EQ(r.min_notional_ticks, 100 + static_cast<std::int64_t>(id)) << "id " << id;
+        }
+        EXPECT_EQ(registry.current_rules(3).rules_version, 0u);
+    }
+};
+
+}  // namespace
+
+TEST(SymbolRegistry, ReorderedSymbolsAreRefused) {
+    PublishedThree p;
+    p.expect_refused(make_named({"ETHUSDT", "BTCUSDT", "BNBUSDT"}, 900), SymbolRefreshRefusal::BoundIdRenamed);
+}
+
+TEST(SymbolRegistry, ReplacedSymbolAtAPublishedIdIsRefused) {
+    PublishedThree p;
+    p.expect_refused(make_named({"BTCUSDT", "ETHUSDT", "SOLUSDT"}, 900), SymbolRefreshRefusal::BoundIdRenamed);
+}
+
+TEST(SymbolRegistry, SymbolInsertedBeforePublishedIdsIsRefused) {
+    PublishedThree p;
+    p.expect_refused(make_named({"SOLUSDT", "BTCUSDT", "ETHUSDT", "BNBUSDT"}, 900),
+                     SymbolRefreshRefusal::BoundIdRenamed);
+}
+
+TEST(SymbolRegistry, RemovedSymbolInTheMiddleIsRefused) {
+    PublishedThree p;
+    p.expect_refused(make_named({"BTCUSDT", "BNBUSDT"}, 900), SymbolRefreshRefusal::BoundIdRemoved);
+}
+
+// Accepting a shorter list would free id 2, and a later list could then give it to another symbol.
+TEST(SymbolRegistry, RemovedTrailingSymbolIsRefusedSoItsIdCannotBeReused) {
+    PublishedThree p;
+    p.expect_refused(make_named({"BTCUSDT", "ETHUSDT"}, 900), SymbolRefreshRefusal::BoundIdRemoved);
+    p.expect_refused(make_named({"BTCUSDT", "ETHUSDT", "SOLUSDT"}, 900), SymbolRefreshRefusal::BoundIdRenamed);
+}
+
+TEST(SymbolRegistry, EmptyListAfterAPublishIsRefused) {
+    PublishedThree p;
+    p.expect_refused(make_named({}), SymbolRefreshRefusal::BoundIdRemoved);
+}
+
+TEST(SymbolRegistry, AppendedSymbolIsPublishedAndPublishedIdsKeepTheirNames) {
+    PublishedThree p;
+    SymbolRefreshRefusal why = SymbolRefreshRefusal::DurableWriteNotAcked;
+    ASSERT_TRUE(p.registry.refresh_from_exchange_info(
+        p.sink, make_named({"BTCUSDT", "ETHUSDT", "BNBUSDT", "SOLUSDT"}, 900), &why));
+    EXPECT_EQ(why, SymbolRefreshRefusal::None);
+    EXPECT_EQ(p.registry.current_rules_version(), 2u);
+    EXPECT_EQ(p.registry.current_rules(1).symbol_name(), "ETHUSDT");
+    EXPECT_EQ(p.registry.current_rules(1).min_notional_ticks, 901);
+    EXPECT_EQ(p.registry.current_rules(3).symbol_name(), "SOLUSDT");
+
+    // The appended id is bound from now on, like the others.
+    EXPECT_FALSE(p.registry.refresh_from_exchange_info(
+        p.sink, make_named({"BTCUSDT", "ETHUSDT", "BNBUSDT", "XRPUSDT"}), &why));
+    EXPECT_EQ(why, SymbolRefreshRefusal::BoundIdRenamed);
+    EXPECT_EQ(p.registry.current_rules(3).symbol_name(), "SOLUSDT");
+}
+
+TEST(SymbolRegistry, DuplicateNameIsRefused) {
+    PublishedThree p;
+    p.expect_refused(make_named({"BTCUSDT", "ETHUSDT", "BNBUSDT", "BTCUSDT"}, 900),
+                     SymbolRefreshRefusal::DuplicateName);
+}
+
+TEST(SymbolRegistry, DuplicateNameOnTheFirstRefreshLeavesRegistryEmpty) {
+    SymbolRegistry registry;
+    FakeSymbolRegistrySink sink;
+    SymbolRefreshRefusal why = SymbolRefreshRefusal::None;
+
+    EXPECT_FALSE(registry.refresh_from_exchange_info(sink, make_named({"BTCUSDT", "BTCUSDT"}), &why));
+    EXPECT_EQ(why, SymbolRefreshRefusal::DuplicateName);
+    EXPECT_EQ(sink.append_snapshot_call_count(), 0u);
+    EXPECT_EQ(registry.current_rules_version(), 0u);
+    EXPECT_EQ(registry.current_rules(0).rules_version, 0u);
+}
+
+TEST(SymbolRegistry, EmptyOrUnterminatedNameIsRefused) {
+    PublishedThree p;
+
+    ParsedExchangeInfo empty = make_named({"BTCUSDT", "ETHUSDT", "BNBUSDT", "SOLUSDT"}, 900);
+    empty.symbols[3].symbol[0] = '\0';
+    p.expect_refused(empty, SymbolRefreshRefusal::InvalidName);
+
+    ParsedExchangeInfo unterminated = make_named({"BTCUSDT", "ETHUSDT", "BNBUSDT", "SOLUSDT"}, 900);
+    std::memset(unterminated.symbols[3].symbol, 'A', sizeof(unterminated.symbols[3].symbol));
+    p.expect_refused(unterminated, SymbolRefreshRefusal::InvalidName);
+}
+
+TEST(SymbolRegistry, RefusalDoesNotConsumeAVersion) {
+    PublishedThree p;
+    p.expect_refused(make_named({"ETHUSDT", "BTCUSDT", "BNBUSDT"}, 900), SymbolRefreshRefusal::BoundIdRenamed);
+
+    ASSERT_TRUE(p.registry.refresh_from_exchange_info(p.sink, make_named({"BTCUSDT", "ETHUSDT", "BNBUSDT"}, 200)));
+    EXPECT_EQ(p.registry.current_rules_version(), 2u);
+    EXPECT_EQ(p.registry.current_rules(0).min_notional_ticks, 200);
+}
+
+TEST(SymbolRegistry, UnackedAppendIsReportedAsSuch) {
+    PublishedThree p;
+    p.sink.set_next_append_acked(false);
+    SymbolRefreshRefusal why = SymbolRefreshRefusal::None;
+
+    EXPECT_FALSE(p.registry.refresh_from_exchange_info(
+        p.sink, make_named({"BTCUSDT", "ETHUSDT", "BNBUSDT"}, 900), &why));
+    EXPECT_EQ(why, SymbolRefreshRefusal::DurableWriteNotAcked);
+    EXPECT_EQ(p.registry.current_rules_version(), 1u);
 }
