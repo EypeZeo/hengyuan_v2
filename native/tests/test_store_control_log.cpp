@@ -5,6 +5,7 @@
 // behind that point (which sink the refresh gets) is read from the source here.
 
 #include <hengyuan/store_control_log.hpp>
+#include <hengyuan/durable_rate_freeze.hpp>
 #include <hengyuan/operator_resolution_tool.hpp>
 #include <hengyuan/symbol_registry.hpp>
 
@@ -199,6 +200,31 @@ TEST_F(StoreControlLogTest, TheOperatorToolNamesTheSymbolOfAnOrderOnlyBecauseThe
     EXPECT_NE(after.find("-> can be resolved"), std::string::npos) << after;
 }
 
+// A 429/418 freeze lies in the same log. It must not get in the way of the snapshots around it, nor of the tool that reads them.
+TEST_F(StoreControlLogTest, FreezeFramesLeaveTheSymbolNamesReadableAndTheFreezeInForce) {
+    {
+        const StoreControlLog log = open();
+        ASSERT_TRUE(log.sink);
+        RestRateLimitFreeze freeze;
+        DurableRateFreeze durable(freeze, *log.sink);
+        for (const char* const retry_after : {"3600", ""}) {
+            freeze.record(418, parse_retry_after(418, retry_after, 0));
+            ASSERT_EQ(durable.persist(ClockOffsetPublisher{}), RateFreezePersist::Recorded) << "'" << retry_after << "'";
+        }
+    }
+    ASSERT_NO_FATAL_FAILURE(run_refresh({"BTCUSDT", "ETHUSDT"}, kRefreshMs));
+    ASSERT_NO_FATAL_FAILURE(leave_ambiguous_order("HY-1790000065000-1-0A0A", /*symbol_id=*/1));
+    const std::string text = listed();
+    EXPECT_NE(text.find("HY-1790000065000-1-0A0A  state Ambiguous  Live  ETHUSDT"), std::string::npos) << text;
+
+    const StoreControlLog log = open();
+    ASSERT_EQ(log.status, ControlLogOpenStatus::Ok);
+    EXPECT_EQ(log.sink->recovered_symbol_name(1).name, "ETHUSDT");
+    RestRateLimitFreeze freeze;
+    DurableRateFreeze durable(freeze, *log.sink);
+    EXPECT_EQ(durable.restore(), RateFreezeRestore::Permanent);
+}
+
 // --- a snapshot that is not durable is not published ---------------------------------------------------------------------------------
 
 TEST_F(StoreControlLogTest, ASnapshotWithoutADurableAcknowledgementIsNotPublished) {
@@ -346,18 +372,26 @@ std::string squashed(std::string text) {
 }
 
 // A textual guard, like the other source guards of this repo: the refresh runs behind the network calls, so no offline run reaches it.
-TEST(StoreControlLogWiring, TheHarnessOpensTheStoresLogBeforeAnythingCanBeSignedAndJournalsToIt) {
-    const std::string raw = file_text((fs::path(HY_NATIVE_SOURCE_DIR) / "src" / "live_submit_preflight_harness.cpp").string());
-    ASSERT_FALSE(raw.empty());
-    const std::string code = squashed(test_helpers::code_only(raw));
-    const auto position_of_the_only = [&code](std::string_view source) {
+class StoreControlLogWiring : public ::testing::Test {
+protected:
+    std::string code;
+
+    void SetUp() override {
+        const std::string raw = file_text((fs::path(HY_NATIVE_SOURCE_DIR) / "src" / "live_submit_preflight_harness.cpp").string());
+        ASSERT_FALSE(raw.empty());
+        code = squashed(test_helpers::code_only(raw));
+    }
+
+    std::size_t position_of_the_only(std::string_view source) const {
         const std::string text = squashed(std::string(source));
         const std::size_t at = code.find(text);
         EXPECT_NE(at, std::string::npos) << "not found: " << source;
         EXPECT_TRUE(at == std::string::npos || code.find(text, at + 1) == std::string::npos) << "more than one: " << source;
         return at;
-    };
+    }
+};
 
+TEST_F(StoreControlLogWiring, TheHarnessOpensTheStoresLogBeforeAnythingCanBeSignedAndJournalsToIt) {
     const std::size_t opened = position_of_the_only(
         "control_log = open_store_control_log(persistent_options->store.log, *store.keys, persistent_options->store.audit_key_id);"
         "if (!control_log.sink) {");
@@ -372,6 +406,51 @@ TEST(StoreControlLogWiring, TheHarnessOpensTheStoresLogBeforeAnythingCanBeSigned
     EXPECT_LT(credentials, chosen);
     EXPECT_LT(chosen, refreshed);
     EXPECT_LT(refreshed, first_signed_request) << "a snapshot that was not acknowledged stops the run before a signed request";
+}
+
+// What stands behind the network calls of the 429/418 freeze; the part before them is run by RateFreezeRestart* (test_rate_freeze_restart.cmake).
+TEST_F(StoreControlLogWiring, TheRecordedFreezeIsRestoredBeforeTheFirstSignedRequest) {
+    const std::size_t opened = position_of_the_only("control_log = open_store_control_log(");
+    const std::size_t restored = position_of_the_only(
+        "durable_freeze.emplace(rest_freeze, *control_log.sink);"
+        "recorded_freeze = durable_freeze->restore();"
+        "if (!pass_recorded_freeze(recorded_freeze, *durable_freeze, rest_freeze, cancel_only, persistent_options->duration_seconds)) return 1;");
+    const std::size_t credentials = position_of_the_only("loader.load(credentials_file, allowlist)");
+    const std::size_t client = position_of_the_only("BinancePrivateRestClient client(binding, std::move(creds), rest_freeze, &rate_limiter);");
+    const std::size_t judged = position_of_the_only(
+        "if (!sync_clock()) return 1;"
+        "if (recorded_freeze == RateFreezeRestore::NeedsExchangeTime) {"
+        "recorded_freeze = durable_freeze->restore(client.clock_publisher());"
+        "if (recorded_freeze == RateFreezeRestore::NeedsExchangeTime) {");
+    const std::size_t waited = position_of_the_only(
+        "return 1;}"
+        "if (!pass_recorded_freeze(recorded_freeze, *durable_freeze, rest_freeze, cancel_only, persistent_options->duration_seconds)) return 1;"
+        "if (recorded_freeze == RateFreezeRestore::Frozen && !sync_clock()) return 1;");
+    const std::size_t first_signed_request = position_of_the_only("fetch_exchange_account_uid(client, exchange_uid)");
+    EXPECT_LT(opened, restored);
+    EXPECT_LT(restored, credentials);
+    EXPECT_LT(credentials, client);
+    EXPECT_LT(client, judged);
+    EXPECT_LT(judged, waited);
+    EXPECT_LT(waited, first_signed_request);
+}
+
+// Every step of a run that can be answered 429/418 is followed by the write, on the thread that sent it.
+TEST_F(StoreControlLogWiring, AFreezeIsWrittenAfterEveryStepThatCanMeetOne) {
+    const std::size_t kept = position_of_the_only(
+        "RateFreezeKeeper freeze_keeper(durable_freeze ? &*durable_freeze : nullptr, client.clock_publisher(), cancel_only);");
+    EXPECT_LT(kept, position_of_the_only("fetch_exchange_account_uid(client, exchange_uid)")) << "its destructor writes on every way out after this";
+    position_of_the_only("~RateFreezeKeeper() { (void)save(); }");
+
+    // --cancel-only
+    position_of_the_only("pipeline->reconcile_tick(reconcile_now, wall); if (!freeze_keeper.save() && freeze_keeper.may_end_after_failure()) break;");
+    position_of_the_only("(void)freeze_keeper.save(); pipeline->supervisor().shutdown();");
+    position_of_the_only("*alias, rules, reconcile_wall_now_ms(), {}); const bool freeze_kept = freeze_keeper.save();");
+    // --scope-run
+    position_of_the_only("(void)freeze_keeper.save(); private_pipeline->reconcile_tick(reconcile_now, wall_now_ms);"
+                         "if (!freeze_keeper.save() && freeze_keeper.may_end_after_failure()) {");
+    position_of_the_only("(void)freeze_keeper.save(); ++poll_ticks;");
+    position_of_the_only("if (!freeze_keeper.save()) exit_code = 2;");
 }
 
 }  // namespace

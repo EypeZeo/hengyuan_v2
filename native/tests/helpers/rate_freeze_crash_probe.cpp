@@ -1,0 +1,253 @@
+// Subprocess helper for the 429/418 restart tests (FI-012, FI-013), driven by test_rate_freeze_restart.cmake: one process signs a request, is answered
+// 429 or 418 and leaves through std::_Exit; further processes open the same store and must not sign anything until the wait is over.
+//
+// Real: the store hy_r6_prepare_drill made, opened the way the harness opens it (open_existing_store(), open_store_control_log()), DurableRateFreeze, and
+// BinancePrivateRestClient with its clock synchronization and signing over TLS. Local: the exchange (TlsRoutingAcceptor on 127.0.0.1), whose clock runs
+// ahead of this machine's by almost as much as sync_clock() accepts. Hours of difference are in test_durable_rate_freeze.cpp. The credentials are
+// synthetic (bound_test_credentials.hpp).
+//
+// std::_Exit ends the process without destructors. It is not a forced kill from outside and says nothing about power loss.
+#include <hengyuan/binance_private_rest.hpp>
+#include <hengyuan/durable_rate_freeze.hpp>
+#include <hengyuan/spot_owner_key_store.hpp>
+#include <hengyuan/store_control_log.hpp>
+
+#include "../binance_private_rest_test_hooks.hpp"
+#include "../test_helpers/bound_test_credentials.hpp"
+#include "../test_helpers/tls_routing_acceptor.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <exception>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <thread>
+
+using namespace hy;
+namespace fs = std::filesystem;
+using test_helpers::TlsRoutingAcceptor;
+
+namespace {
+
+constexpr int kCrashExit = 73;
+constexpr std::int64_t kExchangeAheadMs = 4'000;  // sync_clock() refuses more than the receive window, 5 s
+
+std::string g_phase;
+
+[[noreturn]] void fail(const std::string& what) {
+    std::cerr << g_phase << ": " << what << '\n';
+    std::exit(1);
+}
+
+#define REQUIRE(condition)                                                                        \
+    do {                                                                                          \
+        if (!(condition)) fail("line " + std::to_string(__LINE__) + ": expected " #condition);    \
+    } while (false)
+
+std::int64_t local_wall_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+// The end of the freeze in this process, on this machine's wall clock: the two processes compare it through a file.
+std::int64_t freeze_end_wall_ms(const RestRateLimitFreeze& freeze) {
+    const auto left = std::chrono::steady_clock::duration(freeze.observe().until_ticks) - std::chrono::steady_clock::now().time_since_epoch();
+    return local_wall_ms() + std::chrono::duration_cast<std::chrono::milliseconds>(left).count();
+}
+
+void wait_until_over(const RestRateLimitFreeze& freeze) {
+    REQUIRE(!freeze.permanent());
+    while (freeze.frozen()) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+}
+
+// The store as --scope-run and --cancel-only open it.
+struct Store {
+    explicit Store(const fs::path& directory)
+        : files{(directory / "audit.log").string(), 1, (directory / "operator.kek").string(), (directory / "audit.keys").string()},
+          audit(spot_owner_key_store::open_existing_store(files, StoreEnvironment::Testnet)) {
+        REQUIRE(audit.sink != nullptr);
+        control = open_store_control_log(files.log, *audit.keys, files.audit_key_id);
+        if (!control.sink) fail(std::string("control log: ") + control_log_open_status_text(control.status));
+    }
+    spot_owner_key_store::StoreFiles files;
+    spot_owner_key_store::OpenStore audit;
+    StoreControlLog control;
+};
+
+class Exchange {
+public:
+    // Every signed request gets `signed_answer`; GET /api/v3/time tells the exchange's time.
+    explicit Exchange(std::string signed_answer)
+        : server_(fixture("test_leaf_cert_testnet_host.pem"), fixture("test_leaf_key_testnet_host.pem"),
+                  [signed_answer = std::move(signed_answer)](const TlsRoutingAcceptor::Request& request) {
+                      if (request.target.starts_with("/api/v3/time")) {
+                          return TlsRoutingAcceptor::Reply::answer(200, "{\"serverTime\":" + std::to_string(local_wall_ms() + kExchangeAheadMs) + "}");
+                      }
+                      return TlsRoutingAcceptor::Reply::raw(signed_answer);
+                  }) {
+        limiter_.configure(/*weight*/ 6000, 500, /*raw*/ 60000, 5000, /*orders*/ 100, 10);  // as the harness does
+    }
+
+    std::unique_ptr<BinancePrivateRestClient> client(RestRateLimitFreeze& freeze) {
+        test_helpers::BoundTestCredentials credentials{"frzprobe"};
+        REQUIRE(credentials.ok());
+        PrivateRestConfig config;
+        config.port = std::to_string(server_.port());
+        auto client = std::make_unique<BinancePrivateRestClient>(EnvironmentBinding::testnet(), credentials.release(), freeze, &limiter_,
+                                                                 EndpointWeightTable{}, config);
+        BinancePrivateRestClientTestHooks::use_loopback(*client, fixture("test_leaf_cert_testnet_host.pem"));
+        return client;
+    }
+
+    std::size_t signed_requests() const {
+        const auto all = server_.requests();
+        return static_cast<std::size_t>(std::count_if(all.begin(), all.end(), [](const auto& r) { return !r.api_key_header.empty(); }));
+    }
+
+private:
+    static std::string fixture(const char* name) { return std::string(HY_TEST_FIXTURE_DIR) + "/" + name; }
+    TlsRoutingAcceptor server_;
+    SpotRateLimitTracker limiter_;
+};
+
+std::string http_answer(int status, std::string_view retry_after) {
+    constexpr std::string_view kBody = R"({"code":-1003,"msg":"Too many requests."})";
+    std::string text = "HTTP/1.1 " + std::to_string(status) + " Status\r\n";
+    if (retry_after != "-") text += "Retry-After: " + std::string(retry_after) + "\r\n";
+    return text + "Content-Type: application/json\r\nContent-Length: " + std::to_string(kBody.size()) + "\r\nConnection: close\r\n\r\n" + std::string(kBody);
+}
+
+OrderExpectation some_order() {
+    OrderExpectation order{};
+    std::memcpy(order.client_order_id.id, "freeze-order", 12);
+    order.symbol_id = 0;
+    order.side = OrderSide::Buy;
+    order.order_type = OrderType::Limit;
+    order.intended_price_ticks = 5'000'012;
+    order.intended_qty_ticks = 100'000;
+    std::memcpy(order.rules_snapshot_at_submit.symbol, "BTCUSDT", 7);
+    order.rules_snapshot_at_submit.is_trading = true;
+    order.rules_snapshot_at_submit.price_scale = 2;
+    order.rules_snapshot_at_submit.qty_scale = 6;
+    order.rules_snapshot_at_submit.quote_scale = 8;
+    return order;
+}
+
+// An account read, a query, an order and a cancel: what a run would do.
+void try_every_signed_request(BinancePrivateRestClient& client) {
+    AccountSnapshot account;
+    REQUIRE(client.fetch_account(account) == PrivateRestError::RateLimitFrozen);
+    REQUIRE(client.query_order(some_order()).outcome == QueryOutcome::NotSent);
+    REQUIRE(client.submit_order("freeze-order", 0, OrderSide::Buy, OrderType::Limit, 5'000'012, 100'000, some_order().rules_snapshot_at_submit).outcome ==
+            SubmitOutcome::NotSent);
+    ClientOrderId alias{};
+    std::memcpy(alias.id, "freeze-alias", 12);
+    REQUIRE(client.cancel_testnet_spot_order(some_order(), SpotCancelIdentity{12345, alias}, client.default_config()).error == PrivateRestError::RateLimitFrozen);
+}
+
+// answered <store> <status> <retry-after or -> <clock|no-clock> <recorded|lost>
+int answered(const fs::path& directory, int status, std::string_view retry_after, bool clock, bool recorded) {
+    Store store(directory);
+    RestRateLimitFreeze freeze;
+    DurableRateFreeze durable(freeze, *store.control.sink);
+    Exchange exchange(http_answer(status, retry_after));
+    const auto client = exchange.client(freeze);
+    REQUIRE(client->sync_clock() == PrivateRestError::None);
+    const RateFreezeRestore earlier = durable.restore(client->clock_publisher());
+    REQUIRE(earlier == RateFreezeRestore::NoFreeze || earlier == RateFreezeRestore::Served || earlier == RateFreezeRestore::Frozen);
+    wait_until_over(freeze);
+
+    AccountSnapshot account;
+    REQUIRE(client->fetch_account(account) == PrivateRestError::HttpStatus);
+    REQUIRE(exchange.signed_requests() == 1);
+    REQUIRE(freeze.frozen());
+    if (!recorded) {
+        std::cout << "leaving the process between the answer and the record" << std::endl;
+        std::_Exit(kCrashExit);
+    }
+    REQUIRE((clock ? durable.persist(client->clock_publisher()) : durable.persist(ClockOffsetPublisher{})) == RateFreezePersist::Recorded);
+    if (!freeze.permanent()) {
+        std::ofstream out(directory.parent_path() / "freeze-end.txt", std::ios::trunc);
+        out << freeze_end_wall_ms(freeze) << '\n';
+        out.close();
+        REQUIRE(out.good());
+    }
+    std::cout << "leaving the process with the freeze recorded: " << rate_freeze_end_text(durable.known()) << std::endl;
+    std::_Exit(kCrashExit);
+}
+
+// restarted <store> <frozen|permanent|waited|open>
+int restarted(const fs::path& directory, std::string_view expected) {
+    Store store(directory);
+    RestRateLimitFreeze freeze;
+    DurableRateFreeze durable(freeze, *store.control.sink);
+    Exchange exchange("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+    // The order of the harness: what the log says, then the unsigned time request, then what is left of the wait.
+    RateFreezeRestore state = durable.restore();
+    const auto client = exchange.client(freeze);
+    if (state != RateFreezeRestore::Permanent) {
+        REQUIRE(client->sync_clock() == PrivateRestError::None);
+        if (state == RateFreezeRestore::NeedsExchangeTime) state = durable.restore(client->clock_publisher());
+    }
+    std::cout << "restored: " << static_cast<int>(state) << ", " << rate_freeze_end_text(durable.known()) << std::endl;
+
+    if (expected == "open") {
+        REQUIRE(state == RateFreezeRestore::NoFreeze);
+        AccountSnapshot account;
+        (void)client->fetch_account(account);
+        REQUIRE(exchange.signed_requests() == 1);
+        return 0;
+    }
+
+    try_every_signed_request(*client);
+    REQUIRE(exchange.signed_requests() == 0);
+    if (expected == "permanent") {
+        REQUIRE(state == RateFreezeRestore::Permanent);
+        REQUIRE(freeze.permanent());
+        return 0;
+    }
+
+    REQUIRE(state == RateFreezeRestore::Frozen);
+    std::int64_t end_before = 0;
+    std::ifstream in(directory.parent_path() / "freeze-end.txt");
+    REQUIRE(static_cast<bool>(in >> end_before));
+    if (freeze_end_wall_ms(freeze) < end_before) {
+        fail("the wait got " + std::to_string(end_before - freeze_end_wall_ms(freeze)) + " ms shorter by the restart");
+    }
+    REQUIRE(durable.persist(client->clock_publisher()) == RateFreezePersist::NothingNew);  // what came from the log is not written to it again
+    if (expected == "waited") {
+        wait_until_over(freeze);
+        REQUIRE(local_wall_ms() >= end_before);
+        AccountSnapshot account;
+        (void)client->fetch_account(account);
+        REQUIRE(exchange.signed_requests() == 1);
+        return 0;
+    }
+    REQUIRE(expected == "frozen");
+    return 0;
+}
+
+}  // namespace
+
+int main(int argc, char* argv[]) {
+    try {
+        if (argc < 3) return 2;
+        g_phase = argv[1];
+        const fs::path store = argv[2];
+        if (g_phase == "answered" && argc == 7) {
+            return answered(store, std::atoi(argv[3]), argv[4], std::string_view(argv[5]) == "clock", std::string_view(argv[6]) == "recorded");
+        }
+        if (g_phase == "restarted" && argc == 4) return restarted(store, argv[3]);
+        std::cerr << "unknown arguments\n";
+        return 2;
+    } catch (const std::exception& e) {
+        std::cerr << g_phase << ": " << e.what() << '\n';
+        return 1;
+    }
+}

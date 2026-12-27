@@ -27,7 +27,7 @@
 //   round implements the append-time causal checks; this round is the
 //   durable-mechanics foundation they will sit on top of.
 //
-// TWO SAFETY-CRITICAL RECOVERY FOLD RULES (the one piece of "business logic"
+// THREE SAFETY-CRITICAL RECOVERY FOLD RULES (the one piece of "business logic"
 // this round DOES implement, because leaving it out was judged a real
 // security hole, not a scope simplification -- see recover_control_plane()):
 //   1. A FreezeClear frame retracts out_has_freeze for the RateLimitFreeze
@@ -36,10 +36,19 @@
 //   2. out_has_wait_satisfied requires wait_generation to match the folded
 //      freeze's wait_generation (and be > 0) -- otherwise a stale, prior-
 //      generation WaitSatisfied frame would be misread as current evidence.
+//   3. The RateLimitFreeze frames of one uncleared epoch are folded with
+//      fold_rate_limit_freeze(): longest deadline, longest wait, highest
+//      wait_generation, worst source. A frame states its own event only, so
+//      the latest frame alone could shorten a ban or drop a permanent one.
+//      Frames of a second epoch while the first is uncleared break the
+//      "one active episode" rule: they are folded into the same aggregate,
+//      out_uncleared_epoch_count says 2 ("more than one"), and no later
+//      FreezeClear or WaitSatisfied frame is credited to that aggregate --
+//      it can no longer be told apart by epoch.
 //   Everything else recover_control_plane folds is naive latest-frame-wins
-//   with NO other cross-frame reasoning (out_has_wait_arm, the 0/1
-//   out_uncleared_epoch_count simplification, etc.) -- see the method's own
-//   comment for the complete, explicitly disclosed list of what's NOT done.
+//   with NO other cross-frame reasoning (out_has_wait_arm, whether a
+//   FreezeClear was a legal one, etc.) -- see the method's own comment for
+//   the complete, explicitly disclosed list of what's NOT done.
 //
 // KEY SELECTION: active_key_id is a constructor parameter; rotate_active_key()
 // (Phase 4, docs/SPEC_INVARIANTS.md) is the ONE place it is ever reassigned,
@@ -393,8 +402,8 @@ public:
 
     // See class header for the full disclosure of what this fold does and
     // does not implement. Naive latest-frame-wins for most categories, plus
-    // the two safety-critical rules (freeze/clear epoch cross-check,
-    // wait_generation gating) added after the external review.
+    // the three safety-critical rules (freeze/clear epoch cross-check,
+    // wait_generation gating, one fold over all frames of a freeze).
     RecoveryScanStatus recover_control_plane(RateLimitFreezePayload& out_active_freeze, bool& out_has_freeze,
                                               bool& out_permanent_latch, std::uint8_t& out_uncleared_epoch_count,
                                               EndpointWeightConfig& out_weights, bool& out_has_weights,
@@ -410,8 +419,9 @@ public:
                                               bool& out_has_wait_arm) noexcept override {
         out_active_freeze = fold_.active_freeze;
         out_has_freeze = fold_.has_freeze;
-        out_permanent_latch = fold_.has_freeze && fold_.active_freeze.source == 2;
-        out_uncleared_epoch_count = fold_.has_freeze ? 1 : 0;
+        out_permanent_latch = fold_.has_freeze && freeze_source_severity(fold_.active_freeze.source) >=
+                                                      freeze_source_severity(kFreezeSourcePermanent);
+        out_uncleared_epoch_count = !fold_.has_freeze ? std::uint8_t{0} : fold_.several_uncleared_epochs ? std::uint8_t{2} : std::uint8_t{1};
         out_weights = fold_.weights;
         out_has_weights = fold_.has_weights;
         out_usage = fold_.usage;
@@ -433,7 +443,7 @@ public:
         // and is > 0 -- a stale cross-generation frame must never read as
         // current evidence.
         out_wait_satisfied = fold_.wait_satisfied;
-        out_has_wait_satisfied = fold_.has_wait_satisfied_raw && out_has_freeze &&
+        out_has_wait_satisfied = fold_.has_wait_satisfied_raw && out_has_freeze && !fold_.several_uncleared_epochs &&
                                   fold_.wait_satisfied.wait_generation == out_active_freeze.wait_generation &&
                                   fold_.wait_satisfied.wait_generation > 0;
 
@@ -524,7 +534,7 @@ private:
         return result;
     }
 
-    // --- Recovery scan: naive fold + the two safety-critical rules ---
+    // --- Recovery scan: naive fold + the three safety-critical rules ---
 
     // D5 / R3-0: one symbol_id's name as the snapshots of the log have given it.
     struct SymbolNameSlot {
@@ -539,6 +549,7 @@ private:
         std::uint64_t snapshot_count{0};
         RateLimitFreezePayload active_freeze{};
         bool has_freeze{false};
+        bool several_uncleared_epochs{false};  // active_freeze then aggregates more than one epoch
         EndpointWeightConfig weights{};
         bool has_weights{false};
         RateLimitUsageSnapshotPayload usage{};
@@ -694,8 +705,14 @@ private:
                     if (f.sequence_number != expected_seq || f.prev_mac != running_prev_mac) {
                         return RecoveryScanStatus::Corrupt;
                     }
-                    fold_.active_freeze = f.payload;
-                    fold_.has_freeze = true;
+                    // Safety-critical rule 3: every frame of an uncleared epoch counts.
+                    if (!fold_.has_freeze) {
+                        fold_.active_freeze = f.payload;
+                        fold_.has_freeze = true;
+                    } else {
+                        if (f.payload.freeze_epoch != fold_.active_freeze.freeze_epoch) fold_.several_uncleared_epochs = true;
+                        fold_rate_limit_freeze(fold_.active_freeze, f.payload);
+                    }
                     frame_mac = f.mac;
                     dispatched_ok = true;
                     break;
@@ -725,7 +742,8 @@ private:
                     fold_.has_clear = true;
                     // Safety-critical rule 1: retract out_has_freeze for the
                     // epoch this clear frame terminates.
-                    if (fold_.has_freeze && f.payload.freeze_epoch == fold_.active_freeze.freeze_epoch) {
+                    if (fold_.has_freeze && !fold_.several_uncleared_epochs &&
+                        f.payload.freeze_epoch == fold_.active_freeze.freeze_epoch) {
                         fold_.has_freeze = false;
                     }
                     frame_mac = f.mac;
