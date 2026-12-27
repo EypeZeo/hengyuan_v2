@@ -448,8 +448,9 @@ python tools/spec_xref_check.py is_exchange_final AuditAppendResult
   - **拒绝启动**：缺失（链接也算缺失）；被别的进程占用或打不开；恢复失败（密钥不符、损坏、短于锚点）；没有完整的帧。拒绝时不改动日志文件。
     最后一次追加被撕裂时按 `ControlPlaneLogSink` 的既有规则截掉后接受。
   - **单写者**：`ControlPlaneLogSink` 自己的独占锁（`control.log.cp.lock`），不等待；次序是先审计日志后控制面日志，与 `hy_operator_resolve` 相同。
-  - **没有覆盖**：日志与锚点一起被换回同一存储的旧副本看不出来；两份日志仍不互相记录对方的身份（L-50）；限频冻结还没有写进这份日志；
+  - **没有覆盖**：日志与锚点一起被换回同一存储的旧副本看不出来；两份日志仍不互相记录对方的身份（L-50）；
     快照在核对交易所账户 UID 之前追加；每次启动追加一帧，没有压缩。预检、`--owner-reset` 与 `--owner-reset-drill` 仍用不落盘的 sink。
+  - 429/418 冻结写在同一份日志里（见“崩溃恢复 / Freeze 子系统”）。
 
 ### 容量 / 生命周期
 
@@ -1220,8 +1221,28 @@ POSIX flock/Windows 无共享 CreateFileA、每次 append 同步 fsync、本地 
   `OrderCancelNotSent`。
 - **忘不掉**：客户端构造函数与两个签名协程都以无默认值的引用接收冻结对象，漏传不能编译；生产代码中创建冻结对象的
   位置由 `test_rest_freeze_guard` 固定。
-- **未实现**：冻结只在内存里，重启即丢失，直到耐久 `RateLimitFreeze` 帧（§7.3.1）接入；`FreezeProbeCredit`、操作员
-  解除、公开接口（`/time`、`exchangeInfo`）的冻结同样没有。
+- **未实现**：`FreezeProbeCredit`、操作员解除、公开接口（`/time`、`exchangeInfo`）的冻结。
+
+**[已实现：`--scope-run` 与 `--cancel-only`]** `durable_rate_freeze.hpp` 的 `DurableRateFreeze` 把这个冻结写进存储的控制面日志，
+并在下一个进程签名任何请求之前恢复它（§7.3.1）。不变量：
+- **重启后的等待绝不比重启前短**：有新鲜的交易所时钟时，记录的截止时刻取交易所时间的上界加剩余等待，恢复时减去交易所时间的
+  下界，两边的误差都只会延长等待。没有时（从未同步、超过有效期、本机时钟跳变）不编造 UTC：帧记为
+  `FrameTimeKind::UnknownBootstrap`，只带一个不短于 420 s 的时长，**每次启动都从头等满**。本机墙钟从不变成截止时刻。
+- **写入次序**：新的一段冻结先写 `FreezeEpochWatermark`，得到确认后才写 `RateLimitFreeze`；未解除的一段再次变长时沿用原 epoch，
+  来源取较严重者，已知截止时刻照抄不清零，带时长的帧把 `wait_generation` 加一（不能再加时按写入失败处理）。
+  `ControlPlaneLogSink` 不检查这些约定，由写入方保证。
+- **读不懂就不启动**：来源未定义、epoch 为 0、时间为负、没有任何等待信息，或日志恢复状态不是正常，都按永久冻结处理并拒绝启动。
+  永久冻结（418 缺头或头不合法、无法表示的等待值）同样写盘，恢复后仍是永久，两个模式都拒绝启动；目前没有解除工具。
+- **单线程**：两个模式的全部签名 REST 请求与控制面日志都在主线程；预检线束在每个可能收到 429/418 的步骤之后、以及进程
+  正常退出之前写入。没有新内容时只是一次 acquire 读取和一次比较；发送路径上没有新增的锁或内存分配。
+- **写入没有得到确认**：内存中的冻结改为永久并报警，进程不立即退出（它持有唯一的副本）；没能记下的等待期过后，
+  或到达本次运行的时限时，以退出码 2 结束。
+- **恢复次序**：先读日志再读凭据；需要交易所时间时只先发一次不签名的 `/time`。等待在进程内进行，`--cancel-only` 剩余时间超过本次
+  时限则不启动，并提示到交易所网站或应用撤单。
+- **仍有的窗口与缺口**：从响应头到达至冻结帧刷盘之间被杀，这次冻结丢失（`native/tests/test_rate_freeze_restart.cmake` 固定了这一点）；不写
+  `FreezeClear`，所以一段冻结永远保持打开，截止时刻已过的只需交易所时钟确认，没有时间的每次启动都重新等满；冻结期间启动时的那次
+  `/time` 与既有的周期对时没有 `FreezeProbeAttempt`，与 §7.3.1 不符；预检、`--owner-reset`、`--owner-reset-drill` 与
+  `hy_operator_resolve` 既不写也不恢复冻结。
 
 - `FreezeProbeCredit` — 8 次总尝试上限，durable-persisted attempt count（跨崩溃循环不重置），
   exponential backoff 上限 5 分钟；持久化写入必须走 L4-owned 的
@@ -3029,12 +3050,14 @@ baseline 校验等）——刻意延后，`recover_control_plane` 里 `out_uncle
     前提条件：调用方必须在构造这个 sink 之前，把日志里所有仍被引用的 key_id 都通过
     `load_wrapped_key()` 加载进 `KeyRing`。
   - `recover_control_plane`：对多数记录类型是 latest-frame-wins（同 Phase 0 之前的原始设计），
-    但对 `RateLimitFreeze`/`FreezeClear`/`FreezeWaitSatisfied` 三者加两条**安全关键** fold 规则：
+    但对 `RateLimitFreeze`/`FreezeClear`/`FreezeWaitSatisfied` 三者加三条**安全关键** fold 规则：
     (a) 扫描到 `freeze_epoch` 匹配（或更晚）的 `FreezeClear` 帧时，`out_has_freeze` 置 false，
     之后若有更新的 `RateLimitFreeze` 帧再重新置 true；(b) `out_has_wait_satisfied` 只有在折叠出的
     最新 `WaitSatisfied`/`CompactedFreezeWaitEvidence` 帧的 `wait_generation` 等于折叠出的
-    `out_active_freeze.wait_generation`（且 > 0）时才为 true，跨代残留证据一律视为不满足。这两条
-    是这一轮唯一从"业务规则"里挑出来实现的部分。8 槽 `FreezeProbeAttemptPayload` 环：索引 0 最老，
+    `out_active_freeze.wait_generation`（且 > 0）时才为 true，跨代残留证据一律视为不满足；(c) 未解除的一段冻结取它**全部**帧的
+    折叠（`fold_rate_limit_freeze`：最晚截止时刻、最长等待、最大代数、最严重来源），不是最后一帧——否则较短的一帧会缩短等待、
+    普通 429 会盖掉永久冻结；出现第二个未解除的 epoch 时合并两者并报告 2（“多于一个”），此后任何单个 epoch 的解除或等待证据都不作数。
+    这三条是从"业务规则"里挑出来实现的部分。8 槽 `FreezeProbeAttemptPayload` 环：索引 0 最老，
     最后一个已填充索引最新。
   - 恢复扫描是**流式**的（通过 DurableLogStore 的 read_chunk 原语，按帧边界读取，先校验
     `payload_length` 不超过本轮新引入的 kMaxControlPlaneFrameBytes 常量再分配/读取），不整份读入文件——防止

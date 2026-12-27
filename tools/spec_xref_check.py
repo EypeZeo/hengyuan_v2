@@ -196,6 +196,8 @@ SEARCH_FILES = [
     REPO_ROOT / "native" / "include" / "hengyuan" / "rest_rate_limit_freeze.hpp",
     # The control-plane log --scope-run and --cancel-only open beside the audit log.
     REPO_ROOT / "native" / "include" / "hengyuan" / "store_control_log.hpp",
+    # The 429/418 freeze in that log: DurableRateFreeze writes and restores it.
+    REPO_ROOT / "native" / "include" / "hengyuan" / "durable_rate_freeze.hpp",
 ]
 
 _LEDGER_SECTION_START = "## 不变量清单"

@@ -34,6 +34,7 @@ python tools/closure_ledger_check.py --self-test
 - 2026-11-05（私网流迁移 M5b-1）：预检线束迁到私网流流水线（PR #231，`dd333c3`），是**第一个创建流水线的进程**：启动恢复状态机、重连屏障与清扫、账户通道、存储绑定和持久排空在这个冷启动线束里被真正运行。它的存储是每次运行新建的临时存储（固定测试密钥，永远没有上一次运行的订单），线束自述“不是恢复路径”，也还没有对交易所运行过（Owner 的 Testnet 联调手册：`docs/PRIVATE_STREAM_JOINT_RUN.md`）。因此 P1-002 与 FI-001/002/003/004/009/011/020/022/031/043 里 “没有任何 `native/src/*.cpp` 提到 StartupRecovery / SweepJob” 的 `absent:` 断言被推翻（这正是它们存在的目的）：还有别的“尚未”断言的条目直接删去这一条（P1-002、FI-001/002/003/009/011/020/043），只剩它一条的（FI-004、FI-022、FI-031）改成 `open:` 钉住线束的存储是临时存储——它变成持久存储的那天断言失败，迫使这些条目前移；备注里 “未接入任何程序” 的句子改写成 “只有预检线束运行，临时存储，未对交易所运行”。**所有条目的状态、结果与门禁结论不变**：没有运行日志，没有强杀重启，没有对真实端点的验证，`runtime` 段仍缺。
 - 2026-11-07（预检线束的 Testnet 联调通过）：Owner 在自己的机器上用自己的 Testnet 密钥运行预检线束，`joint-run criteria` 四项全 yes（`all_met=yes`）——这是**第一次对真实交易所的证据**：签名订阅被接受、`session.subscriptions` 恰好列出那一个订阅（蓝图 L-39 在 Testnet 上的答案）、屏障对账一次（清扫 1 次，空的临时存储、没有订单）、账户由清扫刷新、启动恢复 Ready、订单路径走到 `OperatorNotConfirmed`；联调里修了两个问题（PR #233 账户资产范围，`657a072`；PR #234 探针按最小名义金额定量，`7b221ca`）。下面各条里 “没有对交易所运行过” 的说法，对预检线束自此应读作 “只对 Testnet 运行过一次完整的启动（空的临时存储、没有订单、没有强杀重启、没有重连）”，对生产进程仍然成立。**所有条目的状态、结果与门禁结论不变**：`runtime` 段仍缺（没有持久存储上的运行日志、没有强杀重启、没有订单与成交），FI-057 仍为 PARTIAL（`CAPABILITY_UNSUPPORTED` 分类与降级状态仍不存在，生产端点没有证据）。
 - 2026-12-26（订单提交路径的进程崩溃恢复测试）：`order_submit_crash_probe` 与 9 个 `OrderSubmitCrash*` ctest 用例在提交与对账终态前后以 `std::_Exit` 退出进程，再由新进程在同一持久存储上恢复；提交与查询端口是本地伪端口。FI-002、FI-003 由 `NOT_TESTABLE_YET` 改判 `PARTIAL`；FI-001、FI-031、FI-058 状态不变、补证据；五条的 `result`、`gate_result` 不变。进程退出不是外部强杀（`SIGKILL`），更不是断电。
+- 2026-12-27（429/418 冻结跨重启）：`--scope-run` 与 `--cancel-only` 把冻结写进存储的控制面日志，下一次启动先服完剩余等待再签名；7 个 `RateFreeze*` ctest 场景用真实客户端、本地 TLS 服务器与 `std::_Exit` 验证。FI-012、FI-013 仍为 `PARTIAL`，`result`、`gate_result` 不变，补证据并改写仍缺的部分。没有对真实端点验证。
 
 本次只同步合同说明；本表与蓝图状态一致性仍由下列核对工具验证，不能用文档合并关闭未执行的故障用例。
 
@@ -179,8 +180,8 @@ Code 与 Contract 两段永不可 `NA`。仓库至今没有任何真实或测试
 | **FI-009** | PRE_D3 | L1 | PARTIAL | NOT_RUN | BLOCKED | ca6ac64 |
 | **FI-010** | PRE_OWNER_LIVE | L1 | PARTIAL | NOT_RUN | BLOCKED | 6cb56bd |
 | **FI-011** | PRE_OWNER_LIVE | L2 | PARTIAL | NOT_RUN | BLOCKED | ca6ac64 |
-| **FI-012** | PRE_OWNER_LIVE | L2 | PARTIAL | NOT_RUN | BLOCKED | a004c6e |
-| **FI-013** | PRE_OWNER_LIVE | L2 | PARTIAL | NOT_RUN | BLOCKED | a004c6e |
+| **FI-012** | PRE_OWNER_LIVE | L2 | PARTIAL | NOT_RUN | BLOCKED | 8821e97 |
+| **FI-013** | PRE_OWNER_LIVE | L2 | PARTIAL | NOT_RUN | BLOCKED | 8821e97 |
 | **FI-014** | PRE_OWNER_LIVE | L2 | NOT_TESTABLE_YET | NOT_RUN | BLOCKED | 6cb56bd |
 | **FI-015** | PRE_D3 | L1 | PARTIAL | NOT_RUN | BLOCKED | 8de0dad |
 | **FI-016** | PRE_D3 | L1 | PARTIAL | NOT_RUN | BLOCKED | 6cb56bd |
@@ -956,10 +957,10 @@ level: L2
 status: PARTIAL
 result: NOT_RUN
 gate_result: BLOCKED
-baseline: a004c6e
-open: open:native/include/hengyuan/rest_rate_limit_freeze.hpp#"the freeze is memory only and a restart loses it"
-refs: test:native/tests/test_rest_rate_limit_freeze_wire.cpp#AfterOneRateLimitAnswerNoSignedCallReachesTheExchangeWhateverCallGotIt test:native/tests/test_rest_rate_limit_freeze_wire.cpp#TheWaitIsReadFromTheHeadersOfTheAnswer test:native/tests/test_rest_rate_limit_freeze_wire.cpp#AFreezeThatArrivesWhileConnectingStopsTheRequestBeforeItsFirstByte test:native/tests/test_rest_rate_limit_freeze_wire.cpp#AFreezeThatArrivesAfterTheClaimClosesTheOrderAsNeverSent test:native/tests/test_rest_rate_limit_freeze.cpp#FollowsTheTableForEveryKindOfAnswer test:native/tests/test_binance_private_rest.cpp#AFreezeNeverClosesAResendAndDoesNotSpendItWhenKnownInTime
-note: 复验改判（NOT_TESTABLE_YET → PARTIAL）：进程内冻结已实现：私有 REST 客户端从响应头读 `Retry-After`（L4 §7.3 的取值表；缺头按 300 s 桶窗加 120 s），之后下单、查询、撤单、账户读取和工具的原始读取在等待期结束前都不发送，撤单也不例外；同一进程的客户端共用一个冻结对象，漏传不能编译。证据只有本地 TLS 服务器和单元测试。未实现：重启即丢失冻结（耐久 `RateLimitFreeze` 帧未接入）；按作用域区分（现在一律冻结全部签名请求）；公开的 `/time`、`exchangeInfo` 不受约束也不触发冻结；没有限流审计日志产物，没有对真实端点验证。
+baseline: 8821e97
+open: open:native/src/live_submit_preflight_harness.cpp#"The other modes have no such log and forget it."
+refs: test:native/tests/test_rest_rate_limit_freeze_wire.cpp#AfterOneRateLimitAnswerNoSignedCallReachesTheExchangeWhateverCallGotIt test:native/tests/test_rest_rate_limit_freeze_wire.cpp#TheWaitIsReadFromTheHeadersOfTheAnswer test:native/tests/test_rest_rate_limit_freeze_wire.cpp#AFreezeThatArrivesWhileConnectingStopsTheRequestBeforeItsFirstByte test:native/tests/test_rest_rate_limit_freeze_wire.cpp#AFreezeThatArrivesAfterTheClaimClosesTheOrderAsNeverSent test:native/tests/test_rest_rate_limit_freeze.cpp#FollowsTheTableForEveryKindOfAnswer test:native/tests/test_binance_private_rest.cpp#AFreezeNeverClosesAResendAndDoesNotSpendItWhenKnownInTime test:native/CMakeLists.txt#RateFreezeRestartTimed429 test:native/CMakeLists.txt#RateFreezeRestartUnnamed429 test:native/CMakeLists.txt#RateFreezeRestartNoExchangeTime test:native/CMakeLists.txt#RateFreezeCrashBeforeTheRecord test:native/tests/test_durable_rate_freeze.cpp#TheWaitIsNeverShorterAfterwardsWhateverTheClockErrorsWere test:native/tests/test_control_plane_log_sink.cpp#EveryFrameOfAnEpisodeCounts test:native/tests/test_store_control_log.cpp#TheRecordedFreezeIsRestoredBeforeTheFirstSignedRequest
+note: 复验改判（NOT_TESTABLE_YET → PARTIAL）：进程内冻结已实现：私有 REST 客户端从响应头读 `Retry-After`（L4 §7.3 的取值表；缺头按 300 s 桶窗加 120 s），之后下单、查询、撤单、账户读取和工具的原始读取在等待期结束前都不发送，撤单也不例外；同一进程的客户端共用一个冻结对象，漏传不能编译。`--scope-run` 与 `--cancel-only` 把冻结写进控制面日志，重启后先服完剩余等待再发签名请求，等待不会变短；没有交易所时间的记录每次启动都从头等满。证据只有本地 TLS 服务器、进程退出测试和单元测试。未实现：从收到 429 到冻结帧刷盘之间被杀仍会丢失；预检、`--owner-reset*` 与 `hy_operator_resolve` 不写也不恢复冻结；按作用域区分（现在一律冻结全部签名请求）；公开的 `/time`、`exchangeInfo` 不受约束也不触发冻结；没有限流审计日志产物，没有对真实端点验证。
 ```
 
 ```ledger
@@ -972,10 +973,10 @@ level: L2
 status: PARTIAL
 result: NOT_RUN
 gate_result: BLOCKED
-baseline: a004c6e
+baseline: 8821e97
 open: absent:native/include/hengyuan/binance_private_rest.hpp#FreezeProbeCredit
-refs: test:native/tests/test_rest_rate_limit_freeze_wire.cpp#AfterOneRateLimitAnswerNoSignedCallReachesTheExchangeWhateverCallGotIt test:native/tests/test_rest_rate_limit_freeze_wire.cpp#TheWaitIsReadFromTheHeadersOfTheAnswer test:native/tests/test_rest_rate_limit_freeze.cpp#NothingEndsAPermanentOne
-note: 复验改判（NOT_TESTABLE_YET → PARTIAL）：与 FI-012 同一个冻结状态：418 带 `Retry-After` 按原值冻结、不截短，缺头或不合法则冻结到进程退出，没有自动或操作员解除。未实现：`FreezeProbeCredit` 低频探活、解封后的权威对账、重启后恢复封禁、封禁恢复报告。冻结期间 Ambiguous 订单仍按 R-10 的 15 s 上限转交操作员。
+refs: test:native/tests/test_rest_rate_limit_freeze_wire.cpp#AfterOneRateLimitAnswerNoSignedCallReachesTheExchangeWhateverCallGotIt test:native/tests/test_rest_rate_limit_freeze_wire.cpp#TheWaitIsReadFromTheHeadersOfTheAnswer test:native/tests/test_rest_rate_limit_freeze.cpp#NothingEndsAPermanentOne test:native/CMakeLists.txt#RateFreezeRestartTimed418 test:native/CMakeLists.txt#RateFreezeRestartPermanent418 test:native/tests/test_durable_rate_freeze.cpp#APermanentFreezeStaysPermanentWithoutAskingForTheTime test:native/tests/test_control_plane_log_sink.cpp#APermanentFreezeSurvivesALaterTimedFrame
+note: 复验改判（NOT_TESTABLE_YET → PARTIAL）：与 FI-012 同一个冻结状态：418 带 `Retry-After` 按原值冻结、不截短，缺头或不合法则永久冻结，没有自动或操作员解除。`--scope-run` 与 `--cancel-only` 重启后恢复封禁；永久冻结恢复后仍是永久，两个模式都拒绝启动，未结订单只能在交易所撤销，直到有操作员解除工具。未实现：`FreezeProbeCredit` 低频探活、操作员解除、解封后的权威对账、封禁恢复报告。冻结期间 Ambiguous 订单仍按 R-10 的 15 s 上限转交操作员。
 ```
 
 ```ledger
