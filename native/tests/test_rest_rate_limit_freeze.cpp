@@ -3,7 +3,7 @@
 // FI-013), without a network: the value table, the "extended, never shortened" rule, and the state shared between threads. What the private REST client
 // does with it is tests/test_rest_rate_limit_freeze_wire.cpp.
 //
-// Labelled `concurrency`: the last two tests are the ones TSan and the ARM64 run are for.
+// Labelled `concurrency`: the last three tests are the ones TSan and the ARM64 run are for.
 
 #include <gtest/gtest.h>
 #include <hengyuan/rest_rate_limit_freeze.hpp>
@@ -244,6 +244,44 @@ TEST(RestRateLimitFreeze, NeitherTheCheckNorARecordAllocates) {
     EXPECT_FALSE(seen);
 }
 
+// --- for the durable record --------------------------------------------------------------------------------------------------------------------
+
+TEST(RestRateLimitFreeze, SaysWhichKindOfAnswerIsBehindIt) {
+    using hy::RateLimitAnswerKind;
+    const TimePoint now = at(1000);
+    RestRateLimitFreeze freeze;
+    EXPECT_EQ(freeze.observe().until_ticks, RestRateLimitFreeze::kNeverFrozen);
+    EXPECT_EQ(freeze.observe().kind, RateLimitAnswerKind::None);
+    freeze.record(429, RetryAfterResult{}, now);
+    EXPECT_EQ(freeze.observe().kind, RateLimitAnswerKind::Unnamed429);
+    EXPECT_EQ(freeze.observe().until_ticks, (now + seconds(420)).time_since_epoch().count());
+    freeze.record(429, parsed(429, "3600", now), now);
+    EXPECT_EQ(freeze.observe().kind, RateLimitAnswerKind::Timed429);
+    EXPECT_EQ(freeze.observe().until_ticks, (now + seconds(3600)).time_since_epoch().count());
+    freeze.record(418, parsed(418, "7200", now), now);
+    EXPECT_EQ(freeze.observe().kind, RateLimitAnswerKind::Timed418);
+    freeze.record(429, parsed(429, "9000", now), now);
+    EXPECT_EQ(freeze.observe().kind, RateLimitAnswerKind::Timed418) << "the worst one counts";
+    freeze.record(418, RetryAfterResult{}, now);
+    EXPECT_EQ(freeze.observe().until_ticks, RestRateLimitFreeze::kPermanent);
+}
+
+TEST(RestRateLimitFreeze, ARecordedFreezePutBackOnlyEverExtendsIt) {
+    const TimePoint now = at(1000);
+    RestRateLimitFreeze freeze;
+    freeze.extend(now + seconds(60));
+    EXPECT_TRUE(freeze.frozen(now + seconds(59)));
+    freeze.extend(now + seconds(30));
+    EXPECT_TRUE(freeze.frozen(now + seconds(59)));
+    EXPECT_FALSE(freeze.frozen(now + seconds(60)));
+    freeze.record(429, parsed(429, "10", now), now);
+    EXPECT_TRUE(freeze.frozen(now + seconds(59)));
+    freeze.extend_forever();
+    EXPECT_TRUE(freeze.permanent());
+    freeze.extend(now + seconds(60));
+    EXPECT_TRUE(freeze.permanent());
+}
+
 // --- between threads --------------------------------------------------------------------------------------------------------------------------
 
 TEST(RestRateLimitFreezeConcurrency, TheLongestOfManyConcurrentAnswersWinsAndNobodySeesItShrink) {
@@ -301,6 +339,22 @@ TEST(RestRateLimitFreezeConcurrency, AThreadThatSeesTheFreezeSeesWhatWasDoneBefo
         });
         answer.fill(418u);
         freeze.record(418, RetryAfterResult{});
+        reader.join();
+    }
+}
+
+TEST(RestRateLimitFreezeConcurrency, AThreadThatSeesTheInstantSeesTheKindOfAnswerBehindIt) {
+    for (int round = 0; round < 500; ++round) {
+        RestRateLimitFreeze freeze;
+        std::thread reader([&freeze] {
+            RestRateLimitFreeze::Observed seen = freeze.observe();
+            while (seen.until_ticks == RestRateLimitFreeze::kNeverFrozen) {
+                std::this_thread::yield();
+                seen = freeze.observe();
+            }
+            EXPECT_EQ(seen.kind, hy::RateLimitAnswerKind::Timed418);
+        });
+        freeze.record(418, parse_retry_after(418, "3600", 0));
         reader.join();
     }
 }

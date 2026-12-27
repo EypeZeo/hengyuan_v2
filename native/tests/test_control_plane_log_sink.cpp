@@ -360,6 +360,129 @@ TEST_F(ControlPlaneLogSinkTest, StaleGenerationWaitSatisfiedIsNotReportedAsCurre
     }
 }
 
+// Safety-critical rule 3: what a restart reads of a freeze is the fold over all frames of the uncleared episode (L4 7.3.1), never the latest one alone.
+class ControlPlaneFreezeFoldTest : public ControlPlaneLogSinkTest {
+protected:
+    struct Recovered {
+        RateLimitFreezePayload freeze{};
+        bool has_freeze{false};
+        bool permanent{false};
+        std::uint8_t uncleared{0};
+        bool wait_satisfied{false};
+    };
+
+    static RateLimitFreezePayload freeze(std::uint32_t epoch, std::uint8_t source, std::int64_t deadline_ms, std::int64_t wait_ms, std::uint32_t generation) {
+        RateLimitFreezePayload p{};
+        p.freeze_epoch = epoch;
+        p.source = source;
+        p.deadline_utc_ms = deadline_ms;
+        p.conservative_wait_ms = wait_ms;
+        p.wait_generation = generation;
+        return p;
+    }
+
+    void append(const RateLimitFreezePayload& p) {
+        ControlPlaneLogSink sink(base_path_, *key_ring_, 1);
+        ASSERT_TRUE(sink.append_rate_freeze(p, FrameTimeKind::ServerCorrectedUtc).acked()) << describe_sink(sink);
+    }
+    void clear(std::uint32_t epoch) {
+        ControlPlaneLogSink sink(base_path_, *key_ring_, 1);
+        FreezeClearPayload c{};
+        c.freeze_epoch = epoch;
+        c.clear_kind = FreezeClearKind::OperatorAuthorized;
+        ASSERT_TRUE(sink.append_freeze_clear(c, FrameTimeKind::ServerCorrectedUtc).acked()) << describe_sink(sink);
+    }
+
+    Recovered recover() {
+        ControlPlaneLogSink sink(base_path_, *key_ring_, 1);
+        EXPECT_EQ(sink.recovery_status(), RecoveryScanStatus::Recovered);
+        Recovered r;
+        EndpointWeightConfig weights{};
+        RateLimitUsageSnapshotPayload usage{};
+        GenerationBridgePayload bridge{};
+        std::uint32_t next_epoch = 0;
+        std::array<FreezeProbeAttemptPayload, 8> attempts{};
+        std::size_t attempt_count = 0;
+        FreezeClearPayload last_clear{};
+        FreezeWaitSatisfiedPayload satisfied{};
+        FreezeWaitArmPayload arm{};
+        bool has_weights = false, has_usage = false, has_bridge = false, has_watermark = false, has_clear = false, has_arm = false;
+        (void)sink.recover_control_plane(r.freeze, r.has_freeze, r.permanent, r.uncleared, weights, has_weights, usage, has_usage, bridge, has_bridge,
+                                         next_epoch, has_watermark, attempts, attempt_count, last_clear, has_clear, satisfied, r.wait_satisfied, arm, has_arm);
+        return r;
+    }
+};
+
+TEST_F(ControlPlaneFreezeFoldTest, EveryFrameOfAnEpisodeCounts) {
+    append(freeze(3, 1, 5'000'000, 0, 0));
+    append(freeze(3, 3, 5'000'000, 900'000, 1));
+    append(freeze(3, 0, 4'000'000, 420'000, 2));
+    const Recovered r = recover();
+    EXPECT_TRUE(r.has_freeze);
+    EXPECT_FALSE(r.permanent);
+    EXPECT_EQ(r.uncleared, 1);
+    EXPECT_EQ(r.freeze.freeze_epoch, 3u);
+    EXPECT_EQ(r.freeze.source, 1) << "418 outranks 429";
+    EXPECT_EQ(r.freeze.deadline_utc_ms, 5'000'000) << "a later frame with an earlier deadline shortens nothing";
+    EXPECT_EQ(r.freeze.conservative_wait_ms, 900'000) << "nor does one with a shorter wait";
+    EXPECT_EQ(r.freeze.wait_generation, 2u);
+}
+
+TEST_F(ControlPlaneFreezeFoldTest, APermanentFreezeSurvivesALaterTimedFrame) {
+    append(freeze(1, 2, 0, 0, 0));
+    append(freeze(1, 0, 5'000'000, 0, 0));
+    const Recovered r = recover();
+    EXPECT_TRUE(r.permanent);
+    EXPECT_EQ(r.freeze.source, 2);
+}
+
+TEST_F(ControlPlaneFreezeFoldTest, AValueOutsideTheContractIsNotHiddenByALaterFrame) {
+    append(freeze(1, 7, -5, -6, 0));
+    append(freeze(1, 0, 5'000'000, 420'000, 1));
+    const Recovered r = recover();
+    EXPECT_TRUE(r.permanent) << "whatever source 7 means, it is not a freeze that ends by itself";
+    EXPECT_EQ(r.freeze.source, 7);
+    EXPECT_EQ(r.freeze.deadline_utc_ms, -5);
+    EXPECT_EQ(r.freeze.conservative_wait_ms, -6);
+}
+
+TEST_F(ControlPlaneFreezeFoldTest, AClearedEpisodeLeavesNothingToTheNextOne) {
+    append(freeze(1, 2, 5'000'000, 900'000, 4));
+    clear(1);
+    EXPECT_FALSE(recover().has_freeze);
+    EXPECT_EQ(recover().uncleared, 0);
+    append(freeze(2, 0, 4'000'000, 0, 0));
+    const Recovered r = recover();
+    EXPECT_FALSE(r.permanent);
+    EXPECT_EQ(r.freeze.freeze_epoch, 2u);
+    EXPECT_EQ(r.freeze.deadline_utc_ms, 4'000'000);
+    EXPECT_EQ(r.freeze.conservative_wait_ms, 0);
+    EXPECT_EQ(r.freeze.wait_generation, 0u);
+}
+
+TEST_F(ControlPlaneFreezeFoldTest, ASecondUnclearedEpochHidesNothingAndNoClearEndsTheTwoTogether) {
+    append(freeze(1, 2, 0, 0, 0));
+    append(freeze(2, 0, 5'000'000, 420'000, 1));
+    {
+        ControlPlaneLogSink sink(base_path_, *key_ring_, 1);
+        FreezeWaitSatisfiedPayload satisfied{};
+        satisfied.freeze_epoch = 2;
+        satisfied.wait_generation = 1;
+        ASSERT_TRUE(sink.append_freeze_wait_satisfied(satisfied, FrameTimeKind::ServerCorrectedUtc).acked());
+    }
+    Recovered r = recover();
+    EXPECT_EQ(r.uncleared, 2) << "more than one: the reader has to know";
+    EXPECT_TRUE(r.permanent) << "the older, permanent one is not hidden by the newer";
+    EXPECT_EQ(r.freeze.deadline_utc_ms, 5'000'000);
+    EXPECT_FALSE(r.wait_satisfied) << "evidence for one epoch says nothing about the two";
+    for (const std::uint32_t epoch : {2u, 1u}) {
+        clear(epoch);
+        r = recover();
+        EXPECT_TRUE(r.has_freeze) << epoch;
+        EXPECT_TRUE(r.permanent) << epoch;
+    }
+}
+
 TEST_F(ControlPlaneLogSinkTest, EightSlotProbeRingKeepsOnlyLastEightOldestFirst) {
     {
         ControlPlaneLogSink sink(base_path_, *key_ring_, 1);

@@ -1,0 +1,113 @@
+# HTTP 429/418 across a process restart (FI-012, FI-013; L4 7.3.1). One scenario per ctest entry: a first rate_freeze_crash_probe process is answered
+# 429 or 418 by a local exchange and leaves through std::_Exit(73); later processes open the same store, which hy_r6_prepare_drill made. The harness binary
+# and hy_operator_resolve run over that store as well; both stop before any network, because the credentials file does not exist.
+cmake_minimum_required(VERSION 3.22)
+
+foreach(required_var IN ITEMS PROBE HARNESS DRILL RESOLVER SPEC SCRATCH_ROOT)
+    if(NOT EXISTS "${${required_var}}")
+        message(FATAL_ERROR "${required_var} does not exist: ${${required_var}}")
+    endif()
+endforeach()
+
+string(RANDOM LENGTH 24 ALPHABET 0123456789abcdef run_name)
+file(REAL_PATH "${SCRATCH_ROOT}" scratch_root)
+set(scratch "${scratch_root}/rate-freeze-restart-${SCENARIO}-${run_name}")
+if(EXISTS "${scratch}")
+    message(FATAL_ERROR "The scratch directory already exists: ${scratch}")
+endif()
+file(MAKE_DIRECTORY "${scratch}/requests")
+set(store "${scratch}/store")
+file(WRITE "${scratch}/policy.txt" "1 600000 1000000000 1000000000 1000000000 100\n")
+
+# run(<expected exit code> <text that must appear, or empty> <command...>)
+function(run expected_exit expected_text)
+    execute_process(COMMAND ${ARGN} RESULT_VARIABLE result OUTPUT_VARIABLE output ERROR_VARIABLE output TIMEOUT 60)
+    set(text_at 0)
+    if(NOT expected_text STREQUAL "")
+        string(FIND "${output}" "${expected_text}" text_at)
+    endif()
+    if(NOT "${result}" STREQUAL "${expected_exit}" OR text_at EQUAL -1)
+        message(FATAL_ERROR "${SCENARIO}: returned '${result}', expected ${expected_exit} with '${expected_text}': ${ARGN}\n"
+            "Scratch directory retained at ${scratch}.\n${output}")
+    endif()
+    set(last_output "${output}" PARENT_SCOPE)
+endfunction()
+
+function(phase expected_exit action)
+    run(${expected_exit} "" "${PROBE}" "${action}" "${store}" ${ARGN})
+endfunction()
+
+# The harness over the store, with a run time of one second.
+function(harness mode expected_text)
+    set(arguments ${mode} TESTNET "${store}/audit.log" 1 "${store}/operator.kek" "${store}/audit.keys"
+        "${scratch}/no-such-credentials" "${scratch}/requests")
+    if(mode STREQUAL "--scope-run")
+        list(APPEND arguments "${SPEC}" "${scratch}/policy.txt")
+    endif()
+    run(1 "${expected_text}" "${HARNESS}" ${arguments} 1)
+    set(last_output "${last_output}" PARENT_SCOPE)
+endfunction()
+
+function(expect_in_output text)
+    string(FIND "${last_output}" "${text}" at)
+    if(at EQUAL -1)
+        message(FATAL_ERROR "${SCENARIO}: not printed: '${text}'. Scratch directory retained at ${scratch}.\n${last_output}")
+    endif()
+endfunction()
+
+# hy_operator_resolve reads the symbol names of its orders from this log: freeze frames must not get in its way.
+function(expect_the_operator_tool_reads_the_log)
+    run(0 "" "${RESOLVER}" --list --audit-log "${store}/audit.log" --control-log "${store}/control.log" --kek-file "${store}/operator.kek"
+        --key-file "${store}/audit.keys" --audit-key-id 1 --control-key-id 1)
+endfunction()
+
+set(cancel_yourself "--cancel-only cannot cancel anything while the freeze lasts. Cancel open orders on the exchange itself")
+
+run(0 "" "${DRILL}" --output-dir "${store}" --uid 71 --empty)
+if(SCENARIO STREQUAL "timed-429")
+    phase(73 answered 429 3600 clock recorded)
+    phase(0 restarted frozen)
+    phase(0 restarted frozen)
+    expect_the_operator_tool_reads_the_log()
+    # Whether it is over takes the exchange's time, so the harness goes on to the credentials -- and says what it knows first.
+    harness(--cancel-only "failed to load .env (FileNotFound)")
+    expect_in_output("No signed request is sent until 2")
+    expect_in_output("${cancel_yourself}")
+elseif(SCENARIO STREQUAL "timed-418")
+    phase(73 answered 418 259200 clock recorded)
+    phase(0 restarted frozen)
+elseif(SCENARIO STREQUAL "unnamed-429")
+    phase(73 answered 429 - clock recorded)
+    phase(0 restarted frozen)
+elseif(SCENARIO STREQUAL "permanent-418")
+    phase(73 answered 418 - clock recorded)
+    phase(0 restarted permanent)
+    phase(0 restarted permanent)
+    expect_the_operator_tool_reads_the_log()
+    foreach(mode IN ITEMS --scope-run --cancel-only)
+        harness(${mode} "FATAL: refusing to start.")
+        expect_in_output("No signed request is sent until an operator clears the freeze")
+    endforeach()
+    expect_in_output("${cancel_yourself}")
+elseif(SCENARIO STREQUAL "no-exchange-time")
+    phase(73 answered 429 30 no-clock recorded)
+    phase(0 restarted frozen)
+    phase(0 restarted frozen)
+    harness(--cancel-only "420 s are left, more than the 1 s this run may take; not started.")
+    expect_in_output("${cancel_yourself}")
+elseif(SCENARIO STREQUAL "waited-out")
+    phase(73 answered 429 3 clock recorded)
+    phase(0 restarted waited)
+    phase(73 answered 418 3600 clock recorded)
+    phase(0 restarted frozen)
+elseif(SCENARIO STREQUAL "crash-before-the-record")
+    # The window that is left: an answer whose record was never written is forgotten. Also the control for the other scenarios: a request that is not held
+    # back does arrive at the local exchange.
+    phase(73 answered 429 3600 clock lost)
+    phase(0 restarted open)
+else()
+    message(FATAL_ERROR "Unknown scenario: ${SCENARIO}")
+endif()
+
+file(REMOVE_RECURSE "${scratch}")
+message(STATUS "429/418 restart passed: ${SCENARIO}")

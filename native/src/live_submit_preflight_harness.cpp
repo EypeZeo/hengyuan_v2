@@ -80,6 +80,10 @@
 // bound store, runs private-stream recovery, and sends at most one Owner-authorized cancellation after the
 // producers have stopped: a new one for a working order, or the same DELETE again for a cancel the exchange has not applied. --enroll-cancel-owner registers its public key locally.
 // --owner-reset-drill exercises a signed reset against a fresh Testnet scratch store.
+//
+// HTTP 429/418 stops every signed request of the process (rest_rate_limit_freeze.hpp). --scope-run and --cancel-only also keep that freeze in the store's
+// control-plane log (durable_rate_freeze.hpp): the main thread, which sends every signed REST request and owns the log, writes it after each step that can
+// meet one, and the next run of those modes serves what is left of it before it signs anything. The other modes have no such log and forget it.
 
 #include <hengyuan/binance_clock_sync.hpp>
 #include <hengyuan/binance_klines_rest.hpp>
@@ -89,6 +93,7 @@
 #include <hengyuan/depth_manager.hpp>
 #include <hengyuan/env_loader.hpp>
 #include <hengyuan/durable_kill_switch.hpp>
+#include <hengyuan/durable_rate_freeze.hpp>
 #include <hengyuan/spot_ledger_feeder.hpp>
 #include <hengyuan/spot_ledger_order_side_probe.hpp>
 #include <hengyuan/user_data_hold_relay.hpp>
@@ -794,6 +799,85 @@ int enroll_owner_key(int argc, char* argv[], OwnerKeyPurpose purpose) {
     return 1;
 }
 
+// Before anything signed can be sent: what the freeze an earlier run recorded means for this one. False = the run does not start. A freeze that is still
+// in force is waited out right here, in the process, because one that was recorded without an exchange time is served in no other way.
+bool pass_recorded_freeze(RateFreezeRestore state, const DurableRateFreeze& durable, const RestRateLimitFreeze& freeze, bool cancel_only,
+                          std::uint32_t run_seconds) {
+    if (state == RateFreezeRestore::NoFreeze) return true;
+    if (state == RateFreezeRestore::Served) {
+        std::puts("The recorded HTTP 429/418 freeze has passed on the exchange's clock.");
+        return true;
+    }
+    const std::string end = state == RateFreezeRestore::NotUnderstood ? "because this program does not understand the record"
+                                                                      : rate_freeze_end_text(durable.known());
+    std::fprintf(stderr, "FROZEN: the control-plane log records an HTTP 429/418 freeze (epoch %" PRIu32 "). No signed request is sent %s.\n",
+                 durable.known().freeze_epoch, end.c_str());
+    if (cancel_only) {
+        std::fputs("--cancel-only cannot cancel anything while the freeze lasts. Cancel open orders on the exchange itself (website or app).\n", stderr);
+    }
+    if (state == RateFreezeRestore::NeedsExchangeTime) return true;  // the caller asks again once it knows the exchange's time
+    if (state != RateFreezeRestore::Frozen) {
+        std::fputs("FATAL: refusing to start.\n", stderr);
+        return false;
+    }
+
+    const auto left = [&freeze] {
+        return std::chrono::ceil<std::chrono::seconds>(
+                   std::chrono::steady_clock::duration(freeze.observe().until_ticks) - std::chrono::steady_clock::now().time_since_epoch()).count();
+    };
+    const std::int64_t seconds = left();
+    if (cancel_only && seconds > static_cast<std::int64_t>(run_seconds)) {
+        std::fprintf(stderr, "FATAL: %" PRId64 " s are left, more than the %" PRIu32 " s this run may take; not started. To wait here, give --cancel-only a "
+                             "duration of more than %" PRId64 " s.\n", seconds, run_seconds, seconds);
+        return false;
+    }
+    std::printf("Waiting %" PRId64 " s for the recorded freeze to end (Ctrl+C stops the run).\n", seconds);
+    while (freeze.frozen()) {
+        if (g_stop.load()) {
+            std::fprintf(stderr, "Stopped with %" PRId64 " s of the freeze left; not started.\n", left());
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    std::puts("The recorded freeze is over.");
+    return true;
+}
+
+// Keeps the freeze of this run in the control-plane log, on the thread that owns that log. Does nothing in a mode without one. The destructor makes the
+// last attempt, so a run that returns right after a 429 has written it.
+class RateFreezeKeeper {
+public:
+    RateFreezeKeeper(DurableRateFreeze* durable, const ClockOffsetPublisher& clock, bool cancel_only) noexcept
+        : durable_(durable), clock_(clock), cancel_only_(cancel_only) {}
+    ~RateFreezeKeeper() { (void)save(); }
+    RateFreezeKeeper(const RateFreezeKeeper&) = delete;
+    RateFreezeKeeper& operator=(const RateFreezeKeeper&) = delete;
+
+    // To be called after every step that can send a signed request. False: the log does not have the whole freeze, so the run may not end as a success.
+    bool save() {
+        if (!durable_) return true;
+        const RateFreezePersist result = durable_->persist(clock_);
+        if (result != RateFreezePersist::NothingNew) {
+            std::fprintf(stderr, "ALERT: the exchange answered HTTP 429/418. No order, cancel or signed query is sent %s.%s\n",
+                         rate_freeze_end_text(durable_->known()).c_str(),
+                         cancel_only_ ? " This run cannot cancel until then: cancel open orders on the exchange itself (website or app)." : "");
+        }
+        if (result == RateFreezePersist::Failed) {
+            std::fputs("ALERT: the control-plane log did not take the record of that freeze, so only this process knows it. It sends nothing signed any more. "
+                       "Do not start any program that signs for this account before the time above, and find out why the log cannot be written.\n", stderr);
+        }
+        return !durable_->failed();
+    }
+
+    // The log could not take the freeze, and the wait it stood for is over: the run can end without losing it.
+    [[nodiscard]] bool may_end_after_failure() const noexcept { return durable_ && durable_->unrecorded_wait_over(); }
+
+private:
+    DurableRateFreeze* durable_;
+    const ClockOffsetPublisher& clock_;
+    bool cancel_only_;
+};
+
 struct CancelGrantInput {
     OwnerCancelGrantBytes payload;
     std::string signature_path;
@@ -818,7 +902,7 @@ std::optional<CancelGrantInput> publish_cancel_grant(const BoundRuntimeOptions& 
 
 int run_cancel_only(const BoundRuntimeOptions& options, boost::asio::io_context& ioc,
                     std::unique_ptr<PrivatePipeline>& pipeline, std::unique_ptr<DurableAuditSink>& sink,
-                    OwnerCancelAuthority* authority, BinancePrivateRestClient& client,
+                    OwnerCancelAuthority* authority, BinancePrivateRestClient& client, RateFreezeKeeper& freeze_keeper,
                     KillSwitch& kill_switch, const InFlightRegistry& in_flight, const SymbolRules& rules) {
     // The persistent log is already exclusively open and the exchange UID has been checked.
     // Only startup recovery and cancellation run in this mode.
@@ -872,12 +956,14 @@ int run_cancel_only(const BoundRuntimeOptions& options, boost::asio::io_context&
             if (request || (pipeline->recovery_applied() && pipeline->recovery_result().ok() && in_flight.count() == 0)) break;
             if (pipeline->supervisor().state() == FeedState::Terminal) break;
             pipeline->reconcile_tick(reconcile_now, wall);
+            if (!freeze_keeper.save() && freeze_keeper.may_end_after_failure()) break;
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
     } catch (const std::exception& e) {
         std::fprintf(stderr, "Cancellation loop stopped: %s.\n", e.what());
         request.reset();
     }
+    (void)freeze_keeper.save();
 
     pipeline->supervisor().shutdown();
     io_guard.reset();
@@ -897,7 +983,7 @@ int run_cancel_only(const BoundRuntimeOptions& options, boost::asio::io_context&
     if (!request) {
         const bool complete = pipeline->recovery_applied() && pipeline->recovery_result().ok() && in_flight.count() == 0;
         std::puts(complete ? "Recovered orders reconciled." : "Unresolved orders retained for recovery.");
-        return complete ? 0 : 2;
+        return complete && freeze_keeper.save() ? 0 : 2;
     }
     // A resend reuses the alias the log holds; only a new cancel needs one.
     const auto alias = resend ? std::optional<ClientOrderId>{} : cancel_control::new_cancel_alias();
@@ -907,9 +993,10 @@ int run_cancel_only(const BoundRuntimeOptions& options, boost::asio::io_context&
         ? client.resend_handed_off_cancel(std::move(sink), *request, *authority, kill_switch, rules, reconcile_wall_now_ms(), {})
         : client.cancel_handed_off_order(std::move(sink), *request, *authority, kill_switch,
                                          *alias, rules, reconcile_wall_now_ms(), {});
+    const bool freeze_kept = freeze_keeper.save();
     if (result.terminal.acked()) {
         std::puts("Cancellation confirmed and recorded.");
-        return 0;
+        return freeze_kept ? 0 : 2;
     }
     std::fprintf(stderr, "Cancellation unresolved (prepared=%d, not-sent=%d, REST=%s). Restart recovery to query pending orders.\n",
                  result.prepared.acked(), result.not_sent.acked(), private_rest_error_name(result.exchange.error));
@@ -1142,6 +1229,11 @@ int main(int argc, char* argv[]) {
     // The store's control-plane log, for the modes that send orders or cancels. Opened before a credential is read, so a log that cannot
     // be trusted stops the run before anything is sent. Declared after `store`: it signs with the store's keys.
     StoreControlLog control_log;
+    // The process's one 429/418 state (L4 7.3): every private REST client made in this process must get this object.
+    RestRateLimitFreeze rest_freeze;
+    // What an earlier run left of it in that log. Judged here, before a credential is read, as far as it can be without the exchange's time.
+    std::optional<DurableRateFreeze> durable_freeze;
+    RateFreezeRestore recorded_freeze = RateFreezeRestore::NoFreeze;
     if (scope_run || cancel_only) {
         const std::string control_log_path = store_control_log_path(persistent_options->store.log);
         control_log = open_store_control_log(persistent_options->store.log, *store.keys, persistent_options->store.audit_key_id);
@@ -1152,6 +1244,9 @@ int main(int argc, char* argv[]) {
         }
         std::printf("Control-plane log: %s (symbol snapshots=%" PRIu64 " torn_tail_bytes=%" PRIu64 ")\n", control_log_path.c_str(),
                     control_log.sink->recovered_snapshot_count(), control_log.sink->recovered_torn_tail_bytes());
+        durable_freeze.emplace(rest_freeze, *control_log.sink);
+        recorded_freeze = durable_freeze->restore();
+        if (!pass_recorded_freeze(recorded_freeze, *durable_freeze, rest_freeze, cancel_only, persistent_options->duration_seconds)) return 1;
     }
 
     const bool needs_reset_key = production_reset || (scope_run && environment == StoreEnvironment::Production);
@@ -1245,12 +1340,9 @@ int main(int argc, char* argv[]) {
     SpotRateLimitTracker rate_limiter;
     rate_limiter.configure(/*weight*/ 6000, 500, /*raw*/ 60000, 5000, /*orders*/ 100, 10);
 
-    // The process's one 429/418 state (L4 7.3): every private REST client made in this process must get this object. In memory only: a restart
-    // forgets it.
-    RestRateLimitFreeze rest_freeze;
-
     SymbolRegistry registry;
     BinancePrivateRestClient client(binding, std::move(creds), rest_freeze, &rate_limiter);
+    RateFreezeKeeper freeze_keeper(durable_freeze ? &*durable_freeze : nullptr, client.clock_publisher(), cancel_only);
     {
         // Before the first account read (the uid read below, then the refresher's fetches): the declared scope, set once on the thread that owns the client.
         AccountAssetScope account_scope;
@@ -1264,10 +1356,24 @@ int main(int argc, char* argv[]) {
     DurableControlPlaneSink& cp_sink = control_log.sink ? static_cast<DurableControlPlaneSink&>(*control_log.sink) : unrecorded_control_plane;
     ParsedExchangeInfo parsed{};
 
-    try {
-        if (const auto clock_error = client.sync_clock(); clock_error != PrivateRestError::None) {
+    const auto sync_clock = [&client] {
+        const auto clock_error = client.sync_clock();
+        if (clock_error != PrivateRestError::None) {
             std::fprintf(stderr, "ERROR: sync_clock() failed (PrivateRestError=%s).\n", private_rest_error_name(clock_error));
-            return 1;
+        }
+        return clock_error == PrivateRestError::None;
+    };
+    try {
+        if (!sync_clock()) return 1;
+        if (recorded_freeze == RateFreezeRestore::NeedsExchangeTime) {
+            // The time request above is unsigned. Whatever this answers, nothing signed has been sent yet.
+            recorded_freeze = durable_freeze->restore(client.clock_publisher());
+            if (recorded_freeze == RateFreezeRestore::NeedsExchangeTime) {
+                std::fputs("FATAL: the recorded freeze could not be judged against the exchange's clock; refusing to start.\n", stderr);
+                return 1;
+            }
+            if (!pass_recorded_freeze(recorded_freeze, *durable_freeze, rest_freeze, cancel_only, persistent_options->duration_seconds)) return 1;
+            if (recorded_freeze == RateFreezeRestore::Frozen && !sync_clock()) return 1;  // the wait may have outlived the first reading
         }
         std::array<std::string_view, 1> symbols{"BTCUSDT"};
         if (client.fetch_exchange_info(parsed, symbols) != PrivateRestError::None) {
@@ -1552,7 +1658,7 @@ int main(int argc, char* argv[]) {
     private_pipeline->set_exchange_info_loaded(true);
     if (cancel_only) {
         return run_cancel_only(*persistent_options, ioc, private_pipeline, durable_audit_sink, authority.get(),
-                               client, kill_switch, in_flight, rules);
+                               client, freeze_keeper, kill_switch, in_flight, rules);
     }
 
     if (reset_authority && !scope_run) {
@@ -1805,7 +1911,12 @@ int main(int argc, char* argv[]) {
                                               spot_ledger_order_side ? spot_ledger_order_side->source() : OrderSideSource{})) {
             print_spot_ledger_reconcile_gate(spot_ledger_reconcile_gate, spot_ledger_order_side ? &*spot_ledger_order_side : nullptr);
         }
+        (void)freeze_keeper.save();  // the gate's order queries are signed, and so is what comes next
         private_pipeline->reconcile_tick(reconcile_now, wall_now_ms);
+        if (!freeze_keeper.save() && freeze_keeper.may_end_after_failure()) {
+            std::fputs("ALERT: the wait that could not be recorded is over -- stopping, because the control-plane log takes no records.\n", stderr);
+            break;
+        }
         watch.poll(*private_pipeline, now_ms);
 
         // A private stream whose supervisor has given up is not coming back -- nothing reconnects it -- so the run
@@ -1923,6 +2034,7 @@ int main(int argc, char* argv[]) {
             const std::optional<OrchestratorGate> gate = run_probe(SuggestedAction::Open, "startup", steady_ms);
             if (gate && *gate == OrchestratorGate::OperatorNotConfirmed) startup_probe_done = true;
         }
+        (void)freeze_keeper.save();  // an order may just have been answered 429/418
 
         ++poll_ticks;
         if (duration_s > 0 && (now_ms - loop_start_ms) >= static_cast<std::int64_t>(duration_s) * 1000) {
@@ -1930,6 +2042,9 @@ int main(int argc, char* argv[]) {
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
+
+    // Whatever ended the loop: before the sessions are stopped, which can take a while.
+    if (!freeze_keeper.save()) exit_code = 2;
 
     // Shutdown order (public_feed_pipeline.hpp's lifetime contract): tell every feed to stop, release
     // the work guard so run() returns once their pending handlers have finished, join the io thread --

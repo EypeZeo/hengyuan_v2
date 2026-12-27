@@ -1349,6 +1349,13 @@ if(HY_BUILD_TESTS)
     hengyuan_set_warnings(test_rest_rate_limit_freeze)
     gtest_discover_tests(test_rest_rate_limit_freeze PROPERTIES LABELS concurrency)
 
+    # The same freeze across a restart: what DurableRateFreeze writes to the control-plane log and what the next process makes of it. No network either;
+    # labelled concurrency because the owner of the log persists what other threads record. With a client and real processes: RateFreezeRestart* below.
+    add_executable(test_durable_rate_freeze tests/test_durable_rate_freeze.cpp)
+    target_link_libraries(test_durable_rate_freeze PRIVATE hengyuan_core GTest::gtest_main Threads::Threads)
+    hengyuan_set_warnings(test_durable_rate_freeze)
+    gtest_discover_tests(test_durable_rate_freeze PROPERTIES LABELS concurrency)
+
     # TODO 1A.3 follow-up: minimal net-quantity PositionTruth
     add_executable(test_position_truth tests/test_position_truth.cpp)
     target_link_libraries(test_position_truth PRIVATE hengyuan_core GTest::gtest_main)
@@ -2138,6 +2145,39 @@ if(HY_BUILD_TESTS)
         hengyuan_set_warnings(test_rest_rate_limit_freeze_wire)
         hengyuan_allow_third_party_tsan_fences(test_rest_rate_limit_freeze_wire)
         gtest_discover_tests(test_rest_rate_limit_freeze_wire)
+
+        # And across a restart: a process that is answered 429/418 and leaves through std::_Exit, and new processes over the same store, which must not sign
+        # anything until the wait is over. A real client, a local TLS exchange, a store made by hy_r6_prepare_drill; the harness binary and
+        # hy_operator_resolve run over the same store, up to the point where they would need credentials.
+        add_executable(rate_freeze_crash_probe tests/helpers/rate_freeze_crash_probe.cpp)
+        target_link_libraries(rate_freeze_crash_probe PRIVATE
+            hengyuan_dataplane Boost::system OpenSSL::SSL OpenSSL::Crypto ${HY_OPENSSL_WIN32_LIBS} Threads::Threads)
+        target_include_directories(rate_freeze_crash_probe SYSTEM PRIVATE
+            ${Boost_INCLUDE_DIRS} ${OPENSSL_INCLUDE_DIR})
+        target_include_directories(rate_freeze_crash_probe PRIVATE tests)
+        target_compile_definitions(rate_freeze_crash_probe PRIVATE
+            HY_TEST_FIXTURE_DIR="${HY_TEST_FIXTURE_DIR}")
+        hengyuan_set_warnings(rate_freeze_crash_probe)
+        hengyuan_allow_third_party_tsan_fences(rate_freeze_crash_probe)
+        function(hengyuan_rate_freeze_restart_test name scenario)
+            add_test(NAME ${name}
+                COMMAND ${CMAKE_COMMAND}
+                    "-DPROBE=$<TARGET_FILE:rate_freeze_crash_probe>"
+                    "-DHARNESS=$<TARGET_FILE:live_submit_preflight_harness>"
+                    "-DDRILL=$<TARGET_FILE:hy_r6_prepare_drill>"
+                    "-DRESOLVER=$<TARGET_FILE:hy_operator_resolve>"
+                    "-DSPEC=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/strategy_spec/sma_crossover_btc_1h.spec.toml"
+                    "-DSCRATCH_ROOT=${CMAKE_CURRENT_BINARY_DIR}"
+                    "-DSCENARIO=${scenario}"
+                    -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_rate_freeze_restart.cmake")
+        endfunction()
+        hengyuan_rate_freeze_restart_test(RateFreezeRestartTimed429 timed-429)
+        hengyuan_rate_freeze_restart_test(RateFreezeRestartTimed418 timed-418)
+        hengyuan_rate_freeze_restart_test(RateFreezeRestartUnnamed429 unnamed-429)
+        hengyuan_rate_freeze_restart_test(RateFreezeRestartPermanent418 permanent-418)
+        hengyuan_rate_freeze_restart_test(RateFreezeRestartNoExchangeTime no-exchange-time)
+        hengyuan_rate_freeze_restart_test(RateFreezeRestartWaitedOut waited-out)
+        hengyuan_rate_freeze_restart_test(RateFreezeCrashBeforeTheRecord crash-before-the-record)
 
     endif()
 

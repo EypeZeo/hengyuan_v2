@@ -290,6 +290,43 @@ struct RateLimitFreezePayload {
 static_assert(std::is_trivially_copyable_v<RateLimitFreezePayload>);
 static_assert(std::is_standard_layout_v<RateLimitFreezePayload>);
 
+// The values of RateLimitFreezePayload::source.
+inline constexpr std::uint8_t kFreezeSourceTimed429 = 0;
+inline constexpr std::uint8_t kFreezeSourceTimed418 = 1;
+inline constexpr std::uint8_t kFreezeSourcePermanent = 2;
+inline constexpr std::uint8_t kFreezeSourceUnnamed429 = 3;  // no usable Retry-After
+
+// Spec 7.3.1: permanent outranks 418, 418 outranks 429, 429 outranks a 429 that named no wait. A value outside
+// the table outranks them all, so that a fold keeps it and the reader can refuse it.
+constexpr std::uint8_t freeze_source_severity(std::uint8_t source) noexcept {
+    switch (source) {
+        case kFreezeSourceUnnamed429: return 0;
+        case kFreezeSourceTimed429: return 1;
+        case kFreezeSourceTimed418: return 2;
+        case kFreezeSourcePermanent: return 3;
+        default: return 4;
+    }
+}
+constexpr std::uint8_t worse_freeze_source(std::uint8_t a, std::uint8_t b) noexcept {
+    return freeze_source_severity(a) < freeze_source_severity(b) ? b : a;
+}
+
+// Folds one more frame of an episode into `folded`, the rule above: the longest deadline, the longest wait, the
+// highest wait generation and the worst source of all frames, never the latest frame alone. `folded` keeps its
+// epoch. A negative time is not a value the contract has: it stays in the fold, so that the reader can refuse the
+// record instead of seeing only the other frame's value.
+constexpr void fold_rate_limit_freeze(RateLimitFreezePayload& folded, const RateLimitFreezePayload& frame) noexcept {
+    const auto longest = [](std::int64_t a, std::int64_t b) {
+        const std::int64_t lower = a < b ? a : b;
+        return lower < 0 ? lower : (a < b ? b : a);
+    };
+    folded.recorded_utc_ms = folded.recorded_utc_ms < frame.recorded_utc_ms ? frame.recorded_utc_ms : folded.recorded_utc_ms;
+    folded.deadline_utc_ms = longest(folded.deadline_utc_ms, frame.deadline_utc_ms);
+    folded.conservative_wait_ms = longest(folded.conservative_wait_ms, frame.conservative_wait_ms);
+    folded.wait_generation = folded.wait_generation < frame.wait_generation ? frame.wait_generation : folded.wait_generation;
+    folded.source = worse_freeze_source(folded.source, frame.source);
+}
+
 // --- FreezeProbePurpose ---
 // SPEC-ENUM: docs/BINANCE_PRIVATE_REST_L4_SPEC.md:2616
 //
