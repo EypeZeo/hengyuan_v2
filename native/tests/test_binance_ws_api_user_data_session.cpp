@@ -27,9 +27,13 @@
 
 #include "binance_clock_sync_test_hooks.hpp"
 #include "test_helpers/bound_test_credentials.hpp"
+#include "test_helpers/tls_response_acceptor.hpp"
 #include "test_helpers/ws_client_rig.hpp"
 #include "test_helpers/ws_loopback_server.hpp"
 #include "ws_api_official_samples.hpp"
+
+#include <openssl/err.h>
+#include <openssl/ssl.h>
 
 #include <atomic>
 #include <chrono>
@@ -949,6 +953,29 @@ TEST_F(WsApiSessionTest, StopWhileTheUpgradeIsPendingCancelsCleanly) {
     ASSERT_TRUE(wait_stopped(*session));
     EXPECT_EQ(session->end_cause(), WsApiSessionEnd::Requested);
     EXPECT_EQ(session->stats_snapshot().errors, 0U);
+}
+
+// FI-024: the private stream against a server that offers only TLS 1.1. The context is the rig's, built the way the program that owns the stream
+// builds it (test_tls_downgrade.cpp pins that side); this shows what the session does with the refusal: it ends, and the signed frame stays here.
+TEST_F(WsApiSessionTest, AServerThatOffersOnlyTls11EndsTheSessionBeforeTheUpgradeRequest) {
+    using hy::test_helpers::TlsResponseAcceptor;
+    TlsResponseAcceptor legacy(fixture_path("test_leaf_cert_loopback.pem"), fixture_path("test_leaf_key_loopback.pem"), 200, "{}",
+                               TlsResponseAcceptor::Protocol::Tls11Only);
+    Opts o;
+    o.port = std::to_string(legacy.port());
+    auto session = make_session(1, o);
+    ASSERT_NE(session, nullptr);
+    session->start();
+    ASSERT_TRUE(wait_stopped(*session)) << diagnostics(*session);
+    const auto stats = session->stats_snapshot();
+    EXPECT_EQ(stats.last_error_stage, "ssl_handshake");
+    EXPECT_EQ(ERR_GET_REASON(static_cast<unsigned long>(stats.last_error_ec.value())), SSL_R_UNSUPPORTED_PROTOCOL) << stats.last_error_ec.message();
+    EXPECT_FALSE(session->handshake_done());
+    EXPECT_FALSE(session->is_connected());
+    ASSERT_TRUE(wait_until([&] { return !legacy.handshakes().empty(); }));
+    ASSERT_EQ(legacy.handshakes().size(), 1U);
+    EXPECT_TRUE(legacy.handshakes()[0]) << "the client completed a TLS 1.1 handshake";
+    EXPECT_TRUE(legacy.requests().empty());
 }
 
 TEST_F(WsApiSessionTest, AnEmptyTargetIsAnInvalidConfigAndNothingConnects) {

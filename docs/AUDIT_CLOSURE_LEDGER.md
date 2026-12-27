@@ -246,12 +246,12 @@ Code 与 Contract 两段永不可 `NA`。仓库至今没有任何真实或测试
 4. **SUPP-006、SUPP-007 的归属更正（状态不变）。** PR #60 对 L4 规格的改动只有标题与状态行（11 行补丁），冻结原文所写“PR #60 文档校准”不成立。现行规格与代码在可核对的细节上一致（TTL、`recvWindow`、发布机制、非保留字符集）：字符集规则由 PR #5 引入，发布机制的措辞由 PR #8 引入。
 5. **冻结原文的“PR #60（`25528c3`）”哈希是错的。** `25528c3` 是 PR #61 的合并提交；PR #60 的合并提交是 `b1107a291`。
 6. **P3-002 的描述更正（状态不变）。** `py_core/requirements.txt` 是 `==` 精确钉死，只是没有哈希；浮动区间在 `py_core/pyproject.toml` 与 `recorder/pyproject.toml` 的声明里。GitHub Actions 全部按主版本标签引用，Dependabot 只监控 `github-actions`。**2026-11-10 更新**（Owner 决定固定供应链；审计 F-B-007、F-D-008，路书 L-64）：Actions 现在按提交摘要引用（行尾 `# vX.Y.Z` 注释记着确切版本；Dependabot 仍会为它们开升级 PR，改的是摘要与注释），`FetchContent` 的 simdjson 与 googletest 按提交摘要，`py_core/requirements.txt` 逐文件带 sha256（pip 因此自动进入 `--require-hashes`）。仍然浮动的：CI 里不带版本的 `pip install ruff`（`ci-python.yml`）、录制器 CI 的 `pytest>=8 ruff`（`ci-recorder.yml`）、apt 包、两个 `pyproject.toml` 里的浮动区间；Dependabot 的监控范围仍只有 `github-actions`；没有校验固定状态的检查。所以状态仍是 `DEFERRED`，探针换成了仍然成立的缺口。
-7. **P0-001 的现状。** 真实 POST 适配器只被一个不调用它的程序装配：`live_submit_preflight_harness.cpp` 装配后不使用（原来的第二个，H6 演示 `live_submit_real_credentials_demo.cpp` 装配后“刻意从不 `.call()`”，已于 M5b-2（PR #236）随 listenKey 整套删除）；`orchestrate_submit` 没有任何可运行的调用者。
+7. **P0-001 的现状。** 真实 POST 适配器只被一个程序装配：`live_submit_preflight_harness.cpp`。它的默认预检模式装配后不使用，订单走 mock 端口；`--scope-run` 模式把真实端口交给 `ScopeTradingRuntime`，对 Owner 签署范围内的本机请求经 `orchestrate_submit` 发出真实订单，Testnet 记录见 `docs/drills/2026-12-20-order-side-testnet.md`。没有由策略信号触发真实下单的进程，生产环境没有运行记录（原来的第二个，H6 演示 `live_submit_real_credentials_demo.cpp` 装配后“刻意从不 `.call()`”，已于 M5b-2（PR #236）随 listenKey 整套删除）。
 8. **Sanitizer 凭据。** run `37258555091`（`CI Native Sanitizers`，定时触发，提交 `d401ed78e`）三个作业全部成功：ASan+UBSan 28.5 分钟（上限 90）；TSan 1.0 分钟（上限 25，只构建十个并发目标，构建 25 秒、并发测试 3 秒，随后两个负控步骤均成功，即 TSan 报出了被注入的竞争）；ARM64 1.4 分钟。同一 workflow 的 run `35556436339`、`34801501343`、`34078573391` 是被取消的，`36810545639` 是失败的（TSan 负控当时依赖调度）；它们不是证据，`--online` 会先用这四个真实 run 证明核对工具拒收它们。
 9. **批 2：45 条故障用例没有一条能通过门禁。** 复验后 `PARTIAL` 20、`NOT_TESTABLE_YET` 25、`IMPLEMENTED` 0；三个门禁标签（`PRE_D3` 28 条、`PRE_OWNER_LIVE` 13 条、`CANARY` 4 条）全部 `BLOCKED`。
 10. **批 2 改判六条（`NOT_TESTABLE_YET` → `PARTIAL`）**，每条都有直接断言其不变量一部分的单测：FI-005（`/dev/full` 真实写入失败被分类为 DiskFull 且接收器栅栏）、FI-008（重复成交事件不重复累计）、FI-010（序号缺口检出并重同步）、FI-016（非 TRADING 标的拒绝新订单；撤单一半不存在）、FI-034（撤单中直接转成交、非法回退被拒）、FI-038（容量耗尽后失败关闭、持续接受的订单不耗尽注册表）。其余 39 条状态不变，但“尚未”的断言都改成了可失败的引用。
-11. **FI-041 不关闭。** 出路已落地并实测（纯文档 PR 都得到四个 gate；探针 #140 证明红色 PR 被平台拒绝合并），缺的是闸门判定表的入库回归测试：PR #137 时的 304 种输入自测只在一次性本地脚本里，仓库里没有对应文件。
-12. **系统性发现。** 全树没有撤单路径（FI-016、FI-034 的“撤单”一半只能在状态机层面验证）；启动恢复状态机只被预检线束运行（M5b-1 起；临时存储、不含上一次运行的订单，线束自述“不是恢复路径”），没有在持久存储上运行的进程（FI-001、FI-004、FI-022 共同的缺口）；`check_clock_skew` 在复验基线 `6cb56bd` 时零生产调用点（FI-015、FI-040），已于 2026-10-11 随 PR #165 接到 `sync_clock` 的发布路径；“对账屏障”只被预检线束运行（FI-002、FI-003、FI-009、FI-043 共同的缺口；私网流迁移 M3a/M3b 之后，重连屏障与扫描传输以库的形式存在，M5b-1 起预检线束经流水线运行它们，对本地回环服务端证明过，没有对交易所运行过，也没有强杀重启，缺口仍在）。
+11. **FI-041 不关闭。** 出路已落地并实测（纯文档 PR 都得到四个 gate；探针 #140 证明红色 PR 被平台拒绝合并），缺的是闸门判定表的入库回归测试：PR #137 时的 304 种输入自测只在一次性本地脚本里，仓库里没有对应文件。**2026-12-26 更新**：回归测试已入库（`py_core/tests/test_ci_gate_decision_table.py`），仍不关闭：只改另外三个 workflow 的 PR 不会触发它。
+12. **系统性发现。** 撤单只有单笔、由操作员启动的路径：私有 REST 客户端有 DELETE，`live_submit_preflight_harness --cancel-only` 持 Owner 授权每次运行至多发出一次；交易进程（`--scope-run`）没有自动撤单，也没有批量撤单与看门狗（FI-016、FI-034 的共同缺口）；启动恢复状态机只被预检线束运行（M5b-1 起；临时存储、不含上一次运行的订单，线束自述“不是恢复路径”），没有在持久存储上运行的进程（FI-001、FI-004、FI-022 共同的缺口）；`check_clock_skew` 在复验基线 `6cb56bd` 时零生产调用点（FI-015、FI-040），已于 2026-10-11 随 PR #165 接到 `sync_clock` 的发布路径；“对账屏障”只被预检线束运行（FI-002、FI-003、FI-009、FI-043 共同的缺口；私网流迁移 M3a/M3b 之后，重连屏障与扫描传输以库的形式存在，M5b-1 起预检线束经流水线运行它们，对本地回环服务端证明过，没有对交易所运行过，也没有强杀重启，缺口仍在）。
 13. **批 3（蓝图 v2.8.0，主干 `58b60d0`）：新增 12 条故障用例同样没有一条能通过门禁。** FI-056、FI-057 判 `PARTIAL`（理由见各自的 note），其余 10 条判 `NOT_TESTABLE_YET`；注册表合计 57 条：`PARTIAL` 24、`NOT_TESTABLE_YET` 29、`IMPLEMENTED` 4，门禁 PASS 仍为 4 条（FI-032、FI-033、FI-037、FI-040）。各条的门禁登记与验证级别依据蓝图 `7.1` 在 v2.8.0 写明的释义（待 R-17 确认）；FI-048、FI-050 偏离输入报告的首个门禁标签，理由见蓝图 `附录 B` 的 B.2。
 14. **补登 FI-058（POST 回复的状态集与成交量不自洽），判 `PARTIAL`（2026-11-11，主干 `1e104d7`）。** 缺口来自 2026-11-09 审计分诊核实时的发现（蓝图附录 D 的 L-54），PR #241 关闭了它的代码一侧：解析器与编排器守卫都有单测，真实日志上一份过期回复之后重开恢复为 `Recovered`；没有强杀注入，也从未对真实交易所观察过这类回复。注册表合计 58 条：`PARTIAL` 25、`NOT_TESTABLE_YET` 29、`IMPLEMENTED` 4，门禁 PASS 仍为 4 条。
 
@@ -273,11 +273,11 @@ gate: 实盘订单提交
 gate_result: BLOCKED
 open: open:native/src/live_submit_preflight_harness.cpp#real_submit_port_unused
 refs: pr:71@8ea914030 pr:72@24dd06f24 pr:119@ee97a59ff pr:120@3e2bd8da0 pr:121@8fa47bab2
-seg.code: MISSING code:native/include/hengyuan/binance_private_rest.hpp#submit_order code:native/include/hengyuan/binance_submit_adapter.hpp#make_binance_submit_port code:native/include/hengyuan/live_submit_orchestrator.hpp#orchestrate_submit code:native/include/hengyuan/spot_rate_limit_budget.hpp#PartitionedRateBudget -- 真实 POST（PR #72）、限流分道（PR #71）、未知状态隔离判据（PR #119 至 #121）均已合入；缺口是没有任何可运行进程调用 orchestrate_submit，真实端口只被装配、从不调用
+seg.code: MISSING code:native/include/hengyuan/binance_private_rest.hpp#submit_order code:native/include/hengyuan/binance_submit_adapter.hpp#make_binance_submit_port code:native/include/hengyuan/live_submit_orchestrator.hpp#orchestrate_submit code:native/include/hengyuan/spot_rate_limit_budget.hpp#PartitionedRateBudget -- 真实 POST（PR #72）、限流分道（PR #71）、未知状态隔离判据（PR #119 至 #121）均已合入；预检线束的 `--scope-run` 经 orchestrate_submit 调用真实端口，订单来自 Owner 签署范围内的本机请求；默认预检模式只装配、不调用。缺口是没有由策略信号触发真实下单的进程，1A.1 至 1A.3 也未完成
 seg.contract: PRESENT doc:docs/SUBMITPORT_REAL_IMPLEMENTATION_SPEC.md#SubmitPort doc:docs/SPEC_INVARIANTS.md#orchestrate_submit -- 规格 rev 73 与不变量台账已定义
 seg.fault: MISSING fi:FI-001=PARTIAL fi:FI-002=PARTIAL fi:FI-003=PARTIAL fi:FI-004=PARTIAL fi:FI-005=PARTIAL fi:FI-006=PARTIAL fi:FI-007=PARTIAL -- FI-001 至 007 无一项按门禁通过（FI-005 已于批 2 改判 PARTIAL，FI-002、FI-003 于 2026-12-26 改判 PARTIAL）
 seg.test: MISSING test:native/tests/test_live_submit_orchestrator.cpp#SubmitTimeoutAmbiguous test:native/tests/test_binance_submit_adapter.cpp#RealSubmitDispatchThroughCompositeAdapterSignsAndParses test:native/tests/test_spot_rate_limit_budget.cpp#LaneIsolationStrategyExhaustionDoesNotAffectOthers -- 现有单元与桩测试只覆盖 mock 与注入路径；FI-002、FI-003 另有伪端口的进程退出类崩溃测试（OrderSubmitCrash*，不经真实适配器与交易所），FI-005 的场景仍不覆盖
-seg.runtime: MISSING -- 仓库内没有任何真实或测试网提交的运行日志，也没有崩溃恢复实验日志
+seg.runtime: MISSING -- 仓库内没有真实或测试网提交的运行日志文件；`--scope-run` 的 Testnet 下单与强制结束后重启只有人工演练记录（docs/drills/2026-12-20-order-side-testnet.md），生产环境没有记录
 seg.budget: MISSING -- 没有对真实 POST 路径的时延与请求配额的量化测量，限流分道只有单元级验证
 closure: 1A.1 至 1A.3 完成并经 LIVE-01 在测试网取得运行日志后复审；FI-001 至 007 通过
 ```
@@ -1004,9 +1004,9 @@ status: PARTIAL
 result: NOT_RUN
 gate_result: BLOCKED
 baseline: 8de0dad
-open: absent:native/include/hengyuan/live_submit_orchestrator.hpp#is_snapshot_fresh
-refs: test:native/tests/test_binance_clock_sync.cpp#DriftBeyondToleranceIsNotFresh test:native/tests/test_binance_clock_sync.cpp#StaleSnapshotFails test:native/tests/test_binance_private_rest.cpp#ARefusedOffsetLeavesEverySignedCallFailingClosedWithoutANetworkAttempt test:native/tests/test_binance_private_rest.cpp#SyncClockRefusesAnOffsetBeyondTheRecvWindowAndPublishesNothing code:native/include/hengyuan/binance_private_rest.hpp#sync_clock test:native/tests/test_binance_clock_sync.cpp#AFreshSnapshotIssuesTheTimestampTheRawFunctionComputes code:native/include/hengyuan/binance_clock_sync.hpp#issue_clock_ready_token
-note: PR #167 之后签名时间戳只能来自时钟就绪令牌（ClockReadyToken，私有构造函数，唯一的签发者是 issue_clock_ready_token，快照从未发布、过期、挂钟漂移或溢出都不签发，build_signed_query 不再接受整数），偏移幅度校验与全链失败关闭沿用 PR #165；仍缺两样：编排器自己没有时钟就绪门（submit_order 在时钟过期时返回 NetworkError，由编排器按既有的不明确路径处理，而不是在持久边界之前就拒绝；任务 1A.1 的时钟状态机与 OrchestratorGate 的新取值要先做规格取舍），以及“时钟告警”这个证据产物。
+open: absent:native/include/hengyuan/*.hpp#ClockAlarm
+refs: test:native/tests/test_binance_clock_sync.cpp#DriftBeyondToleranceIsNotFresh test:native/tests/test_binance_clock_sync.cpp#StaleSnapshotFails test:native/tests/test_binance_private_rest.cpp#ARefusedOffsetLeavesEverySignedCallFailingClosedWithoutANetworkAttempt test:native/tests/test_binance_private_rest.cpp#SyncClockRefusesAnOffsetBeyondTheRecvWindowAndPublishesNothing code:native/include/hengyuan/binance_private_rest.hpp#sync_clock test:native/tests/test_binance_clock_sync.cpp#AFreshSnapshotIssuesTheTimestampTheRawFunctionComputes code:native/include/hengyuan/binance_clock_sync.hpp#issue_clock_ready_token code:native/include/hengyuan/submit_readiness.hpp#ClockNotReady test:native/tests/test_submit_readiness.cpp#AClockThatCannotSignRefusesAndNeedsNoNewSweepWhenItIsBack test:native/tests/test_submit_final_gate.cpp#InvalidSigningClockRefusesThePreparedOrder
+note: PR #167 之后签名时间戳只能来自时钟就绪令牌（ClockReadyToken，私有构造函数，唯一的签发者是 issue_clock_ready_token，快照从未发布、过期、挂钟漂移或溢出都不签发，build_signed_query 不再接受整数），偏移幅度校验与全链失败关闭沿用 PR #165。编排器的时钟门在 SubmitReadiness::evaluate：签不出时间戳就以 ClockNotReady 拒绝，Gate 2b 在写 Intent 之前查一次，Prepared 落盘之后、发送之前由 claim 再查一次。通过第二次检查后、签名前时钟才过期的，submit_order 仍返回 NetworkError，走既有的不明确路径。仍缺“时钟告警”这个证据产物（拒绝只在审计记录里写 ClockNotReady）；任务 1A.1 的时钟状态机也未实现。
 ```
 
 ```ledger
@@ -1145,9 +1145,9 @@ status: PARTIAL
 result: NOT_RUN
 gate_result: BLOCKED
 baseline: 6cb56bd
-open: absent:native/tests/*.cpp#Downgrade
-refs: test:native/tests/test_binance_klines_rest.cpp#AnUntrustedCertificateIsRejected test:native/tests/test_binance_klines_rest.cpp#TlsHandshakeStageTimeout test:native/tests/test_binance_private_rest.cpp#TrueAfterLoadingAKnownGoodCertFile
-note: 不受信任的证书被拒、握手阶段超时有单测；没有握手降级的测试（所有上下文固定为 TLS 1.2 客户端），帧畸形只在解析器层面计数。
+open: open:native/tests/test_binance_ws_api_user_data_session.cpp#FramesThatAreNotFramesAreCountedAndTheSessionKeepsReading
+refs: test:native/tests/test_binance_klines_rest.cpp#AnUntrustedCertificateIsRejected test:native/tests/test_binance_klines_rest.cpp#TlsHandshakeStageTimeout test:native/tests/test_binance_private_rest.cpp#TrueAfterLoadingAKnownGoodCertFile test:native/tests/test_tls_downgrade.cpp#TheFixtureServesAClientThatAcceptsTls11 test:native/tests/test_tls_downgrade.cpp#TheSignedAccountReadIsRefused test:native/tests/test_tls_downgrade.cpp#TheOrderPostIsRefused test:native/tests/test_tls_downgrade.cpp#TheCancelDeleteIsRefusedAsNotSent test:native/tests/test_tls_downgrade.cpp#EveryProductionTlsContextIsATls12Client test:native/tests/test_binance_ws_api_user_data_session.cpp#AServerThatOffersOnlyTls11EndsTheSessionBeforeTheUpgradeRequest
+note: 不受信任的证书被拒、握手阶段超时有单测。2026-12-26 补上握手降级的测试：本地服务器只提供 TLS 1.1、证书可信且主机名相符，私有 REST 的读时间、账户、下单、撤单、工具原始读取与 exchangeInfo，以及 K 线与深度快照客户端，都在握手阶段因协议版本失败，服务器没有读到任何请求；私有流会话在升级请求之前结束。WebSocket 会话的 TLS 上下文由启动它的程序传入，另有源码扫描钉住 include/ 与 src/ 下每个上下文都是 TLS 1.2 客户端。仍缺：畸形帧只计数、私有流会话继续读取，不关闭通道；没有传输告警日志。
 ```
 
 ```ledger
@@ -1361,8 +1361,8 @@ result: NOT_RUN
 gate_result: BLOCKED
 baseline: 6cb56bd
 open: absent:native/include/hengyuan/order_tracker.hpp#quarantine_count
-refs: test:native/tests/test_durable_control_plane_abi.cpp#ExhaustsAtKMaxInFlightAndThenFailsClosed test:native/tests/test_durable_control_plane_abi.cpp#OnlyExplicitResolutionReturnsCapacity test:native/tests/test_durable_control_plane_abi.cpp#InvalidOnEmptyCoidOrDuplicateOrCapacityExhausted test:native/tests/test_order_tracker.cpp#SustainedAcceptedOrdersDoNotExhaustInFlightRegistry
-note: 复验改判（NOT_TESTABLE_YET → PARTIAL）：容量耗尽后失败关闭、只有显式终态才归还容量、持续接受的订单不会耗尽注册表的单测已存在；容量耗尽与重复客户端订单号仍返回同一种无效句柄，隔离计数不可观测。
+refs: test:native/tests/test_durable_control_plane_abi.cpp#ExhaustsAtKMaxInFlightAndThenFailsClosed test:native/tests/test_durable_control_plane_abi.cpp#OnlyExplicitResolutionReturnsCapacity test:native/tests/test_durable_control_plane_abi.cpp#InvalidOnEmptyCoidOrDuplicateOrCapacityExhausted test:native/tests/test_order_tracker.cpp#SustainedAcceptedOrdersDoNotExhaustInFlightRegistry code:native/include/hengyuan/order_lifecycle.hpp#InFlightRegistrationStatus code:native/include/hengyuan/live_submit_orchestrator.hpp#InFlightCapacityExceeded test:native/tests/test_never_sent_runtime_budget.cpp#DuplicateAndCapacityAreDistinctEvenWhenTheTableIsFull test:native/tests/test_live_submit_orchestrator.cpp#ARefusalBecauseTheRegistryIsFullLeavesAnOrphanNotAnOpenOrder
+note: 复验改判（NOT_TESTABLE_YET → PARTIAL）：容量耗尽后失败关闭、只有显式终态才归还容量、持续接受的订单不会耗尽注册表的单测已存在。容量耗尽与重复客户端订单号已可区分：register_submit_detailed 返回 InFlightRegistrationStatus（CapacityExhausted 与 Duplicate），编排器分别停在 InFlightCapacityExceeded 与 DuplicateInFlight；旧的 register_submit 仍只返回无效句柄。隔离计数不可观测。
 ```
 
 ```ledger
@@ -1407,9 +1407,9 @@ status: PARTIAL
 result: NOT_RUN
 gate_result: BLOCKED
 baseline: 6cb56bd
-open: nofile:tools/*gate*
-refs: code:.github/workflows/ci-native.yml#"native: gate" code:.github/workflows/ci-python.yml#"py_core: gate" code:.github/workflows/ci-recorder.yml#"recorder: gate" code:.github/workflows/ci-spec-verification.yml#"spec: gate" pr:137@e75316caf pr:139@37226fe48 doc:docs/REQUIRED_CHECKS_RUNBOOK.md#gate
-note: 出路已落地并实测：纯文档 PR（#139、#141、#142、#150）都得到四个 gate 与五项 CodeQL，被守护作业为 skipped；探针 #140 证明红色 PR 被平台拒绝合并。未关闭是因为闸门的判定表只有一次性本地自测（304 种输入只有两种通过），没有入库的回归测试。
+open: absent:.github/workflows/*.yml#test_ci_gate_decision_table
+refs: code:.github/workflows/ci-native.yml#"native: gate" code:.github/workflows/ci-python.yml#"py_core: gate" code:.github/workflows/ci-recorder.yml#"recorder: gate" code:.github/workflows/ci-spec-verification.yml#"spec: gate" pr:137@e75316caf pr:139@37226fe48 doc:docs/REQUIRED_CHECKS_RUNBOOK.md#gate test:py_core/tests/test_ci_gate_decision_table.py#test_the_gate_passes_in_exactly_the_two_situations_it_is_meant_to test:py_core/tests/test_ci_gate_decision_table.py#test_the_gate_reports_on_every_pull_request_and_watches_every_job
+note: 出路已落地并实测：纯文档 PR（#139、#141、#142、#150）都得到四个 gate 与五项 CodeQL，被守护作业为 skipped；探针 #140 证明红色 PR 被平台拒绝合并。2026-12-26 闸门的判定表有了入库的回归测试：从四个 workflow 里取出闸门脚本，用 bash 跑遍各作业结果与路径判定的组合，每个闸门恰有两种通过；同时钉住 PR 触发不带路径过滤、闸门总是运行、不在闸门内的作业只有 Owner 决定留在外面的 windows-msvc。未关闭是因为 CI 只在 `py_core/**` 或 `ci-python.yml` 变化时运行这份测试：只改另外三个 workflow 的 PR 不会触发它，须手动运行；要每个 PR 都运行就得改 workflow。
 ```
 
 ```ledger
@@ -1564,7 +1564,7 @@ result: NOT_RUN
 gate_result: BLOCKED
 baseline: 58b60d0
 open: absent:native/include/hengyuan/*.hpp#ExitPending absent:py_core/*/*.py#EXIT_PENDING
-note: 没有退出状态机，也没有撤单路径。
+note: 没有退出状态机；撤单只有操作员启动的 `--cancel-only`，没有退出单超时触发的撤单。
 ```
 
 ```ledger

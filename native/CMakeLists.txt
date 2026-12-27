@@ -1925,6 +1925,23 @@ if(HY_BUILD_TESTS)
         hengyuan_allow_third_party_tsan_fences(test_binance_private_rest_raw)
         gtest_discover_tests(test_binance_private_rest_raw)
 
+        # FI-024: every REST client against a local server that offers only TLS 1.1 -- the handshake is refused because of the version and no
+        # request is sent -- plus a scan that every TLS context under include/ and src/ is a TLS 1.2 client context (the WebSocket sessions are
+        # handed theirs by the program that starts them). The private stream's own case is in test_binance_ws_api_user_data_session.cpp.
+        add_executable(test_tls_downgrade tests/test_tls_downgrade.cpp)
+        target_link_libraries(test_tls_downgrade PRIVATE
+            hengyuan_dataplane Boost::system OpenSSL::SSL OpenSSL::Crypto ${HY_OPENSSL_WIN32_LIBS}
+            Threads::Threads GTest::gtest_main)
+        target_include_directories(test_tls_downgrade SYSTEM PRIVATE
+            ${Boost_INCLUDE_DIRS} ${OPENSSL_INCLUDE_DIR})
+        target_include_directories(test_tls_downgrade PRIVATE tests)
+        target_compile_definitions(test_tls_downgrade PRIVATE
+            HY_TEST_FIXTURE_DIR="${HY_TEST_FIXTURE_DIR}"
+            HY_NATIVE_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+        hengyuan_set_warnings(test_tls_downgrade)
+        hengyuan_allow_third_party_tsan_fences(test_tls_downgrade)
+        gtest_discover_tests(test_tls_downgrade)
+
         # Private-stream migration M5a-2a: the real account port over BinancePrivateRestClient::fetch_account() (the error -> NotSent/Failed mapping,
         # the exception shield, the startup read of the account uid) against a scripted client and, for the pairing itself, loopback TLS.
         add_executable(test_rest_account_fetcher tests/test_rest_account_fetcher.cpp)
