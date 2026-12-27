@@ -107,6 +107,7 @@
 #include <hengyuan/public_feed_policy.hpp>
 #include <hengyuan/rest_account_fetcher.hpp>
 #include <hengyuan/spot_cancel_control.hpp>
+#include <hengyuan/store_control_log.hpp>
 #include <hengyuan/strategy_spec_evaluator.hpp>
 #include <hengyuan/strategy_spec_toml_parser.hpp>
 #include <hengyuan/verified_dry_run_evidence.hpp>
@@ -236,7 +237,9 @@ SubmitResponse mock_submit_must_never_be_called(const char*, std::uint32_t, Orde
     return SubmitResponse{SubmitOutcome::NetworkError, 0, -1};
 }
 
-// --- DemoControlPlaneSink -- append_snapshot() is the only real override this class needs:
+// --- DemoControlPlaneSink -- acknowledges a snapshot and writes nothing. For the modes that keep no control-plane log: the preflight
+// and the reset drill (scratch stores), and --owner-reset (sends no order). --scope-run and --cancel-only journal to the store's own
+// log instead (store_control_log.hpp). append_snapshot() is the only real override this class needs:
 // SymbolRegistry::refresh_from_exchange_info() journals its snapshot there, and a fresh cold-start
 // process reaches no other append. An anonymous-namespace, src/-local type on purpose (this file
 // must not reach into another translation unit's internals).
@@ -1136,6 +1139,20 @@ int main(int argc, char* argv[]) {
             return 1;
         }
     }
+    // The store's control-plane log, for the modes that send orders or cancels. Opened before a credential is read, so a log that cannot
+    // be trusted stops the run before anything is sent. Declared after `store`: it signs with the store's keys.
+    StoreControlLog control_log;
+    if (scope_run || cancel_only) {
+        const std::string control_log_path = store_control_log_path(persistent_options->store.log);
+        control_log = open_store_control_log(persistent_options->store.log, *store.keys, persistent_options->store.audit_key_id);
+        if (!control_log.sink) {
+            std::fprintf(stderr, "FATAL: control-plane log %s: %s; refusing to start.\n", control_log_path.c_str(),
+                         control_log_open_status_text(control_log.status));
+            return 1;
+        }
+        std::printf("Control-plane log: %s (symbol snapshots=%" PRIu64 " torn_tail_bytes=%" PRIu64 ")\n", control_log_path.c_str(),
+                    control_log.sink->recovered_snapshot_count(), control_log.sink->recovered_torn_tail_bytes());
+    }
 
     const bool needs_reset_key = production_reset || (scope_run && environment == StoreEnvironment::Production);
     auto enrolled_reset = needs_reset_key ? ProductionResetKey::load(persistent_options->store.log, *store.sink) : nullptr;
@@ -1243,7 +1260,8 @@ int main(int argc, char* argv[]) {
             return 1;
         }
     }
-    DemoControlPlaneSink cp_sink;
+    DemoControlPlaneSink unrecorded_control_plane;
+    DurableControlPlaneSink& cp_sink = control_log.sink ? static_cast<DurableControlPlaneSink&>(*control_log.sink) : unrecorded_control_plane;
     ParsedExchangeInfo parsed{};
 
     try {

@@ -1050,6 +1050,15 @@ if(HY_BUILD_TESTS)
     hengyuan_set_warnings(test_operator_resolution_tool)
     gtest_discover_tests(test_operator_resolution_tool)
 
+    # The control-plane log --scope-run and --cancel-only open beside the audit log (store_control_log.hpp), read back through the operator
+    # tool. One case reads the harness source, so the native/ directory is a compile definition.
+    add_executable(test_store_control_log tests/test_store_control_log.cpp)
+    target_link_libraries(test_store_control_log PRIVATE hengyuan_dataplane GTest::gtest_main)
+    target_compile_definitions(test_store_control_log PRIVATE
+        HY_NATIVE_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+    hengyuan_set_warnings(test_store_control_log)
+    gtest_discover_tests(test_store_control_log)
+
     # Phase 5 (docs/SPEC_INVARIANTS.md): export-worker best-effort telemetry
     # consumer for ExportOutboxRing (L2, real file I/O for LastRemoteAckedTip
     # persistence; ExternalAnchorClient stays mock-only via FakeExternalAnchorClient,
@@ -1765,6 +1774,15 @@ if(HY_BUILD_TESTS)
                 "-DRESOLVER=$<TARGET_FILE:hy_operator_resolve>"
                 "-DSCRATCH_ROOT=${CMAKE_CURRENT_BINARY_DIR}"
                 -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_r6_prepared_drill.cmake")
+
+        # The harness binary refuses a store whose control-plane log is missing or damaged. Stops before credentials: no network.
+        add_test(NAME StoreControlLogHarness
+            COMMAND ${CMAKE_COMMAND}
+                "-DHARNESS=$<TARGET_FILE:live_submit_preflight_harness>"
+                "-DDRILL=$<TARGET_FILE:hy_r6_prepare_drill>"
+                "-DSPEC=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/strategy_spec/sma_crossover_btc_1h.spec.toml"
+                "-DSCRATCH_ROOT=${CMAKE_CURRENT_BINARY_DIR}"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_store_control_log_harness.cmake")
 
         # --cancel-prepared needs a working order, which only a test can write: this one runs the real binary over such a store.
         add_executable(test_r6_cancel_prepared tests/test_r6_cancel_prepared.cpp)
