@@ -19,6 +19,8 @@
 
 任何其他组合（`changes` 失败或取消、该跑的被跳过、该跳过的却跑了）都使 gate 失败：失败即关闭。路径正则各写在 workflow 的 `changes` job 里，与 `push.paths` 要保持一致。
 
+这张判定表由 `py_core/tests/test_ci_gate_decision_table.py` 回归：它从四个 workflow 取出闸门脚本，用 bash 跑遍所有组合。CI 只在 `py_core/**` 或 `ci-python.yml` 变化时运行它；改了另外三个 workflow 的闸门，要手动运行一次（在 `py_core` 下执行 `python -m pytest tests/test_ci_gate_decision_table.py -q`）。
+
 ## 2. 规则集设置（一个 ruleset，名 `master-gate`，目标 = 默认分支）
 
 | 规则 | 设置 |

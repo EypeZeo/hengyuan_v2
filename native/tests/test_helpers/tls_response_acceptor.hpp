@@ -9,6 +9,10 @@
 // Every request served is recorded (target path + X-MBX-APIKEY header, if present) so a test
 // can assert on what the client under test actually sent, not just what it received back.
 //
+// Protocol::Tls11Only (FI-024) makes the same server offer nothing newer than TLS 1.1: a client that accepts the downgrade
+// gets the ordinary answer and leaves a request behind, a client that refuses it leaves a failed handshake. Every handshake
+// outcome is recorded, so a test can tell "refused because of the version" from any other failure.
+//
 // Runs its accept loop on a dedicated background thread with its own io_context (same pattern
 // blackhole_acceptor.hpp uses), so the test's main thread can call the (synchronous-signature)
 // client code under test without deadlocking against the fixture. Test-only: no invariants of
@@ -21,10 +25,13 @@
 #include <boost/beast.hpp>
 #include <boost/beast/ssl.hpp>
 
+#include <openssl/ssl.h>
+
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace hy::test_helpers {
@@ -37,12 +44,17 @@ using tcp = net::ip::tcp;
 
 class TlsResponseAcceptor {
 public:
+    enum class Protocol { Tls12, Tls11Only };
+
     TlsResponseAcceptor(const std::string& cert_pem_path, const std::string& key_pem_path,
-                         int status_code, std::string body)
+                         int status_code, std::string body, Protocol protocol = Protocol::Tls12)
         : acceptor_(ioc_, tcp::endpoint(net::ip::make_address("127.0.0.1"), 0)),
-          ssl_ctx_(ssl::context::tlsv12_server),
+          ssl_ctx_(protocol == Protocol::Tls11Only ? ssl::context::tlsv11_server : ssl::context::tlsv12_server),
           status_code_(status_code),
           body_(std::move(body)) {
+        // OpenSSL 3 disables everything below TLS 1.2 above security level 0. Without this the fixture itself would refuse the
+        // handshake, and a client that accepts a downgrade would look like one that does not.
+        if (protocol == Protocol::Tls11Only) SSL_CTX_set_security_level(ssl_ctx_.native_handle(), 0);
         ssl_ctx_.use_certificate_chain_file(cert_pem_path);
         ssl_ctx_.use_private_key_file(key_pem_path, ssl::context::pem);
         accept_loop();
@@ -73,6 +85,12 @@ public:
         return requests_;
     }
 
+    // One entry per connection whose handshake ended, in order: the error it ended with (none = it completed).
+    std::vector<boost::system::error_code> handshakes() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return handshakes_;
+    }
+
 private:
     void accept_loop() {
         auto stream = std::make_shared<ssl::stream<tcp::socket>>(ioc_, ssl_ctx_);
@@ -82,6 +100,10 @@ private:
                 stream->async_handshake(
                     ssl::stream_base::server,
                     [this, stream](boost::system::error_code handshake_ec) {
+                        {
+                            std::lock_guard<std::mutex> lk(mu_);
+                            handshakes_.push_back(handshake_ec);
+                        }
                         if (!handshake_ec) serve_one(stream);
                     });
             }
@@ -128,6 +150,7 @@ private:
     std::thread thread_;
     mutable std::mutex mu_;
     std::vector<RequestRecord> requests_;
+    std::vector<boost::system::error_code> handshakes_;
 };
 
 }  // namespace hy::test_helpers
