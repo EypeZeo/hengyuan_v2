@@ -1378,7 +1378,7 @@ gate_result: BLOCKED
 baseline: 9ed492c
 open: absent:native/include/hengyuan/symbol_registry.hpp#recovered_symbol_name
 refs: test:native/tests/test_symbol_registry.cpp#ReorderedSymbolsAreRefused test:native/tests/test_symbol_registry.cpp#RemovedSymbolInTheMiddleIsRefused test:native/tests/test_symbol_registry.cpp#RemovedTrailingSymbolIsRefusedSoItsIdCannotBeReused test:native/tests/test_symbol_registry.cpp#AppendedSymbolIsPublishedAndPublishedIdsKeepTheirNames test:native/tests/test_symbol_registry.cpp#DuplicateNameIsRefused code:native/include/hengyuan/symbol_registry.hpp#identity_refusal
-note: 同一个注册表对象内，刷新在持久写入与发布之前按名字核对已发布的 symbol_id：改名、重排、前插、删除与重名一律整批拒绝，原快照保留，拒因经 SymbolRefreshRefusal 返回；只允许在尾部追加新标的。仍缺：映射不跨进程持久——新进程的首次刷新接受任意顺序，不与控制面日志里的旧快照核对。
+note: 同一个注册表对象内，刷新在持久写入与发布之前按名字核对已发布的 symbol_id：改名、重排、前插、删除与重名一律整批拒绝，原快照保留，拒因经 SymbolRefreshRefusal 返回；只允许在尾部追加新标的。仍缺：映射不跨进程核对——新进程的首次刷新接受任意顺序，不与控制面日志里的旧快照核对（`--scope-run` 与 `--cancel-only` 的快照已写进该日志，没有代码读它来核对）。
 ```
 
 ```ledger

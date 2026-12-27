@@ -75,7 +75,7 @@
 
 `live_submit_preflight_harness --enroll-scope-owner <TESTNET|PRODUCTION> <log> <audit-key-id> <kek-file> <wrapped-key-file> <owner-key-id> <public-key.der>` 为已绑定的存储登记范围公钥。生产模式另外要求已登记的重置公钥。Owner 用 `hy_scope first-order-draft <log> <audit-key-id> <kek> <wrapped-keys> <declaration>` 从生产存储生成首单声明，签名以 DER 格式存为 `<log>.first-order.sig`。执行进程先核验声明及登记身份，再读取生产凭据。
 
-`live_submit_preflight_harness --scope-run <TESTNET|PRODUCTION> <log> <audit-key-id> <kek-file> <wrapped-key-file> <credentials-file> <control-dir> <spec> <policy-file> [duration-seconds]` 独占运行 BTCUSDT 执行进程。政策文件按顺序填写六个整数，分别是政策版本、最长有效期毫秒数、单笔名义额、累计名义额、最大敞口和允许的价格偏离基点。金额用八位小数的计价资产整数单位。Testnet 使用 `HENGYUAN_R6_TESTNET_TRADE_API_KEY` 和 `HENGYUAN_R6_TESTNET_TRADE_API_SECRET`。生产使用独立登记与凭据，并在同一进程内处理签名重置。
+`live_submit_preflight_harness --scope-run <TESTNET|PRODUCTION> <log> <audit-key-id> <kek-file> <wrapped-key-file> <credentials-file> <control-dir> <spec> <policy-file> [duration-seconds]` 独占运行 BTCUSDT 执行进程。启动要求审计日志同目录有该存储的控制面日志 `control.log`，缺失或不能恢复时拒绝启动，不会新建。政策文件按顺序填写六个整数，分别是政策版本、最长有效期毫秒数、单笔名义额、累计名义额、最大敞口和允许的价格偏离基点。金额用八位小数的计价资产整数单位。Testnet 使用 `HENGYUAN_R6_TESTNET_TRADE_API_KEY` 和 `HENGYUAN_R6_TESTNET_TRADE_API_SECRET`。生产使用独立登记与凭据，并在同一进程内处理签名重置。
 
 进程在操作系统限制访问的控制目录下为每次运行创建子目录，生成与本次身份绑定的签署草稿。Owner 在可信设备上核对字段后签署。执行主机使用 `hy_scope install <active-control-dir> <grant> <signature.der>`、`hy_scope revoke <active-control-dir> <serial>` 和 `hy_scope submit <active-control-dir> <BUY|SELL> <price-ticks> <quantity-ticks>`。启动参数名义额是机器上限，签署范围可进一步收紧。每个本机请求在处理前迁移为独立的 `.claimed` 文件。命令读取对应的结果文件。结果不明时应查看原请求结果和订单日志。
 
