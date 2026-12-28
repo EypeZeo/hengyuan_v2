@@ -54,7 +54,7 @@ The same log keeps the exchange's HTTP 429 and 418 answers across restarts. Afte
 
 - The exchange named an end: the process waits for it on the exchange's clock and then continues. `--cancel-only` refuses to start when the rest of the wait is longer than its run time, and prints how many seconds it needs.
 - The exchange's time was not known when the answer came: the record holds a duration of at least 420 seconds, and every start waits all of it again. Let one process wait; restarting it begins the wait anew.
-- The exchange named no end (HTTP 418 without a usable `Retry-After`): both modes refuse to start with `FATAL: refusing to start.` No tool clears such a freeze yet. Do not edit or delete `control.log` to get around it.
+- The exchange named no end (HTTP 418 without a usable `Retry-After`): both modes refuse to start with `FATAL: refusing to start.` Only the Owner can end such a freeze, see "Clear a permanent 418 freeze" below. Do not edit or delete `control.log` to get around it.
 
 While a freeze lasts `--cancel-only` cannot cancel anything: cancel open orders on the exchange itself, on its website or in its app. The other harness modes and `hy_operator_resolve` do not read the freeze. Do not run them for this account or from this address before the time that was printed.
 
@@ -63,6 +63,37 @@ If the log could not take the record, the process prints `ALERT: the control-pla
 For Spot Testnet use `TESTNET` in both commands and its independent account, log and key. The credentials file uses `HENGYUAN_BINANCE_LIVE_API_KEY` and `HENGYUAN_BINANCE_LIVE_SECRET` in Production, or `HENGYUAN_BINANCE_TESTNET_API_KEY` and `HENGYUAN_BINANCE_TESTNET_SECRET` in Testnet. For a working order the process prints the payload and corresponding signature paths. Sign that payload using the registered hardware key and write the signature to the printed path. The process installs the grant in memory and handles one claimed cancellation before exiting. To recover after an interruption, start the same cancellation command against the same log. Existing pending attempts are reconciled without a signature. New attempts require a signature for the current activation.
 
 A pending cancel that stays without a final answer for 5 sent queries and 5 seconds (or 15 seconds) is reported as `CANCEL_UNKNOWN`. When the process also has a signed grant for this activation, and there is no new working order to cancel, it records the attempt and sends the same DELETE again (same order ID and cancel ID), at most once per run, and only if the exchange still shows the order working. Without a signature it only reports the order. A rejected or unanswered resend leaves the cancel pending; run the command again to reconcile it, or cancel the order in Binance. A log that holds a resend cannot be opened by builds older than the resend support. The resend has not been exercised on Testnet.
+
+### Clear a permanent 418 freeze
+
+`hy_freeze_clear` records in `control.log` that a freeze without an end is over. It is an offline tool: it needs no credentials and sends nothing. **It does not lift a ban and cannot tell whether there still is one.** If the ban is not over, the next process is answered 418 again and freezes again, and requests during a ban can make it longer.
+
+First confirm with the exchange that the ban of this address is over: the text you sign says that you did. Do not find out by sending requests from that address. Waiting is not a confirmation. The exchange documents bans of 2 minutes to 3 days, so send nothing at all from that address for at least three days if you cannot get an answer sooner, and still ask before you sign. Stop every process that uses the store; the tool refuses to run beside one.
+
+Once per store, enroll the P-256 public key (DER SubjectPublicKeyInfo) that may do this. It has its own registration, `<log>.owner-freeze.pub`; the keys enrolled for cancel, reset and scope do not count, and an existing registration is never replaced.
+
+```powershell
+$clear = '.\native\build-msvc\Release\hy_freeze_clear.exe'
+& $clear enroll PRODUCTION $log $auditKeyId $kekFile $wrappedKeyFile $ownerKeyId $freezePublicDer
+```
+
+Then, for each freeze:
+
+1. `& $clear request PRODUCTION $log $auditKeyId $kekFile $wrappedKeyFile freeze.request` writes a new text file and prints it. It names the environment, account, store, freeze number, when and why it was frozen, a named end that the same freeze also has (the clear ends that wait too), and the last record of the log. The freeze is still in force.
+2. Read the file. Sign it only if it describes the freeze you mean and the ban is over: the text says that you state this. Sign the exact file, without opening it in an editor that changes line ends:
+
+   ```powershell
+   yubico-piv-tool -a verify-pin --sign -s 9c -A ECCP256 -H SHA256 -i freeze.request -o freeze.sig
+   ```
+
+3. `& $clear clear PRODUCTION $log $auditKeyId $kekFile $wrappedKeyFile freeze.request freeze.sig` checks the signature and the store and appends one record. `Cleared: freeze N` (exit code 0) means that it is on disk. Start `--cancel-only` or `--scope-run` again.
+4. Keep both files. The log records which key number cleared the freeze and when, not the signature.
+
+A signature is good for one clear of this freeze in this store. The tool refuses, with exit code 1 and without writing a clear, when the signature does not fit, when anything was written to `control.log` after the request, when the request is older than an hour or later than this machine's clock, and when the request belongs to another store or another freeze. Make a new request then. It also refuses a freeze that has an end, which nobody can shorten, a log with more than one uncleared freeze, and a freeze record it does not understand. No build writes the last two and no tool ends them: keep the store stopped and cancel open orders on the exchange.
+
+Exit code 3 (`NOT CONFIRMED`) means that the disk did not confirm the record. Find out why the log cannot be written, then run `request` again: `the store has no freeze to clear` means that the clear is there.
+
+The hour is counted on this machine's clock, because an offline tool has no exchange time. What keeps an old signature from working is the last record of the log. This has been tested with throwaway keys over local stores and a local TLS server, never after a real ban.
 
 ### Register a production reset key
 

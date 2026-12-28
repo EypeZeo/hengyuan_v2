@@ -2,7 +2,8 @@
 // mirrors test_durable_audit_sink.cpp's "destroy + reconstruct over the same
 // path simulates a restart" idiom. Exercises append/fsync/tip-anchor/recovery
 // mechanics AND the two safety-critical recovery fold rules added after the
-// external review (Freeze->Clear->restart, cross-generation WaitSatisfied).
+// external review (Freeze->Clear->restart, cross-generation WaitSatisfied), and
+// which FreezeClear the sink takes, on append and on recovery.
 #include "durable_log_store_test_hooks.hpp"
 
 #include <gtest/gtest.h>
@@ -52,6 +53,36 @@ const char* recovery_status_name(RecoveryScanStatus s) {
 std::string describe_sink(const ControlPlaneLogSink& sink) {
     return std::string(" [is_open=") + (sink.is_open() ? "1" : "0") + " fenced=" + (sink.fenced() ? "1" : "0") +
            " recovery_status=" + recovery_status_name(sink.recovery_status()) + "]";
+}
+
+void sign_clear(FreezeClearPayload& clear, KeyRing& keys, std::uint32_t key_id) {
+    const auto pin = keys.pin_key(key_id);
+    ASSERT_TRUE(pin.handle);
+    std::memcpy(clear.mac, freeze_clear_mac(clear, pin.handle->key_bytes()).bytes.data(), sizeof(clear.mac));
+}
+
+// The clear freeze_clear_rules.hpp accepts for the freeze and the last record of `sink` as they are now -- or would, if the freeze were a permanent one.
+FreezeClearPayload clear_for(const ControlPlaneLogSink& sink, KeyRing& keys, std::uint32_t key_id = 1) {
+    FreezeClearPayload clear{};
+    const ActiveFreeze& freeze = sink.active_freeze();
+    clear.freeze_epoch = freeze.folded.freeze_epoch;
+    clear.clear_kind = FreezeClearKind::OperatorAuthorized;
+    clear.bound_conservative_wait_ms = freeze.folded.conservative_wait_ms;
+    clear.bound_wait_generation = freeze.folded.wait_generation;
+    clear.store_uuid_lo = 0x51;
+    clear.store_uuid_hi = 0x52;
+    const auto tip = sink.tip();
+    if (tip) {
+        clear.bound_tip_seq = tip->sequence;
+        std::memcpy(clear.bound_tip_mac, tip->mac.data(), tip->mac.size());
+    }
+    clear.wall_utc_ms = 1'798'365'605'000;
+    clear.expires_utc_ms = clear.wall_utc_ms + 1;
+    clear.nonce = 0x53;
+    clear.kek_key_id = key_id;
+    std::memcpy(clear.operator_id, "owner-key-7", 11);
+    sign_clear(clear, keys, key_id);
+    return clear;
 }
 
 }  // namespace
@@ -120,6 +151,7 @@ TEST_F(ControlPlaneLogSinkTest, AppendEachSupportedMethodAcksWithIncrementingSeq
 
     RateLimitFreezePayload freeze{};
     freeze.freeze_epoch = 1;
+    freeze.source = kFreezeSourcePermanent;  // the only kind a clear can end
     auto r0 = sink.append_rate_freeze(freeze, FrameTimeKind::ServerCorrectedUtc);
     ASSERT_TRUE(r0.acked());
     EXPECT_EQ(r0.sequence, 0u);
@@ -151,9 +183,7 @@ TEST_F(ControlPlaneLogSinkTest, AppendEachSupportedMethodAcksWithIncrementingSeq
     ASSERT_TRUE(r5.acked());
     EXPECT_EQ(r5.sequence, 5u);
 
-    FreezeClearPayload clear{};
-    clear.freeze_epoch = 1;
-    auto r6 = sink.append_freeze_clear(clear, FrameTimeKind::ServerCorrectedUtc);
+    auto r6 = sink.append_freeze_clear(clear_for(sink, *key_ring_), FrameTimeKind::UnknownBootstrap);
     ASSERT_TRUE(r6.acked());
     EXPECT_EQ(r6.sequence, 6u);
 
@@ -262,12 +292,9 @@ TEST_F(ControlPlaneLogSinkTest, FreezeThenClearThenRestartReportsNoActiveFreeze)
         ControlPlaneLogSink sink(base_path_, *key_ring_, 1);
         RateLimitFreezePayload freeze{};
         freeze.freeze_epoch = 42;
+        freeze.source = kFreezeSourcePermanent;
         ASSERT_TRUE(sink.append_rate_freeze(freeze, FrameTimeKind::ServerCorrectedUtc).acked());
-
-        FreezeClearPayload clear{};
-        clear.freeze_epoch = 42;
-        clear.clear_kind = FreezeClearKind::OperatorAuthorized;
-        ASSERT_TRUE(sink.append_freeze_clear(clear, FrameTimeKind::ServerCorrectedUtc).acked());
+        ASSERT_TRUE(sink.append_freeze_clear(clear_for(sink, *key_ring_), FrameTimeKind::UnknownBootstrap).acked());
     }
     {
         ControlPlaneLogSink sink(base_path_, *key_ring_, 1);
@@ -369,6 +396,8 @@ protected:
         bool permanent{false};
         std::uint8_t uncleared{0};
         bool wait_satisfied{false};
+        bool has_clear{false};
+        std::uint64_t refused_clears{0};
     };
 
     static RateLimitFreezePayload freeze(std::uint32_t epoch, std::uint8_t source, std::int64_t deadline_ms, std::int64_t wait_ms, std::uint32_t generation) {
@@ -385,12 +414,36 @@ protected:
         ControlPlaneLogSink sink(base_path_, *key_ring_, 1);
         ASSERT_TRUE(sink.append_rate_freeze(p, FrameTimeKind::ServerCorrectedUtc).acked()) << describe_sink(sink);
     }
-    void clear(std::uint32_t epoch) {
+    void clear() {
         ControlPlaneLogSink sink(base_path_, *key_ring_, 1);
-        FreezeClearPayload c{};
-        c.freeze_epoch = epoch;
-        c.clear_kind = FreezeClearKind::OperatorAuthorized;
-        ASSERT_TRUE(sink.append_freeze_clear(c, FrameTimeKind::ServerCorrectedUtc).acked()) << describe_sink(sink);
+        ASSERT_TRUE(sink.append_freeze_clear(clear_for(sink, *key_ring_), FrameTimeKind::UnknownBootstrap).acked()) << describe_sink(sink);
+    }
+    FreezeClearPayload clear_for_the_log() {
+        ControlPlaneLogSink sink(base_path_, *key_ring_, 1);
+        return clear_for(sink, *key_ring_);
+    }
+
+    std::string log_bytes() const {
+        std::ifstream in(base_path_, std::ios::binary);
+        return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+    }
+
+    // Behind the sink's back: an authentic, correctly chained frame, signed with the log's key. Its tip anchor is not written, which recovery accepts for the
+    // one frame a crash can leave without it. `cut` leaves that many bytes of the frame out.
+    void put_clear_into_the_file(const FreezeClearPayload& clear, std::size_t cut = 0) {
+        ControlLogTip tip{};
+        {
+            ControlPlaneLogSink sink(base_path_, *key_ring_, 1);
+            ASSERT_TRUE(sink.tip()) << describe_sink(sink);
+            tip = *sink.tip();
+        }
+        const auto pin = key_ring_->pin_key(1);
+        ASSERT_TRUE(pin.handle);
+        std::array<std::byte, kFreezeClearFrameSize> frame{};
+        ASSERT_EQ(encode_freeze_clear_frame(frame, 1, tip.sequence + 1, FrameTimeKind::UnknownBootstrap, 0, clear, tip.mac, pin.handle->key_bytes()), frame.size());
+        std::ofstream out(base_path_, std::ios::binary | std::ios::app);
+        out.write(reinterpret_cast<const char*>(frame.data()), static_cast<std::streamsize>(frame.size() - cut));
+        ASSERT_TRUE(out.good());
     }
 
     Recovered recover() {
@@ -406,9 +459,11 @@ protected:
         FreezeClearPayload last_clear{};
         FreezeWaitSatisfiedPayload satisfied{};
         FreezeWaitArmPayload arm{};
-        bool has_weights = false, has_usage = false, has_bridge = false, has_watermark = false, has_clear = false, has_arm = false;
+        bool has_weights = false, has_usage = false, has_bridge = false, has_watermark = false, has_arm = false;
         (void)sink.recover_control_plane(r.freeze, r.has_freeze, r.permanent, r.uncleared, weights, has_weights, usage, has_usage, bridge, has_bridge,
-                                         next_epoch, has_watermark, attempts, attempt_count, last_clear, has_clear, satisfied, r.wait_satisfied, arm, has_arm);
+                                         next_epoch, has_watermark, attempts, attempt_count, last_clear, r.has_clear, satisfied, r.wait_satisfied, arm, has_arm);
+        r.refused_clears = sink.recovered_refused_clears();
+        EXPECT_EQ(sink.active_freeze().active, r.has_freeze) << "what the next append is judged by is what the restart reports";
         return r;
     }
 };
@@ -448,7 +503,7 @@ TEST_F(ControlPlaneFreezeFoldTest, AValueOutsideTheContractIsNotHiddenByALaterFr
 
 TEST_F(ControlPlaneFreezeFoldTest, AClearedEpisodeLeavesNothingToTheNextOne) {
     append(freeze(1, 2, 5'000'000, 900'000, 4));
-    clear(1);
+    clear();
     EXPECT_FALSE(recover().has_freeze);
     EXPECT_EQ(recover().uncleared, 0);
     append(freeze(2, 0, 4'000'000, 0, 0));
@@ -476,11 +531,182 @@ TEST_F(ControlPlaneFreezeFoldTest, ASecondUnclearedEpochHidesNothingAndNoClearEn
     EXPECT_EQ(r.freeze.deadline_utc_ms, 5'000'000);
     EXPECT_FALSE(r.wait_satisfied) << "evidence for one epoch says nothing about the two";
     for (const std::uint32_t epoch : {2u, 1u}) {
-        clear(epoch);
+        FreezeClearPayload clear = clear_for_the_log();
+        clear.freeze_epoch = epoch;
+        sign_clear(clear, *key_ring_, 1);
+        {
+            ControlPlaneLogSink sink(base_path_, *key_ring_, 1);
+            EXPECT_FALSE(sink.append_freeze_clear(clear, FrameTimeKind::UnknownBootstrap).acked()) << epoch;
+        }
+        put_clear_into_the_file(clear);
         r = recover();
         EXPECT_TRUE(r.has_freeze) << epoch;
         EXPECT_TRUE(r.permanent) << epoch;
+        EXPECT_EQ(r.uncleared, 2) << epoch;
+        EXPECT_FALSE(r.has_clear) << epoch;
+        append(freeze(2, 0, 5'000'000, 420'000, 1));  // re-anchors the log: only one frame may be without an anchor
     }
+}
+
+// --- which FreezeClear the sink takes (freeze_clear_rules.hpp) ----------------------------------------------------------------------------------
+
+struct IllegalClear {
+    const char* what;
+    FreezeClearCheck expected;
+    void (*change)(FreezeClearPayload&);
+    bool sign_again{true};
+};
+
+// Each one is the legal clear with one thing wrong, signed again so that nothing else is wrong with it.
+constexpr IllegalClear kIllegalClears[] = {
+    {"a probe answer", FreezeClearCheck::KindRefused, [](FreezeClearPayload& c) { c.clear_kind = FreezeClearKind::ProbeVerified; }},
+    {"a completed wait", FreezeClearCheck::KindRefused, [](FreezeClearPayload& c) { c.clear_kind = FreezeClearKind::ConservativeWaitCompleted; }},
+    {"the epoch before", FreezeClearCheck::OtherEpoch, [](FreezeClearPayload& c) { --c.freeze_epoch; }},
+    {"the epoch after", FreezeClearCheck::OtherEpoch, [](FreezeClearPayload& c) { ++c.freeze_epoch; }},
+    {"no epoch", FreezeClearCheck::OtherEpoch, [](FreezeClearPayload& c) { c.freeze_epoch = 0; }},
+    {"another wait", FreezeClearCheck::OtherWait, [](FreezeClearPayload& c) { ++c.bound_conservative_wait_ms; }},
+    {"another wait generation", FreezeClearCheck::OtherWait, [](FreezeClearPayload& c) { ++c.bound_wait_generation; }},
+    {"a log generation", FreezeClearCheck::OtherGeneration, [](FreezeClearPayload& c) { c.bound_generation = 1; }},
+    {"an earlier place in the log", FreezeClearCheck::OtherTip, [](FreezeClearPayload& c) { --c.bound_tip_seq; }},
+    {"another log's record", FreezeClearCheck::OtherTip, [](FreezeClearPayload& c) { c.bound_tip_mac[31] = static_cast<std::uint8_t>(c.bound_tip_mac[31] + 1u); }},
+    {"no store", FreezeClearCheck::Incomplete, [](FreezeClearPayload& c) { c.store_uuid_lo = c.store_uuid_hi = 0; }},
+    {"no nonce", FreezeClearCheck::Incomplete, [](FreezeClearPayload& c) { c.nonce = 0; }},
+    {"no operator", FreezeClearCheck::Incomplete, [](FreezeClearPayload& c) { c.operator_id[0] = '\0'; }},
+    {"no time", FreezeClearCheck::Incomplete, [](FreezeClearPayload& c) { c.wall_utc_ms = 0; }},
+    {"written when it had expired", FreezeClearCheck::Incomplete, [](FreezeClearPayload& c) { c.expires_utc_ms = c.wall_utc_ms; }},
+    {"another key id", FreezeClearCheck::BadMac, [](FreezeClearPayload& c) { c.kek_key_id = 2; }},
+    {"no MAC", FreezeClearCheck::BadMac, [](FreezeClearPayload& c) { std::memset(c.mac, 0, sizeof(c.mac)); }, false},
+    {"a field changed after signing", FreezeClearCheck::BadMac, [](FreezeClearPayload& c) { ++c.nonce; }, false},
+};
+
+TEST_F(ControlPlaneFreezeFoldTest, AnIllegalClearIsNotWritten) {
+    append(freeze(8, 2, 5'000'000, 900'000, 4));
+    ControlPlaneLogSink sink(base_path_, *key_ring_, 1);
+    const std::string before = log_bytes();
+    const auto pin = key_ring_->pin_key(1);
+    ASSERT_TRUE(pin.handle);
+    for (const IllegalClear& illegal : kIllegalClears) {
+        SCOPED_TRACE(illegal.what);
+        FreezeClearPayload clear = clear_for(sink, *key_ring_);
+        illegal.change(clear);
+        if (illegal.sign_again) sign_clear(clear, *key_ring_, 1);
+        EXPECT_EQ(check_freeze_clear(sink.active_freeze(), clear, *sink.tip(), 1, pin.handle->key_bytes()), illegal.expected);
+        EXPECT_FALSE(sink.append_freeze_clear(clear, FrameTimeKind::UnknownBootstrap).acked());
+        EXPECT_FALSE(sink.fenced()) << "nothing was written, so nothing is in doubt";
+        EXPECT_TRUE(sink.active_freeze().active);
+    }
+    EXPECT_EQ(log_bytes(), before);
+    EXPECT_TRUE(sink.append_freeze_clear(clear_for(sink, *key_ring_), FrameTimeKind::UnknownBootstrap).acked()) << "the control: without a fault it is taken";
+    EXPECT_FALSE(sink.active_freeze().active);
+}
+
+TEST_F(ControlPlaneFreezeFoldTest, AnIllegalClearInTheLogLeavesTheFreezeInForce) {
+    for (const IllegalClear& illegal : kIllegalClears) {
+        SCOPED_TRACE(illegal.what);
+        use_fresh_base_path();
+        append(freeze(8, 2, 5'000'000, 900'000, 4));
+        FreezeClearPayload clear = clear_for_the_log();
+        illegal.change(clear);
+        if (illegal.sign_again) sign_clear(clear, *key_ring_, 1);
+        put_clear_into_the_file(clear);
+
+        const Recovered r = recover();
+        EXPECT_TRUE(r.has_freeze);
+        EXPECT_TRUE(r.permanent);
+        EXPECT_EQ(r.uncleared, 1);
+        EXPECT_FALSE(r.has_clear) << "an illegal clear is not reported as one";
+        EXPECT_EQ(r.refused_clears, 1u);
+        // It does not get in the way of the log either: a legal clear, made for the log as it now is, ends the freeze.
+        ASSERT_NO_FATAL_FAILURE(this->clear());
+        EXPECT_FALSE(recover().has_freeze);
+    }
+}
+
+TEST_F(ControlPlaneFreezeFoldTest, OnlyAPermanentFreezeCanBeCleared) {
+    struct Case {
+        const char* what;
+        RateLimitFreezePayload frozen;
+        FreezeClearCheck expected;
+    };
+    const Case cases[] = {
+        {"a timed 429", freeze(1, kFreezeSourceTimed429, 5'000'000, 420'000, 1), FreezeClearCheck::NotPermanent},
+        {"a timed 418", freeze(1, kFreezeSourceTimed418, 5'000'000, 420'000, 1), FreezeClearCheck::NotPermanent},
+        {"a 429 without a time", freeze(1, kFreezeSourceUnnamed429, 5'000'000, 420'000, 1), FreezeClearCheck::NotPermanent},
+        {"an unknown source", freeze(1, 7, 5'000'000, 420'000, 1), FreezeClearCheck::NotUnderstood},
+        {"no epoch", freeze(0, kFreezeSourcePermanent, 0, 0, 0), FreezeClearCheck::NotUnderstood},
+        {"a negative end", freeze(1, kFreezeSourcePermanent, -1, 0, 0), FreezeClearCheck::NotUnderstood},
+        {"a negative wait", freeze(1, kFreezeSourcePermanent, 0, -1, 1), FreezeClearCheck::NotUnderstood},
+    };
+    for (const Case& c : cases) {
+        SCOPED_TRACE(c.what);
+        use_fresh_base_path();
+        append(c.frozen);
+        const FreezeClearPayload clear = clear_for_the_log();
+        {
+            ControlPlaneLogSink sink(base_path_, *key_ring_, 1);
+            EXPECT_EQ(check_clearable(sink.active_freeze()), c.expected);
+            EXPECT_FALSE(sink.append_freeze_clear(clear, FrameTimeKind::UnknownBootstrap).acked());
+            EXPECT_FALSE(sink.fenced());
+        }
+        put_clear_into_the_file(clear);
+        const Recovered r = recover();
+        EXPECT_TRUE(r.has_freeze);
+        EXPECT_EQ(r.refused_clears, 1u);
+    }
+}
+
+TEST_F(ControlPlaneFreezeFoldTest, AClearFitsOnePlaceInTheLogAndOneFreeze) {
+    ControlPlaneLogSink sink(base_path_, *key_ring_, 1);
+    ASSERT_FALSE(sink.tip());
+    EXPECT_FALSE(sink.append_freeze_clear(clear_for(sink, *key_ring_), FrameTimeKind::UnknownBootstrap).acked()) << "an empty log has no freeze";
+
+    ASSERT_TRUE(sink.append_rate_freeze(freeze(1, 2, 0, 0, 0), FrameTimeKind::ServerCorrectedUtc).acked());
+    const FreezeClearPayload early = clear_for(sink, *key_ring_);
+    ASSERT_TRUE(sink.append_usage_snapshot({}).acked());
+    EXPECT_FALSE(sink.append_freeze_clear(early, FrameTimeKind::UnknownBootstrap).acked()) << "a record was written since";
+    // A freeze that got worse since: same epoch, one more answer.
+    const FreezeClearPayload before_the_answer = clear_for(sink, *key_ring_);
+    ASSERT_TRUE(sink.append_rate_freeze(freeze(1, 2, 0, 0, 0), FrameTimeKind::ServerCorrectedUtc).acked());
+    EXPECT_FALSE(sink.append_freeze_clear(before_the_answer, FrameTimeKind::UnknownBootstrap).acked());
+
+    const FreezeClearPayload clear = clear_for(sink, *key_ring_);
+    ASSERT_TRUE(sink.append_freeze_clear(clear, FrameTimeKind::UnknownBootstrap).acked()) << describe_sink(sink);
+    EXPECT_FALSE(sink.append_freeze_clear(clear, FrameTimeKind::UnknownBootstrap).acked()) << "there is no freeze any more";
+    ASSERT_TRUE(sink.append_rate_freeze(freeze(2, 2, 0, 0, 0), FrameTimeKind::ServerCorrectedUtc).acked());
+    EXPECT_TRUE(sink.active_freeze().active) << "the next freeze is a new one";
+    EXPECT_FALSE(sink.append_freeze_clear(clear, FrameTimeKind::UnknownBootstrap).acked());
+    FreezeClearPayload renamed = clear;
+    renamed.freeze_epoch = 2;
+    sign_clear(renamed, *key_ring_, 1);
+    EXPECT_FALSE(sink.append_freeze_clear(renamed, FrameTimeKind::UnknownBootstrap).acked()) << "still the old place in the log";
+}
+
+// The clear is a whole record or nothing: a crash in the middle of writing it leaves the freeze, a crash right after it (before its anchor) the clear.
+TEST_F(ControlPlaneFreezeFoldTest, ATornClearIsNoClearAndAWholeOneWithoutItsAnchorIs) {
+    append(freeze(1, 2, 0, 0, 0));
+    const FreezeClearPayload clear = clear_for_the_log();
+    put_clear_into_the_file(clear, 1);
+    EXPECT_TRUE(recover().has_freeze);
+    put_clear_into_the_file(clear);
+    const Recovered r = recover();
+    EXPECT_FALSE(r.has_freeze);
+    EXPECT_TRUE(r.has_clear);
+}
+
+TEST_F(ControlPlaneFreezeFoldTest, AfterAKeyRotationAClearIsSignedWithTheNewKey) {
+    WrappedKeyRecord record{};
+    ASSERT_EQ(key_ring_->add_key(2, make_plaintext_key(0x60), record), KeyRingAddStatus::Ok);
+    {
+        ControlPlaneLogSink sink(base_path_, *key_ring_, 1);
+        ASSERT_TRUE(sink.append_rate_freeze(freeze(1, 2, 0, 0, 0), FrameTimeKind::ServerCorrectedUtc).acked());
+        ASSERT_TRUE(sink.rotate_active_key(2, 1'000));
+        EXPECT_FALSE(sink.append_freeze_clear(clear_for(sink, *key_ring_, 1), FrameTimeKind::UnknownBootstrap).acked());
+        ASSERT_TRUE(sink.append_freeze_clear(clear_for(sink, *key_ring_, 2), FrameTimeKind::UnknownBootstrap).acked());
+    }
+    ControlPlaneLogSink sink(base_path_, *key_ring_, 2);
+    ASSERT_EQ(sink.recovery_status(), RecoveryScanStatus::Recovered);
+    EXPECT_FALSE(sink.active_freeze().active);
+    EXPECT_EQ(sink.recovered_refused_clears(), 0u);
 }
 
 TEST_F(ControlPlaneLogSinkTest, EightSlotProbeRingKeepsOnlyLastEightOldestFirst) {

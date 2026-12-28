@@ -6,6 +6,8 @@
 // ahead of this machine's by almost as much as sync_clock() accepts. Hours of difference are in test_durable_rate_freeze.cpp. The credentials are
 // synthetic (bound_test_credentials.hpp).
 //
+// It is also the Owner's signer for the store of the hy_freeze_clear scenario: a throwaway P-256 key in the scratch directory.
+//
 // std::_Exit ends the process without destructors. It is not a forced kill from outside and says nothing about power loss.
 #include <hengyuan/binance_private_rest.hpp>
 #include <hengyuan/durable_rate_freeze.hpp>
@@ -16,6 +18,9 @@
 #include "../test_helpers/bound_test_credentials.hpp"
 #include "../test_helpers/tls_routing_acceptor.hpp"
 
+#include <openssl/evp.h>
+#include <openssl/x509.h>
+
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
@@ -25,6 +30,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -233,6 +239,54 @@ int restarted(const fs::path& directory, std::string_view expected) {
     return 0;
 }
 
+std::string file_bytes(const fs::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    REQUIRE(in.good());
+    return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+}
+
+void write_bytes(const fs::path& path, const unsigned char* data, std::size_t size) {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(size));
+    out.close();
+    REQUIRE(out.good());
+}
+
+using Key = std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)>;
+
+// owner-key <directory>: writes owner.pub.der and owner.key.der.
+int make_owner_key(const fs::path& directory) {
+    const Key key(EVP_PKEY_Q_keygen(nullptr, nullptr, "EC", "prime256v1"), EVP_PKEY_free);
+    REQUIRE(key != nullptr);
+    unsigned char* der = nullptr;
+    int size = i2d_PUBKEY(key.get(), &der);
+    REQUIRE(size > 0);
+    write_bytes(directory / "owner.pub.der", der, static_cast<std::size_t>(size));
+    OPENSSL_free(der);
+    der = nullptr;
+    size = i2d_PrivateKey(key.get(), &der);
+    REQUIRE(size > 0);
+    write_bytes(directory / "owner.key.der", der, static_cast<std::size_t>(size));
+    OPENSSL_free(der);
+    return 0;
+}
+
+// sign <directory of the key> <file> <signature file>
+int sign(const fs::path& directory, const fs::path& file, const fs::path& signature_file) {
+    const std::string der = file_bytes(directory / "owner.key.der");
+    const auto* cursor = reinterpret_cast<const unsigned char*>(der.data());
+    const Key key(d2i_AutoPrivateKey(nullptr, &cursor, static_cast<long>(der.size())), EVP_PKEY_free);
+    REQUIRE(key != nullptr);
+    const std::string message = file_bytes(file);
+    const std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> context(EVP_MD_CTX_new(), EVP_MD_CTX_free);
+    unsigned char signature[owner_signature::kMaxSignatureBytes]{};
+    std::size_t size = sizeof(signature);
+    REQUIRE(EVP_DigestSignInit(context.get(), nullptr, EVP_sha256(), nullptr, key.get()) == 1);
+    REQUIRE(EVP_DigestSign(context.get(), signature, &size, reinterpret_cast<const unsigned char*>(message.data()), message.size()) == 1);
+    write_bytes(signature_file, signature, size);
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -244,6 +298,8 @@ int main(int argc, char* argv[]) {
             return answered(store, std::atoi(argv[3]), argv[4], std::string_view(argv[5]) == "clock", std::string_view(argv[6]) == "recorded");
         }
         if (g_phase == "restarted" && argc == 4) return restarted(store, argv[3]);
+        if (g_phase == "owner-key" && argc == 3) return make_owner_key(argv[2]);
+        if (g_phase == "sign" && argc == 5) return sign(argv[2], argv[3], argv[4]);
         std::cerr << "unknown arguments\n";
         return 2;
     } catch (const std::exception& e) {

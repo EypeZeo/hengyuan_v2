@@ -27,7 +27,7 @@
 | 机器硬上限：单笔名义额与总敞口；每品种持仓上限 | `account_truth.hpp:ExposureLimits`、`risk_gate.hpp` |
 | COID 形如 `HY-{timestamp_ms}-{seq}-{symbol4}`，单次尝试 | `order_lifecycle.hpp:make_client_order_id` |
 | 帧 256 字节、载荷 165 字节，`detail_code`（int64）的含义随事件类型；版本规则见 NotSent 设计 §5 | `durable_frame_codec.hpp` |
-| 控制面日志 sink：机制层，不含业务规则 | `control_plane_log_sink.hpp` |
+| 控制面日志 sink：机制层，除 `FreezeClear` 的合法性外不含业务规则 | `control_plane_log_sink.hpp` |
 | 操作员工具 `hy_operator_resolve`：离线，与存活进程互斥 | `src/hy_operator_resolve.cpp`、D5 |
 | `hy_scope` 生成规范签署载荷并展示字段。`VerifiedTradeScope` 使用 P-256 公钥验证身份、签名、有效期和政策上限 | `native/src/hy_scope.cpp`、`owner_trade_scope_approval.hpp` |
 | `DurableAuditSink` 按同一份订单日志恢复范围最大序号和已扣额度。范围模式在最终提交授权前复查有效期和熔断代次 | `trade_scope_audit.hpp`、`trade_scope_execution.hpp` |

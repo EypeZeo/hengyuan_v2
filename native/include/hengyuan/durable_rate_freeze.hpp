@@ -11,7 +11,7 @@
 //   * no episode in the log: FreezeEpochWatermark{E+1}, and only once that is acknowledged RateLimitFreeze{epoch E};
 //   * an episode is there and nothing cleared it (even if its time has passed): RateLimitFreeze with the same epoch, no watermark. The source is the worse
 //     of the two, a recorded UTC deadline is never replaced by 0, and wait_generation goes up by one exactly when this frame carries a wait.
-// The sink checks none of this (control_plane_log_sink.hpp, "MECHANICS ONLY"); the rules are kept here.
+// The sink checks none of this (control_plane_log_sink.hpp, "MECHANICS ONLY"; its one exception is FreezeClear); the rules are kept here.
 //
 // TIME. The in-process freeze is an instant of the steady clock, which means nothing to another process.
 //   * With a fresh exchange clock the frame holds an exchange-time deadline: the UPPER bound of the exchange's time now plus the rest of the wait.
@@ -21,8 +21,9 @@
 //     it has passed. Ending that takes the Arm / WaitSatisfied / FreezeClear frames of 7.3.1, which nothing writes yet.
 //   * The local wall clock alone never becomes a deadline.
 //
-// WHAT IS NOT DONE. No FreezeClear is written, so an episode stays open for good. Once its exchange-time deadline has passed it delays nothing any more, but
-// each start needs the exchange clock to see that. A permanent freeze stays permanent; the operator's clear is a separate tool that does not exist yet.
+// WHAT IS NOT DONE. No FreezeClear is written here, so an episode with an end stays open for good. Once its exchange-time deadline has passed it delays
+// nothing any more, but each start needs the exchange clock to see that. A permanent freeze stays permanent until the operator's offline tool ends it
+// (owner_freeze_clear.hpp, src/hy_freeze_clear.cpp); the next freeze of that log then gets a new epoch.
 //
 // IF THE LOG DOES NOT TAKE THE FRAME, this process holds the only copy of the freeze. persist() makes it permanent in memory and answers Failed once;
 // failed() stays true. Ending the process would lose the freeze, so the caller should keep it until unrecorded_wait_over().

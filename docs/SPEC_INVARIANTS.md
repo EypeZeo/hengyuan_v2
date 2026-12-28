@@ -1221,7 +1221,7 @@ POSIX flock/Windows 无共享 CreateFileA、每次 append 同步 fsync、本地 
   `OrderCancelNotSent`。
 - **忘不掉**：客户端构造函数与两个签名协程都以无默认值的引用接收冻结对象，漏传不能编译；生产代码中创建冻结对象的
   位置由 `test_rest_freeze_guard` 固定。
-- **未实现**：`FreezeProbeCredit`、操作员解除、公开接口（`/time`、`exchangeInfo`）的冻结。
+- **未实现**：`FreezeProbeCredit`、公开接口（`/time`、`exchangeInfo`）的冻结。进程内没有操作员解除；写进日志的永久冻结由离线工具解除，见下。
 
 **[已实现：`--scope-run` 与 `--cancel-only`]** `durable_rate_freeze.hpp` 的 `DurableRateFreeze` 把这个冻结写进存储的控制面日志，
 并在下一个进程签名任何请求之前恢复它（§7.3.1）。不变量：
@@ -1230,19 +1230,36 @@ POSIX flock/Windows 无共享 CreateFileA、每次 append 同步 fsync、本地 
   `FrameTimeKind::UnknownBootstrap`，只带一个不短于 420 s 的时长，**每次启动都从头等满**。本机墙钟从不变成截止时刻。
 - **写入次序**：新的一段冻结先写 `FreezeEpochWatermark`，得到确认后才写 `RateLimitFreeze`；未解除的一段再次变长时沿用原 epoch，
   来源取较严重者，已知截止时刻照抄不清零，带时长的帧把 `wait_generation` 加一（不能再加时按写入失败处理）。
-  `ControlPlaneLogSink` 不检查这些约定，由写入方保证。
+  `ControlPlaneLogSink` 不检查这些约定，由写入方保证（它只检查 `FreezeClear`，见下）。
 - **读不懂就不启动**：来源未定义、epoch 为 0、时间为负、没有任何等待信息，或日志恢复状态不是正常，都按永久冻结处理并拒绝启动。
-  永久冻结（418 缺头或头不合法、无法表示的等待值）同样写盘，恢复后仍是永久，两个模式都拒绝启动；目前没有解除工具。
+  永久冻结（418 缺头或头不合法、无法表示的等待值）同样写盘，恢复后仍是永久，两个模式都拒绝启动，直到 Owner 签名解除（见下）。
 - **单线程**：两个模式的全部签名 REST 请求与控制面日志都在主线程；预检线束在每个可能收到 429/418 的步骤之后、以及进程
   正常退出之前写入。没有新内容时只是一次 acquire 读取和一次比较；发送路径上没有新增的锁或内存分配。
 - **写入没有得到确认**：内存中的冻结改为永久并报警，进程不立即退出（它持有唯一的副本）；没能记下的等待期过后，
   或到达本次运行的时限时，以退出码 2 结束。
 - **恢复次序**：先读日志再读凭据；需要交易所时间时只先发一次不签名的 `/time`。等待在进程内进行，`--cancel-only` 剩余时间超过本次
   时限则不启动，并提示到交易所网站或应用撤单。
-- **仍有的窗口与缺口**：从响应头到达至冻结帧刷盘之间被杀，这次冻结丢失（`native/tests/test_rate_freeze_restart.cmake` 固定了这一点）；不写
-  `FreezeClear`，所以一段冻结永远保持打开，截止时刻已过的只需交易所时钟确认，没有时间的每次启动都重新等满；冻结期间启动时的那次
+- **仍有的窗口与缺口**：从响应头到达至冻结帧刷盘之间被杀，这次冻结丢失（`native/tests/test_rate_freeze_restart.cmake` 固定了这一点）；非永久的
+  冻结没有任何写入方写 `FreezeClear`，所以永远保持打开，截止时刻已过的只需交易所时钟确认，没有时间的每次启动都重新等满；冻结期间启动时的那次
   `/time` 与既有的周期对时没有 `FreezeProbeAttempt`，与 §7.3.1 不符；预检、`--owner-reset`、`--owner-reset-drill` 与
   `hy_operator_resolve` 既不写也不恢复冻结。
+
+**[已实现：永久冻结的操作员解除]** `freeze_clear_rules.hpp` 的 `check_freeze_clear()` 判定一条 `FreezeClear` 是否合法，`ControlPlaneLogSink`
+在追加前与恢复时用同一个函数；`owner_freeze_clear.hpp` 与离线工具 `hy_freeze_clear` 是唯一的写入方（§7.3.1，`FreezeClearKind::OperatorAuthorized`）。不变量：
+- **只解除被点名的那一个永久冻结**：来源必须恰好是 2，epoch 与唯一未解除的冻结相同，等待值与等待代数等于折叠值，压实代数为 0（本仓库没有压实），
+  `bound_tip_seq` / `bound_tip_mac` 恰好是解除帧的前一帧，`mac` 用签日志帧的同一把密钥验证。其余一律不合法，包括任何冻结上的
+  `ProbeVerified` / `ConservativeWaitCompleted`（规范允许，但其证据这里无法核验，也没有写入方）。
+- **不合法的解除不是解除**：追加时返回 `Failed`，不写一个字节，也不围栏；日志里真有这样一帧时冻结继续有效，恢复不报告它，只计数
+  （`recovered_refused_clears()`）。残缺的解除帧按撕裂尾部截掉，冻结仍在。
+- **不止一个未解除的 epoch，或冻结记录违反约定（epoch 为 0、时间为负、来源未定义）时，没有任何东西能解除**，保持冻结；`DurableRateFreeze` 不会写出这种日志。
+- **签名只对一个存储的一次冻结有效一次**：Owner 用专用登记（`<log>.owner-freeze.pub`，格式标记 `HYFRZPK1`）的 P-256 密钥签署一份明文请求的原始字节，
+  请求绑定环境、账户、存储 uuid、密钥编号、冻结 epoch 与日志末帧（序号和 MAC）。之后写入任何一帧，包括解除帧本身，都使它失效。
+- **先得到确认再算生效**：追加未获确认时工具以退出码 3 报告“未确认”，由下一次打开日志决定。工具与线束互斥：先取审计日志锁，再取控制面日志锁，都不等待。
+- **与规范不符之处**：L4 §10 与 L5 要求 `OperatorAuthorized` 有已发布的交易所时钟（`ServerCorrectedUtc`）。离线工具没有，帧如实记为
+  `FrameTimeKind::UnknownBootstrap`，请求的一小时有效期按本机时钟计算，只是辅助；防重放靠日志末帧绑定。规范没有定义 `mac` 的规范化输入，
+  这里取 `"HY-FREEZE-CLEAR-v1"`（含结尾 NUL）加整个载荷（`mac` 置零）的 HMAC-SHA256；`kek_key_id` 与别处一样指 `KeyRing` 中的密钥编号。
+- **sink 仍不检查**：Owner 签名（帧里没有字段，持有存储密钥者能写出合法的解除帧）、存储 uuid（控制面日志不知道自己属于哪个存储，由工具核对）、
+  真实时间，以及交易所是否真的解除了封禁——工具同样无从得知，只把这一点写进 Owner 签署的文字里。
 
 - `FreezeProbeCredit` — 8 次总尝试上限，durable-persisted attempt count（跨崩溃循环不重置），
   exponential backoff 上限 5 分钟；持久化写入必须走 L4-owned 的
@@ -3051,7 +3068,7 @@ baseline 校验等）——刻意延后，`recover_control_plane` 里 `out_uncle
     `load_wrapped_key()` 加载进 `KeyRing`。
   - `recover_control_plane`：对多数记录类型是 latest-frame-wins（同 Phase 0 之前的原始设计），
     但对 `RateLimitFreeze`/`FreezeClear`/`FreezeWaitSatisfied` 三者加三条**安全关键** fold 规则：
-    (a) 扫描到 `freeze_epoch` 匹配（或更晚）的 `FreezeClear` 帧时，`out_has_freeze` 置 false，
+    (a) 扫描到**合法**的 `FreezeClear` 帧时（`check_freeze_clear()`，见上文冻结子系统），`out_has_freeze` 置 false，
     之后若有更新的 `RateLimitFreeze` 帧再重新置 true；(b) `out_has_wait_satisfied` 只有在折叠出的
     最新 `WaitSatisfied`/`CompactedFreezeWaitEvidence` 帧的 `wait_generation` 等于折叠出的
     `out_active_freeze.wait_generation`（且 > 0）时才为 true，跨代残留证据一律视为不满足；(c) 未解除的一段冻结取它**全部**帧的

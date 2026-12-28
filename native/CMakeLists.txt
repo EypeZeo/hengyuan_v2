@@ -258,6 +258,13 @@ if(HY_BUILD_DEMO)
     target_include_directories(hy_scope SYSTEM PRIVATE ${_simdjson_inc} ${OPENSSL_INCLUDE_DIR})
     hengyuan_set_warnings(hy_scope)
 
+    # Ends a permanent HTTP 418 freeze of an order store on the Owner's signature (owner_freeze_clear.hpp). Offline: neither Boost nor the TLS library is
+    # linked, so there is no network code in it.
+    add_executable(hy_freeze_clear src/hy_freeze_clear.cpp)
+    target_link_libraries(hy_freeze_clear PRIVATE hengyuan_core OpenSSL::Crypto ${HY_OPENSSL_WIN32_LIBS_NO_BOOST})
+    target_include_directories(hy_freeze_clear SYSTEM PRIVATE ${OPENSSL_INCLUDE_DIR})
+    hengyuan_set_warnings(hy_freeze_clear)
+
     add_executable(hy_r6_prepare_drill src/hy_r6_prepare_drill.cpp)
     target_link_libraries(hy_r6_prepare_drill PRIVATE hengyuan_core OpenSSL::Crypto ${HY_OPENSSL_WIN32_LIBS_NO_BOOST})
     target_include_directories(hy_r6_prepare_drill SYSTEM PRIVATE ${OPENSSL_INCLUDE_DIR})
@@ -1821,6 +1828,13 @@ if(HY_BUILD_TESTS)
         hengyuan_set_warnings(test_trade_scope_approval)
         gtest_discover_tests(test_trade_scope_approval)
 
+        add_executable(test_owner_freeze_clear tests/test_owner_freeze_clear.cpp)
+        target_link_libraries(test_owner_freeze_clear PRIVATE
+            hengyuan_core OpenSSL::Crypto ${HY_OPENSSL_WIN32_LIBS_NO_BOOST} GTest::gtest_main)
+        target_include_directories(test_owner_freeze_clear SYSTEM PRIVATE ${OPENSSL_INCLUDE_DIR})
+        hengyuan_set_warnings(test_owner_freeze_clear)
+        gtest_discover_tests(test_owner_freeze_clear)
+
         # Batch 4 round 1: EnvironmentBinding + BoundHmacCredentials (depends
         # on BinanceSigner, hence OpenSSL) and §2.1 query signing.
         add_executable(test_binance_environment tests/test_binance_environment.cpp)
@@ -2148,7 +2162,7 @@ if(HY_BUILD_TESTS)
 
         # And across a restart: a process that is answered 429/418 and leaves through std::_Exit, and new processes over the same store, which must not sign
         # anything until the wait is over. A real client, a local TLS exchange, a store made by hy_r6_prepare_drill; the harness binary and
-        # hy_operator_resolve run over the same store, up to the point where they would need credentials.
+        # hy_operator_resolve run over the same store, up to the point where they would need credentials; hy_freeze_clear ends a permanent freeze of it.
         add_executable(rate_freeze_crash_probe tests/helpers/rate_freeze_crash_probe.cpp)
         target_link_libraries(rate_freeze_crash_probe PRIVATE
             hengyuan_dataplane Boost::system OpenSSL::SSL OpenSSL::Crypto ${HY_OPENSSL_WIN32_LIBS} Threads::Threads)
@@ -2166,6 +2180,7 @@ if(HY_BUILD_TESTS)
                     "-DHARNESS=$<TARGET_FILE:live_submit_preflight_harness>"
                     "-DDRILL=$<TARGET_FILE:hy_r6_prepare_drill>"
                     "-DRESOLVER=$<TARGET_FILE:hy_operator_resolve>"
+                    "-DCLEAR=$<TARGET_FILE:hy_freeze_clear>"
                     "-DSPEC=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/strategy_spec/sma_crossover_btc_1h.spec.toml"
                     "-DSCRATCH_ROOT=${CMAKE_CURRENT_BINARY_DIR}"
                     "-DSCENARIO=${scenario}"
@@ -2175,6 +2190,7 @@ if(HY_BUILD_TESTS)
         hengyuan_rate_freeze_restart_test(RateFreezeRestartTimed418 timed-418)
         hengyuan_rate_freeze_restart_test(RateFreezeRestartUnnamed429 unnamed-429)
         hengyuan_rate_freeze_restart_test(RateFreezeRestartPermanent418 permanent-418)
+        hengyuan_rate_freeze_restart_test(RateFreezeRestartPermanent418Cleared permanent-418-cleared)
         hengyuan_rate_freeze_restart_test(RateFreezeRestartNoExchangeTime no-exchange-time)
         hengyuan_rate_freeze_restart_test(RateFreezeRestartWaitedOut waited-out)
         hengyuan_rate_freeze_restart_test(RateFreezeCrashBeforeTheRecord crash-before-the-record)
