@@ -1,9 +1,10 @@
 # HTTP 429/418 across a process restart (FI-012, FI-013; L4 7.3.1). One scenario per ctest entry: a first rate_freeze_crash_probe process is answered
 # 429 or 418 by a local exchange and leaves through std::_Exit(73); later processes open the same store, which hy_r6_prepare_drill made. The harness binary
-# and hy_operator_resolve run over that store as well; both stop before any network, because the credentials file does not exist.
+# and hy_operator_resolve run over that store as well; both stop before any network, because the credentials file does not exist. permanent-418-cleared
+# ends such a freeze with hy_freeze_clear and a throwaway owner key.
 cmake_minimum_required(VERSION 3.22)
 
-foreach(required_var IN ITEMS PROBE HARNESS DRILL RESOLVER SPEC SCRATCH_ROOT)
+foreach(required_var IN ITEMS PROBE HARNESS DRILL RESOLVER CLEAR SPEC SCRATCH_ROOT)
     if(NOT EXISTS "${${required_var}}")
         message(FATAL_ERROR "${required_var} does not exist: ${${required_var}}")
     endif()
@@ -61,6 +62,19 @@ function(expect_the_operator_tool_reads_the_log)
         --key-file "${store}/audit.keys" --audit-key-id 1 --control-key-id 1)
 endfunction()
 
+# hy_freeze_clear <action> over the store.
+function(freeze_clear expected_exit expected_text action)
+    run(${expected_exit} "${expected_text}" "${CLEAR}" ${action} TESTNET "${store}/audit.log" 1 "${store}/operator.kek" "${store}/audit.keys" ${ARGN})
+    set(last_output "${last_output}" PARENT_SCOPE)
+endfunction()
+
+function(the_log_is_unchanged_since before)
+    file(SHA256 "${store}/control.log" now)
+    if(NOT now STREQUAL before)
+        message(FATAL_ERROR "${SCENARIO}: a refused clear changed the control-plane log. Scratch directory retained at ${scratch}.")
+    endif()
+endfunction()
+
 set(cancel_yourself "--cancel-only cannot cancel anything while the freeze lasts. Cancel open orders on the exchange itself")
 
 run(0 "" "${DRILL}" --output-dir "${store}" --uid 71 --empty)
@@ -73,6 +87,10 @@ if(SCENARIO STREQUAL "timed-429")
     harness(--cancel-only "failed to load .env (FileNotFound)")
     expect_in_output("No signed request is sent until 2")
     expect_in_output("${cancel_yourself}")
+    # It ends by itself, so no signature ends it.
+    phase(0 owner-key)
+    freeze_clear(0 "Enrolled owner key 7" enroll 7 "${store}/owner.pub.der")
+    freeze_clear(1 "Refused: the freeze is not permanent" request "${scratch}/freeze.request")
 elseif(SCENARIO STREQUAL "timed-418")
     phase(73 answered 418 259200 clock recorded)
     phase(0 restarted frozen)
@@ -89,6 +107,55 @@ elseif(SCENARIO STREQUAL "permanent-418")
         expect_in_output("No signed request is sent until an operator clears the freeze")
     endforeach()
     expect_in_output("${cancel_yourself}")
+elseif(SCENARIO STREQUAL "permanent-418-cleared")
+    phase(73 answered 418 - clock recorded)
+    file(SHA256 "${store}/control.log" frozen_log)
+    set(request "${scratch}/freeze.request")
+    freeze_clear(1 "Refused: no owner key for clearing a freeze is enrolled" request "${request}")
+    phase(0 owner-key)
+    freeze_clear(0 "Enrolled owner key 7" enroll 7 "${store}/owner.pub.der")
+    freeze_clear(0 "The freeze is still in force." request "${request}")
+    foreach(line IN ITEMS "freeze_epoch=1" "account_uid=71" "environment=TESTNET" "warning=This does not lift a ban" "confirm with the exchange")
+        expect_in_output("${line}")
+    endforeach()
+
+    # Somebody else's signature.
+    file(MAKE_DIRECTORY "${scratch}/other")
+    run(0 "" "${PROBE}" owner-key "${scratch}/other")
+    run(0 "" "${PROBE}" sign "${scratch}/other" "${request}" "${scratch}/other.sig")
+    freeze_clear(1 "Refused: the signature is not the enrolled owner key's" clear "${request}" "${scratch}/other.sig")
+    # The right key over a request that was changed afterwards.
+    run(0 "" "${PROBE}" sign "${store}" "${request}" "${scratch}/freeze.sig")
+    file(READ "${request}" changed)
+    string(REPLACE "freeze_epoch=1" "freeze_epoch=2" changed "${changed}")
+    file(CONFIGURE OUTPUT "${scratch}/changed.request" CONTENT "${changed}" @ONLY NEWLINE_STYLE UNIX)  # file(WRITE) would change the line ends, too
+    freeze_clear(1 "Refused: the signature is not the enrolled owner key's" clear "${scratch}/changed.request" "${scratch}/freeze.sig")
+    the_log_is_unchanged_since("${frozen_log}")
+    phase(0 restarted permanent)
+    harness(--scope-run "FATAL: refusing to start.")
+
+    freeze_clear(0 "Cleared: freeze 1" clear "${request}" "${scratch}/freeze.sig")
+    expect_in_output("This says nothing about the exchange.")
+    phase(0 restarted open)
+    expect_the_operator_tool_reads_the_log()
+    # Both modes get past the freeze, to the next thing this store does not have.
+    set(next_stop_of_--scope-run "FATAL: scope key registration or required first-order declaration is missing or invalid.")
+    set(next_stop_of_--cancel-only "failed to load .env (FileNotFound)")
+    foreach(mode IN ITEMS --scope-run --cancel-only)
+        harness(${mode} "${next_stop_of_${mode}}")
+        string(FIND "${last_output}" "FROZEN" at)
+        if(NOT at EQUAL -1)
+            message(FATAL_ERROR "${SCENARIO}: still reported as frozen. Scratch directory retained at ${scratch}.\n${last_output}")
+        endif()
+    endforeach()
+
+    # The signature is used up, also against the next freeze of the same store.
+    freeze_clear(1 "Refused: the store has no freeze to clear" clear "${request}" "${scratch}/freeze.sig")
+    phase(73 answered 418 - clock recorded)
+    file(SHA256 "${store}/control.log" frozen_log)
+    freeze_clear(1 "Refused: the request names another freeze" clear "${request}" "${scratch}/freeze.sig")
+    the_log_is_unchanged_since("${frozen_log}")
+    phase(0 restarted permanent)
 elseif(SCENARIO STREQUAL "no-exchange-time")
     phase(73 answered 429 30 no-clock recorded)
     phase(0 restarted frozen)
