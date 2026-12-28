@@ -198,6 +198,8 @@ SEARCH_FILES = [
     REPO_ROOT / "native" / "include" / "hengyuan" / "store_control_log.hpp",
     # The 429/418 freeze in that log: DurableRateFreeze writes and restores it.
     REPO_ROOT / "native" / "include" / "hengyuan" / "durable_rate_freeze.hpp",
+    # The exchange port through which the offline operator tool obeys and records that freeze.
+    REPO_ROOT / "native" / "include" / "hengyuan" / "operator_resolution_freeze.hpp",
     # Which FreezeClear ends a freeze, and the Owner-signed request behind the only one that is ever written.
     REPO_ROOT / "native" / "include" / "hengyuan" / "freeze_clear_rules.hpp",
     REPO_ROOT / "native" / "include" / "hengyuan" / "owner_freeze_clear.hpp",
