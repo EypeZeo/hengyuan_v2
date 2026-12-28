@@ -5,7 +5,8 @@
 //
 // Deliberately NOT a production code path: it is built only with the demos (it needs Boost and OpenSSL for the authenticated REST client),
 // the trading process never includes any of it, and test_operator_resolution_guard.cpp pins that the headers it uses are named by nothing
-// else. It sends read-only, signed GETs and appends at most one frame to the audit log, after the operator has typed the confirmation.
+// else. It sends read-only, signed GETs and appends at most one frame to the audit log, after the operator has typed the confirmation. To the
+// control-plane log it appends only a 429/418 freeze that the exchange answers it with; one that is already there it obeys.
 
 #include <cstdio>
 #include <string_view>

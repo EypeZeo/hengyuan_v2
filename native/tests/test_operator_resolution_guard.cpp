@@ -189,6 +189,7 @@ constexpr const char* kEnvironment = "include/hengyuan/binance_environment.hpp";
 constexpr const char* kPreflightHarness = "src/live_submit_preflight_harness.cpp";
 constexpr const char* kCli = "include/hengyuan/operator_resolution_cli.hpp";
 constexpr const char* kTerminal = "include/hengyuan/operator_resolution_terminal.hpp";
+constexpr const char* kFreeze = "include/hengyuan/operator_resolution_freeze.hpp";
 constexpr const char* kTool = "include/hengyuan/operator_resolution_tool.hpp";
 constexpr const char* kRealExchange = "include/hengyuan/operator_resolution_real_exchange.hpp";
 constexpr const char* kMain = "src/hy_operator_resolve.cpp";
@@ -607,6 +608,7 @@ TEST(OperatorResolutionGuard, TheToolsHeadersAreIncludedByTheToolAlone) {
     expect_named_only_in("operator_resolution_ports", {{kFlow, 1, "the flow reaches the world through the ports"},
                                                        {kTransport, 1, "the exchange port it implements"},
                                                        {kTerminal, 1, "the console and the evidence directory it implements (R3b-2)"},
+                                                       {kFreeze, 1, "the exchange port it puts around the real one"},
                                                        {kTool, 1, "the exchange, the console and the sleep it is handed (R3b-2)"}});
     expect_named_only_in("operator_resolution_bundle", {{kFlow, 1, "the flow builds the evidence file"}});
     expect_named_only_in("operator_resolution_confirmation",
@@ -847,6 +849,7 @@ TEST(OperatorResolutionGuard, TheToolsOwnHeadersAreIncludedByTheCommandLineAlone
     expect_named_only_in("operator_resolution_cli", {{kTool, 1, "the options and the grammar the tool runs with"}});
     expect_named_only_in("operator_resolution_terminal",
                          {{kTool, 1, "the evidence directory the tool stores into"}, {kMain, 1, "the real console"}});
+    expect_named_only_in("operator_resolution_freeze", {{kTool, 1, "the exchange port the flow gets, which keeps the 429/418 freeze in the log"}});
     expect_named_only_in("operator_resolution_tool",
                          {{kRealExchange, 1, "ExchangeProvider, the interface the real exchange implements"}, {kMain, 1, "run_operator_tool()"}});
     expect_named_only_in("operator_resolution_real_exchange", {{kMain, 1, "the real provider"}});
@@ -882,9 +885,10 @@ TEST(OperatorResolutionGuard, TheBoostFreeHeadersOfTheToolHaveAnExactIncludeList
                                         "#include <hengyuan/control_plane_log_sink.hpp>", "#include <hengyuan/durable_audit_export.hpp>",
                                         "#include <hengyuan/durable_audit_sink.hpp>", "#include <hengyuan/kek_loader.hpp>",
                                         "#include <hengyuan/key_ring.hpp>", "#include <hengyuan/operator_resolution_cli.hpp>",
-                                        "#include <hengyuan/operator_resolution_flow.hpp>", "#include <hengyuan/operator_resolution_ports.hpp>",
+                                        "#include <hengyuan/operator_resolution_flow.hpp>", "#include <hengyuan/operator_resolution_freeze.hpp>",
+                                        "#include <hengyuan/operator_resolution_ports.hpp>",
                                         "#include <hengyuan/operator_resolution_terminal.hpp>", "#include <hengyuan/secure_wipe.hpp>",
-                                        "#include <hengyuan/store_binding.hpp>"}))
+                                        "#include <hengyuan/store_binding.hpp>", "#include <hengyuan/store_control_log.hpp>"}))
         << "an include added here must be argued for: this header is the tool without its exchange (and store_binding.hpp is the READ side of "
            "the store's binding: the writer is not on this list, and is pinned absent below)";
     for (const SourceFile* f : {cli, terminal, tool}) {
@@ -893,6 +897,25 @@ TEST(OperatorResolutionGuard, TheBoostFreeHeadersOfTheToolHaveAnExactIncludeList
             EXPECT_EQ(count_identifier(f->code, word), 0u) << f->rel << " names " << word;
         }
     }
+}
+
+// Every signed request of the flow goes through this port, and none may leave it without the record of a freeze it was answered with.
+TEST(OperatorResolutionGuard, TheFreezeKeepingPortSavesAfterEverySignedRequestAndKnowsNoClient) {
+    const SourceFile* f = find_source(kFreeze);
+    ASSERT_NE(f, nullptr);
+    EXPECT_EQ(include_lines(f->code),
+              (std::vector<std::string>{"#include <chrono>", "#include <cstddef>", "#include <cstdint>", "#include <optional>", "#include <string>",
+                                        "#include <string_view>", "#include <hengyuan/durable_rate_freeze.hpp>",
+                                        "#include <hengyuan/operator_resolution_ports.hpp>"}));
+    const std::string code = squeeze(f->code);
+    for (const char* read : {"saved(exchange_.query_order(symbol, client_order_id))", "saved(exchange_.all_orders(symbol, start, end, limit))",
+                             "saved(exchange_.open_orders())", "saved(exchange_.account())"}) {
+        EXPECT_NE(code.find(read), std::string::npos) << read;
+    }
+    for (const char* name : {"query_order", "all_orders", "open_orders", "account"}) {
+        EXPECT_EQ(count_identifier(f->code, name), 2u) << name << ": the override and its one call";
+    }
+    EXPECT_NE(squeeze(function_body(f->code, "~FreezeKeepingExchange")).find("(void)save();"), std::string::npos);
 }
 
 TEST(OperatorResolutionGuard, NothingOfTheToolReachesTheTradingPath) {
@@ -976,8 +999,14 @@ TEST(OperatorResolutionGuard, TheToolTakesTheExchangeFirstThenTheKeysThenBothLog
     next("ControlPlaneLogSink names(");
     next("read_store_binding(");  // D5 / R5: the store's binding, read once both logs are open and checked
     next("if (!resolve)");  // --list stops here
+    next("FreezeKeepingExchange keeping(*exchange, env.exchange.freeze(), env.exchange.clock(), names, env.sleeper, err);");
+    next("if (!keeping.pass_recorded_freeze()) return exit_code_of(ToolExit::Frozen);");  // a recorded 429/418 freeze: before anything signed
+    next("OperatorPorts ports{keeping, env.sleeper, out, evidence};");                    // the flow has no other way to the exchange
     next("begin_operator_session(");  // the fence reference: after the lock
     next("resolve_order(");
+    next("keeping.save()");  // before the exit code is decided
+    EXPECT_NE(squeezed.find("if (resolve && !same_file(options.control_log, store_control_log_path(options.audit_log))) {"), std::string::npos)
+        << "the freeze is recorded in the store's own control-plane log and nowhere else";
 
     EXPECT_NE(squeezed.find("DurableAuditSink audit(options.audit_log, *ring, options.audit_key_id, kMaxIntentOrphans, "
                             "AuditSinkOpenMode::OperatorOpen);"),
@@ -1068,7 +1097,7 @@ constexpr const char* kPipelineFile = "include/hengyuan/private_stream_pipeline.
 constexpr const char* kPreparedDrill = "src/hy_r6_prepare_drill.cpp";
 
 const char* const kOperatorFiles[] = {kFrame, kRules, kEvidence, kResponse, kConfirmation, kPorts,        kBundle,
-                                      kFlow,  kTransport, kCli,  kTerminal,     kTool,         kRealExchange, kMain};
+                                      kFlow,  kTransport, kCli,  kTerminal,     kFreeze,       kTool,         kRealExchange, kMain};
 
 }  // namespace
 

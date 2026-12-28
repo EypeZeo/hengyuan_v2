@@ -21,8 +21,12 @@
 //   7. the store's binding file (environment and account, D5 / R5) is read -- READ: this tool includes store_binding.hpp, not the writer,
 //      and test_operator_resolution_guard.cpp pins that -- with the audit sink's own uuid; --list prints it next to the unresolved orders and
 //      exits; otherwise the session begins with it and resolve_order() runs, once, judging it against the environment the operator stated
-//      and the account the exchange reports for the key.
-// Nothing is written to a log before the flow's last step, and the only thing the flow writes there is the one frame.
+//      and the account the exchange reports for the key;
+//   8. between those two, resolve mode only: the 429/418 freeze the control-plane log records (operator_resolution_freeze.hpp). It is waited out,
+//      or refused, before the session begins, because everything signed comes after that. A freeze is recorded in the store's own control-plane log and
+//      nowhere else (store_control_log.hpp), so with any other file as --control-log the tool would not know of it: refused in step 5.
+// The only thing the flow writes to a log is the one frame, in its last step. The control-plane log gets one more kind of frame, and only if the
+// exchange answers this run with 429/418: that freeze.
 
 #pragma once
 
@@ -45,10 +49,12 @@
 #include <hengyuan/key_ring.hpp>
 #include <hengyuan/operator_resolution_cli.hpp>
 #include <hengyuan/operator_resolution_flow.hpp>
+#include <hengyuan/operator_resolution_freeze.hpp>
 #include <hengyuan/operator_resolution_ports.hpp>
 #include <hengyuan/operator_resolution_terminal.hpp>
 #include <hengyuan/secure_wipe.hpp>
 #include <hengyuan/store_binding.hpp>
+#include <hengyuan/store_control_log.hpp>
 
 namespace hy::operator_resolution {
 
@@ -61,6 +67,7 @@ enum class ToolExit : int {
     Logs = 4,         // a log is missing, locked, fenced or did not recover cleanly
     Exchange = 5,     // the credentials or the exchange client
     Session = 6,      // begin_operator_session() refused
+    Frozen = 7,       // a recorded 429/418 freeze that is not waited out; or the order was resolved, but the log did not take a freeze this run met
     Internal = 70,    // an exception nobody expected
 };
 
@@ -83,6 +90,10 @@ public:
     // The exchange for `options`, or nullptr after saying why on `err`. Asked in resolve mode only, and before any log is touched. The
     // port stays valid for as long as the provider does.
     virtual ExchangeReadPort* open(const ToolOptions& options, SleepPort& sleeper, ConsolePort& err) = 0;
+    // After a successful open(): the process's one 429/418 freeze, which every signed request of the port obeys, and the exchange clock that the port's
+    // server_time() sets.
+    virtual RestRateLimitFreeze& freeze() noexcept = 0;
+    virtual const ClockOffsetPublisher& clock() noexcept = 0;
 };
 
 struct ToolEnvironment {
@@ -312,6 +323,11 @@ inline int run_parsed(const ToolOptions& options, ToolEnvironment& env) {
         say(err, "error: --control-log: there is no log file at that path (a mistyped path would be created empty)");
         return exit_code_of(ToolExit::Logs);
     }
+    if (resolve && !same_file(options.control_log, store_control_log_path(options.audit_log))) {
+        say(err, "error: --control-log is not " + store_control_log_path(options.audit_log) + ", the store's own control-plane log. An HTTP 429/418 "
+                 "freeze is recorded there, so with another file this tool could sign requests during a ban. Nothing was sent.");
+        return exit_code_of(ToolExit::Logs);
+    }
 
     // 6. both logs open -- the audit log's OperatorOpen IS the exclusive lock -- and checked, before the session begins
     DurableAuditSink audit(options.audit_log, *ring, options.audit_key_id, kMaxIntentOrphans, AuditSinkOpenMode::OperatorOpen);
@@ -342,8 +358,12 @@ inline int run_parsed(const ToolOptions& options, ToolEnvironment& env) {
         print_unresolved_orders(audit, names, binding, out);
         return exit_code_of(ToolExit::Ok);
     }
+    // 8. the freeze an earlier process recorded; from here on, whatever leaves this function has recorded the one this run met
+    FreezeKeepingExchange keeping(*exchange, env.exchange.freeze(), env.exchange.clock(), names, env.sleeper, err);
+    if (!keeping.pass_recorded_freeze()) return exit_code_of(ToolExit::Frozen);
+
     DirectoryEvidenceStore evidence(options.audit_log + std::string(kEvidenceDirectorySuffix));
-    const OperatorPorts ports{*exchange, env.sleeper, out, evidence};
+    const OperatorPorts ports{keeping, env.sleeper, out, evidence};
     OperatorSession session = begin_operator_session(audit, names, ports, env.fence, binding);
     if (session.status != SessionStatus::Ready) {
         say(err, "error: the session could not start: " + std::string(session_status_name(session.status)) +
@@ -357,7 +377,8 @@ inline int run_parsed(const ToolOptions& options, ToolEnvironment& env) {
     request.operator_label = options.operator_label;
     request.confirm_timeout = env.confirm_timeout;
     const OperatorResolutionOutcome outcome = resolve_order(session, request);
-    const int code = exit_code_of(outcome.status);
+    const bool freeze_kept = keeping.save();
+    const int code = outcome.status == ResolveStatus::Resolved && !freeze_kept ? exit_code_of(ToolExit::Frozen) : exit_code_of(outcome.status);
     out.write_line("result: " + std::string(resolve_status_name(outcome.status)) + " (exit code " + std::to_string(code) + ")");
     if (outcome.status == ResolveStatus::AppendFailed) {
         out.write_line("the frame may or may not have been written: run --list to see whether the order is still listed.");

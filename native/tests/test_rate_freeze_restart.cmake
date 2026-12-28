@@ -1,7 +1,8 @@
 # HTTP 429/418 across a process restart (FI-012, FI-013; L4 7.3.1). One scenario per ctest entry: a first rate_freeze_crash_probe process is answered
 # 429 or 418 by a local exchange and leaves through std::_Exit(73); later processes open the same store, which hy_r6_prepare_drill made. The harness binary
 # and hy_operator_resolve run over that store as well; both stop before any network, because the credentials file does not exist. permanent-418-cleared
-# ends such a freeze with hy_freeze_clear and a throwaway owner key.
+# ends such a freeze with hy_freeze_clear and a throwaway owner key. The operator-tool scenarios resolve the order of a drill store against the local
+# exchange, in a process that is frozen before it starts or by its own first request.
 cmake_minimum_required(VERSION 3.22)
 
 foreach(required_var IN ITEMS PROBE HARNESS DRILL RESOLVER CLEAR SPEC SCRATCH_ROOT)
@@ -62,6 +63,12 @@ function(expect_the_operator_tool_reads_the_log)
         --key-file "${store}/audit.keys" --audit-key-id 1 --control-key-id 1)
 endfunction()
 
+# hy_operator_resolve over the store, whose first signed request is answered with <status>. <signed> requests may arrive.
+function(operator_tool expected_exit expected_text status retry_after signed at_a_freeze)
+    run(${expected_exit} "${expected_text}" "${PROBE}" operator-tool "${store}" "${order}" ${status} ${retry_after} ${signed} ${at_a_freeze})
+    set(last_output "${last_output}" PARENT_SCOPE)
+endfunction()
+
 # hy_freeze_clear <action> over the store.
 function(freeze_clear expected_exit expected_text action)
     run(${expected_exit} "${expected_text}" "${CLEAR}" ${action} TESTNET "${store}/audit.log" 1 "${store}/operator.kek" "${store}/audit.keys" ${ARGN})
@@ -77,7 +84,13 @@ endfunction()
 
 set(cancel_yourself "--cancel-only cannot cancel anything while the freeze lasts. Cancel open orders on the exchange itself")
 
-run(0 "" "${DRILL}" --output-dir "${store}" --uid 71 --empty)
+if(SCENARIO MATCHES "^operator-tool")
+    run(0 "" "${DRILL}" --output-dir "${store}" --uid 71)
+    file(STRINGS "${store}/r6-drill.txt" order REGEX "^coid=")
+    string(REPLACE "coid=" "" order "${order}")
+else()
+    run(0 "" "${DRILL}" --output-dir "${store}" --uid 71 --empty)
+endif()
 if(SCENARIO STREQUAL "timed-429")
     phase(73 answered 429 3600 clock recorded)
     phase(0 restarted frozen)
@@ -104,7 +117,7 @@ elseif(SCENARIO STREQUAL "permanent-418")
     expect_the_operator_tool_reads_the_log()
     foreach(mode IN ITEMS --scope-run --cancel-only)
         harness(${mode} "FATAL: refusing to start.")
-        expect_in_output("No signed request is sent until an operator clears the freeze")
+        expect_in_output("No signed request is sent until an operator clears the freeze with hy_freeze_clear")
     endforeach()
     expect_in_output("${cancel_yourself}")
 elseif(SCENARIO STREQUAL "permanent-418-cleared")
@@ -172,6 +185,38 @@ elseif(SCENARIO STREQUAL "crash-before-the-record")
     # back does arrive at the local exchange.
     phase(73 answered 429 3600 clock lost)
     phase(0 restarted open)
+elseif(SCENARIO STREQUAL "operator-tool-frozen")
+    # The control: without a freeze its first signed request does arrive.
+    operator_tool(61 "result: AccountUidMismatch" 200 - 1 stop)
+    phase(73 answered 429 3600 clock recorded)
+    operator_tool(73 "No signed request is sent until 2" 200 - 0 stop)
+    expect_in_output("leaving the tool while it waits")
+    phase(0 restarted frozen)
+    expect_the_operator_tool_reads_the_log()
+elseif(SCENARIO STREQUAL "operator-tool-no-exchange-time")
+    phase(73 answered 429 30 no-clock recorded)
+    operator_tool(73 "Waiting 420 s for the recorded freeze to end" 200 - 0 stop)
+    phase(0 restarted frozen)
+elseif(SCENARIO STREQUAL "operator-tool-permanent")
+    phase(73 answered 418 - clock recorded)
+    file(SHA256 "${store}/control.log" frozen_log)
+    operator_tool(7 "No signed request is sent until an operator clears the freeze with hy_freeze_clear" 200 - 0 wait)
+    the_log_is_unchanged_since("${frozen_log}")
+    expect_the_operator_tool_reads_the_log()
+elseif(SCENARIO STREQUAL "operator-tool-waits")
+    phase(73 answered 429 3 clock recorded)
+    operator_tool(61 "The recorded freeze is over." 200 - 1 wait)
+elseif(SCENARIO STREQUAL "operator-tool-answered-429")
+    # It is the tool that is told to stop. Whatever starts next over this store obeys that.
+    operator_tool(60 "ALERT: the exchange answered HTTP 429/418." 429 3600 1 wait)
+    phase(0 restarted frozen)
+    operator_tool(73 "leaving the tool while it waits" 200 - 0 stop)
+    harness(--cancel-only "failed to load .env (FileNotFound)")
+    expect_in_output("No signed request is sent until 2")
+elseif(SCENARIO STREQUAL "operator-tool-answered-418")
+    operator_tool(60 "ALERT: the exchange answered HTTP 429/418." 418 - 1 wait)
+    phase(0 restarted permanent)
+    operator_tool(7 "FROZEN" 200 - 0 wait)
 else()
     message(FATAL_ERROR "Unknown scenario: ${SCENARIO}")
 endif()

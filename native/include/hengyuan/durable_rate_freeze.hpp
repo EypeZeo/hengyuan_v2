@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: proprietary
 // durable_rate_freeze.hpp -- carries the process's 429/418 freeze (rest_rate_limit_freeze.hpp) across a restart: writes it to the store's control-plane
-// log when it became longer, and puts it back before the next process signs anything (docs/BINANCE_PRIVATE_REST_L4_SPEC.md 7.3.1). THE RULE: the wait
+// log when it became longer or worse in kind, and puts it back before the next process signs anything (docs/BINANCE_PRIVATE_REST_L4_SPEC.md 7.3.1). THE RULE: the wait
 // after a restart is never shorter than it was before it.
 //
 // ONE THREAD. Every method runs on the thread that owns the control-plane log. RestRateLimitFreeze::record() may run anywhere: persist() learns of it
 // through observe(), an acquire load that pairs with the release of record(). There is no other shared state, and nothing is added to the send path.
-// persist() is one load and one compare when there is nothing new, so call it after every step that can send a signed request, and before the process ends.
+// persist() is two loads and two compares when there is nothing new, so call it after every step that can send a signed request, and before the process ends.
 //
-// WHAT IS WRITTEN, for a freeze that is longer than what the log already covers:
+// WHAT IS WRITTEN, for a freeze that is longer than what the log already covers, or of a worse kind (a 418 whose wait ends before that of an earlier 429
+// lengthens nothing, and the record must still say 418). A kind raised without a longer wait has no release store to pair with: this or a later call sees it.
 //   * no episode in the log: FreezeEpochWatermark{E+1}, and only once that is acknowledged RateLimitFreeze{epoch E};
 //   * an episode is there and nothing cleared it (even if its time has passed): RateLimitFreeze with the same epoch, no watermark. The source is the worse
 //     of the two, a recorded UTC deadline is never replaced by 0, and wait_generation goes up by one exactly when this frame carries a wait.
@@ -44,6 +45,7 @@
 #include <cstdio>
 #include <limits>
 #include <string>
+#include <string_view>
 
 namespace hy {
 
@@ -95,16 +97,17 @@ public:
         return freeze_.frozen() ? RateFreezeRestore::Frozen : RateFreezeRestore::Served;
     }
 
-    // Writes the freeze if it became longer than what the log covers. One acquire load when it did not.
+    // Writes the freeze if it became longer, or worse in kind, than what the log covers.
     RateFreezePersist persist(const ClockOffsetPublisher& clock) noexcept {
         const RestRateLimitFreeze::Observed seen = freeze_.observe();
-        if (seen.until_ticks <= covered_until_) [[likely]] return RateFreezePersist::NothingNew;
+        if (seen.until_ticks <= covered_until_ && seen.kind <= covered_kind_) [[likely]] return RateFreezePersist::NothingNew;
 
         const bool forever = seen.until_ticks == RestRateLimitFreeze::kPermanent;
         // The steady clock first, the exchange time after it: the deadline can only come out later.
         const std::int64_t now_ticks = RestRateLimitFreeze::Clock::now().time_since_epoch().count();
         if (!forever && seen.until_ticks <= now_ticks) {  // over before it could be written: a restart has nothing to wait for
-            covered_until_ = seen.until_ticks;
+            covered_until_ = std::max(covered_until_, seen.until_ticks);
+            covered_kind_ = seen.kind;
             return RateFreezePersist::NothingNew;
         }
 
@@ -118,13 +121,14 @@ public:
             known_ = event;
             has_episode_ = true;
         }
+        covered_kind_ = seen.kind;
         if (!acked) {
             failed_ = true;
             unrecorded_until_ = seen.until_ticks;
             hold_forever();
             return RateFreezePersist::Failed;
         }
-        covered_until_ = seen.until_ticks;
+        covered_until_ = std::max(covered_until_, seen.until_ticks);
         return RateFreezePersist::Recorded;
     }
 
@@ -250,6 +254,7 @@ private:
     std::uint32_t next_epoch_{1};
     std::int64_t covered_until_{RestRateLimitFreeze::kNeverFrozen};     // the freeze up to this instant is in the log
     std::int64_t unrecorded_until_{RestRateLimitFreeze::kNeverFrozen};  // meaningful only when failed_
+    RateLimitAnswerKind covered_kind_{RateLimitAnswerKind::None};        // the worst kind of answer the log has been told of
 };
 
 // "2026-12-27 10:00:05 UTC" for an operator, rounded up to a whole second.
@@ -269,7 +274,7 @@ inline std::string exchange_time_text(std::int64_t utc_ms) {
 
 // When a freeze ends, in words that follow "no signed request is sent".
 inline std::string rate_freeze_end_text(const RateLimitFreezePayload& freeze) {
-    if (freeze.source == kFreezeSourcePermanent) return "until an operator clears the freeze (the exchange named no end)";
+    if (freeze.source == kFreezeSourcePermanent) return "until an operator clears the freeze with hy_freeze_clear (the exchange named no end)";
     std::string text;
     if (freeze.deadline_utc_ms > 0) text = "until " + exchange_time_text(freeze.deadline_utc_ms) + " (exchange time)";
     if (freeze.conservative_wait_ms > 0) {
@@ -279,5 +284,21 @@ inline std::string rate_freeze_end_text(const RateLimitFreezePayload& freeze) {
     }
     return text.empty() ? "until its end is known" : text;
 }
+
+// What a program says before it signs anything, when restore() found a freeze that still holds (every state but NoFreeze and Served).
+inline std::string recorded_freeze_text(RateFreezeRestore state, const RateLimitFreezePayload& freeze) {
+    return "FROZEN: the control-plane log records an HTTP 429/418 freeze (epoch " + std::to_string(freeze.freeze_epoch) + "). No signed request is sent " +
+           (state == RateFreezeRestore::NotUnderstood ? "because this program does not understand the record" : rate_freeze_end_text(freeze)) + ".";
+}
+
+// What it says when persist() found a new one, whatever became of the record.
+inline std::string met_freeze_text(const RateLimitFreezePayload& freeze) {
+    return "ALERT: the exchange answered HTTP 429/418. No order, cancel or signed query is sent " + rate_freeze_end_text(freeze) + ".";
+}
+
+// And, after that line, when persist() answered Failed.
+inline constexpr std::string_view kFreezeNotRecordedText =
+    "ALERT: the control-plane log did not take the record of that freeze, so only this process knows it. It sends nothing signed any more. "
+    "Do not start any program that signs for this account before the time above, and find out why the log cannot be written.";
 
 }  // namespace hy

@@ -376,6 +376,8 @@ public:
         port_ = std::make_unique<WorldClockPort>(*port, world_);
         return port_.get();
     }
+    RestRateLimitFreeze& freeze() noexcept override { return real_.freeze(); }
+    const ClockOffsetPublisher& clock() noexcept override { return real_.clock(); }
 
 private:
     RealExchangeProvider& real_;
@@ -611,7 +613,15 @@ TEST_F(RealToolTest, AnExchangeThatSaysStopEndsTheRunAndNothingMoreIsSent) {
     // the 429 is handed back as it is and the port latches: the next read (allOrders) is never sent and fails as not completed, so the
     // procedure stops with EvidenceReadFailed -- it never gets as far as judging the 429
     EXPECT_EQ(run(args("testnet")), exit_code_of(ResolveStatus::EvidenceReadFailed)) << transcript();
-    EXPECT_TRUE(logs_untouched());
+    EXPECT_EQ(file_bytes(audit_path_), audit_before_);
+    // and the next process that reads the store's control-plane log knows of it
+    ControlPlaneLogSink log(cp_path_, *ring_, 1);
+    ASSERT_TRUE(log.is_open() && !log.fenced());
+    RestRateLimitFreeze freeze;
+    DurableRateFreeze durable(freeze, log);
+    EXPECT_EQ(durable.restore(), RateFreezeRestore::NeedsExchangeTime);
+    EXPECT_EQ(durable.known().source, kFreezeSourceUnnamed429);
+    EXPECT_GT(durable.known().deadline_utc_ms, real_now_ms() + 400'000) << "a 429 that names no time counts as 420 s, on the exchange's clock";
     std::size_t evidence_requests = 0;
     for (const Request& r : server_->requests()) {
         const std::string p = path_of(r);

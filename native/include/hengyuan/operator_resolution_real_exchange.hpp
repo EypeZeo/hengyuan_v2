@@ -129,6 +129,9 @@ public:
         return port_.get();
     }
 
+    RestRateLimitFreeze& freeze() noexcept override { return freeze_; }
+    const ClockOffsetPublisher& clock() noexcept override { return client_->clock_publisher(); }
+
     // The client behind the port (null before a successful open()): a test points it at a loopback exchange.
     BinancePrivateRestClient* client() noexcept { return client_.get(); }
 

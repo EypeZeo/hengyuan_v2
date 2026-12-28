@@ -190,8 +190,13 @@ TEST(DurableRateFreezeWrites, ANewFreezeIsAWatermarkAndThenAnExchangeTimeDeadlin
 
         EXPECT_EQ(durable.persist(clock), RateFreezePersist::NothingNew) << what << ": written once";
         answer(freeze, 429, "1");
-        EXPECT_EQ(durable.persist(clock), RateFreezePersist::NothingNew) << what << ": a shorter wait adds nothing";
-        EXPECT_EQ(log.frames.size(), 2u) << what;
+        // A shorter wait adds nothing, unless it names a worse kind than the record does: a named 429 outranks one that named no wait (L4 7.3.1).
+        const bool worse_kind = row.source == 3;
+        EXPECT_EQ(durable.persist(clock), worse_kind ? RateFreezePersist::Recorded : RateFreezePersist::NothingNew) << what;
+        ASSERT_EQ(log.frames.size(), worse_kind ? 3u : 2u) << what;
+        if (worse_kind) {
+            EXPECT_EQ(log.frames[2].freeze.source, 0) << what;
+        }
     }
 }
 
@@ -254,6 +259,24 @@ TEST(DurableRateFreezeWrites, AWaitThatIsOverBeforeItCanBeWrittenLeavesNothing) 
     answer(freeze, 429, "0");
     EXPECT_EQ(durable.persist(ExchangeClock{}), RateFreezePersist::NothingNew);
     EXPECT_TRUE(log.frames.empty());
+}
+
+TEST(DurableRateFreezeWrites, A418ThatEndsBeforeTheRecorded429IsStillWritten) {
+    FakeLog log;
+    RestRateLimitFreeze freeze;
+    DurableRateFreeze durable(freeze, log);
+    const ExchangeClock clock;
+
+    answer(freeze, 429, "1200");
+    ASSERT_EQ(durable.persist(clock), RateFreezePersist::Recorded);
+    answer(freeze, 418, "10");
+    ASSERT_EQ(durable.persist(clock), RateFreezePersist::Recorded) << "the wait is not longer, the kind of freeze is worse";
+    EXPECT_EQ(durable.persist(clock), RateFreezePersist::NothingNew);
+
+    ASSERT_EQ(log.frames.size(), 3u);
+    EXPECT_EQ(log.frames[2].freeze.source, 1);
+    EXPECT_EQ(log.frames[2].freeze.freeze_epoch, 1u);
+    EXPECT_GE(log.frames[2].freeze.deadline_utc_ms, log.frames[1].freeze.deadline_utc_ms) << "the wait stays the longer one";
 }
 
 TEST(DurableRateFreezeWrites, ALaterAnswerJoinsTheOpenEpisode) {
@@ -616,7 +639,16 @@ TEST(DurableRateFreezeText, TheEndIsReadableAndRoundedUp) {
     EXPECT_EQ(rate_freeze_end_text(payload(3, 0, 420'000)), "for 420 s after every start (recorded without exchange time)");
     EXPECT_EQ(rate_freeze_end_text(payload(0, 1'798'365'605'000, 420'001)),
               "until 2026-12-27 10:00:05 UTC (exchange time), and for 421 s after every start (recorded without exchange time)");
-    EXPECT_EQ(rate_freeze_end_text(payload(2, 1'798'365'605'000, 420'000)), "until an operator clears the freeze (the exchange named no end)");
+    EXPECT_EQ(rate_freeze_end_text(payload(2, 1'798'365'605'000, 420'000)), "until an operator clears the freeze with hy_freeze_clear (the exchange named no end)");
+}
+
+TEST(DurableRateFreezeText, WhatARecordMeansForTheStart) {
+    EXPECT_EQ(recorded_freeze_text(RateFreezeRestore::Frozen, payload(3, 0, 420'000, 7)),
+              "FROZEN: the control-plane log records an HTTP 429/418 freeze (epoch 7). No signed request is sent for 420 s after every start (recorded without "
+              "exchange time).");
+    EXPECT_EQ(recorded_freeze_text(RateFreezeRestore::NotUnderstood, payload(9, 0, 0, 7)),
+              "FROZEN: the control-plane log records an HTTP 429/418 freeze (epoch 7). No signed request is sent because this program does not understand the "
+              "record.");
 }
 
 TEST(DurableRateFreezeCost, LookingForSomethingNewAllocatesNothing) {
