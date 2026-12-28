@@ -13,9 +13,12 @@
 //   * resolving: the whole procedure to exit 0, the evidence file on disk with the digest the operator was shown, the frame readable by the
 //     next trading start; every way of stopping exits with its own code (40 + the status of the procedure);
 //   * the key material and the logs: a wrong KEK, a damaged or missing key file, a missing key id, a missing log (never created), a log held by
-//     another process, a key id the log was not written with.
+//     another process, a key id the log was not written with;
+//   * the 429/418 freeze in the control-plane log: nothing signed before a recorded one is over, one that does not end or cannot be judged is a
+//     refusal, a new one is in the log before the next request and however the run ends, and only the store's own control-plane log is accepted.
 
 #include <gtest/gtest.h>
+#include <hengyuan/durable_rate_freeze.hpp>
 #include <hengyuan/operator_resolution_tool.hpp>
 #include <hengyuan/store_binding_writer.hpp>  // (the TEST binds stores, as a trading process would; the tool under test never includes this)
 
@@ -38,6 +41,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -216,6 +220,11 @@ public:
     std::function<void()> on_open;
     int opens{0};
     ToolOptions last_options;
+    std::optional<RestRateLimitFreeze> process_freeze{std::in_place};  // emplace() is a new process
+    ClockOffsetPublisher exchange_clock;                               // never synchronized, unless a test does it
+
+    RestRateLimitFreeze& freeze() noexcept override { return *process_freeze; }
+    const ClockOffsetPublisher& clock() noexcept override { return exchange_clock; }
 
     ExchangeReadPort* open(const ToolOptions& options, SleepPort&, ConsolePort& err) override {
         ++opens;
@@ -228,6 +237,83 @@ public:
         }
         return port;
     }
+};
+
+// The exchange of a test about the 429/418 freeze. A clock reading also sets the tool's exchange clock, as the real client's does (to this machine's
+// time: the freeze runs on the real clocks, not on the fake world's), and the request of kind `limit_on` is answered 429.
+class LimitingExchange final : public ExchangeReadPort {
+public:
+    LimitingExchange(ExchangeReadPort& inner, FakeProvider& provider) : inner_(inner), provider_(provider) {}
+
+    std::string limit_on;                 // "account", "order", "allOrders", "openOrders"; empty: none
+    bool limit_comes_with_an_answer{false};  // the freeze is recorded, but the flow gets the fake's good answer
+    bool throw_after_limit{false};
+    bool publish_time{true};
+    std::function<void()> on_request_after_limit;
+    int signed_requests{0};
+    int signed_while_frozen{0};
+    int time_reads_while_frozen{0};
+
+    std::optional<ExchangeMs> server_time() override {
+        note_request();
+        if (provider_.freeze().frozen()) ++time_reads_while_frozen;
+        const auto time = inner_.server_time();
+        if (time && publish_time) {
+            const ClockPairSample now = fetch_clock_pair();
+            ClockOffsetSnapshot s{};
+            s.error_bound_ms = 50;
+            s.system_at_fetch_ms = now.system_ms();
+            s.steady_at_fetch_ms = now.steady_ms();
+            EXPECT_TRUE(provider_.exchange_clock.publish(s));
+        }
+        return time;
+    }
+    HttpRead query_order(std::string_view symbol, std::string_view client_order_id) override {
+        return sign("order") ? HttpRead{true, 429, "{}"} : inner_.query_order(symbol, client_order_id);
+    }
+    HttpRead all_orders(std::string_view symbol, ExchangeMs start, ExchangeMs end, std::size_t limit) override {
+        return sign("allOrders") ? HttpRead{true, 429, "{}"} : inner_.all_orders(symbol, start, end, limit);
+    }
+    HttpRead open_orders() override { return sign("openOrders") ? HttpRead{true, 429, "{}"} : inner_.open_orders(); }
+    AccountView account() override { return sign("account") ? AccountView{} : inner_.account(); }
+
+private:
+    void note_request() {
+        if (limited_ && on_request_after_limit) on_request_after_limit();
+    }
+    // True: this request is answered 429 and nothing else.
+    bool sign(std::string_view kind) {
+        note_request();
+        ++signed_requests;
+        if (!limited_ && provider_.freeze().frozen()) ++signed_while_frozen;  // (after a 429 this fake goes on; the real port does not)
+        if (limit_on != kind) return false;
+        limited_ = true;
+        provider_.freeze().record(429, parse_retry_after(429, "3600", 0));
+        if (throw_after_limit) throw std::runtime_error("the port threw after the answer");
+        return !limit_comes_with_an_answer;
+    }
+
+    ExchangeReadPort& inner_;
+    FakeProvider& provider_;
+    bool limited_{false};
+};
+
+// A freeze ends on the real steady clock, so waiting it out takes real time; everything else the tool waits for is on the fake world's clock.
+class FreezeSleeper final : public SleepPort {
+public:
+    FreezeSleeper(FakeSleeper& fake, FakeProvider& provider) : fake_(fake), provider_(provider) {}
+    bool stop_the_tool{false};  // like Ctrl+C: the first step of the wait does not return
+    int freeze_steps{0};
+    void sleep_for(std::chrono::milliseconds duration) override {
+        if (!provider_.freeze().frozen()) return fake_.sleep_for(duration);
+        ++freeze_steps;
+        if (stop_the_tool) throw std::runtime_error("stopped");
+        std::this_thread::sleep_for(duration);
+    }
+
+private:
+    FakeSleeper& fake_;
+    FakeProvider& provider_;
 };
 
 }  // namespace
@@ -376,8 +462,8 @@ protected:
                                         std::span<const std::byte>(key_block.data(), key_block.size()), frame, size) == FrameDecodeStatus::Ok;
     }
 
-    int run(const Args& args) {
-        ToolEnvironment env{out_, err_, sleeper_, provider_};
+    int run(const Args& args, SleepPort* sleeper = nullptr) {
+        ToolEnvironment env{out_, err_, sleeper != nullptr ? *sleeper : sleeper_, provider_};
         env.fence = fence_;
         env.confirm_timeout = confirm_timeout_;
         return run_operator_tool(args, env);
@@ -980,6 +1066,7 @@ TEST_F(ToolTest, TheExitCodesAreTheDocumentedOnes) {
     EXPECT_EQ(exit_code_of(ToolExit::Logs), 4);
     EXPECT_EQ(exit_code_of(ToolExit::Exchange), 5);
     EXPECT_EQ(exit_code_of(ToolExit::Session), 6);
+    EXPECT_EQ(exit_code_of(ToolExit::Frozen), 7);
     EXPECT_EQ(exit_code_of(ToolExit::Internal), 70);
     EXPECT_EQ(exit_code_of(ResolveStatus::Resolved), 0);
     EXPECT_EQ(exit_code_of(ResolveStatus::EvidenceNotAbsent), 55);
@@ -993,7 +1080,7 @@ TEST_F(ToolTest, TheExitCodesAreTheDocumentedOnes) {
         const ResolveStatus status = static_cast<ResolveStatus>(s);
         if (status == ResolveStatus::Resolved) continue;
         EXPECT_EQ(exit_code_of(status), 40 + s);
-        EXPECT_GT(exit_code_of(status), exit_code_of(ToolExit::Session));
+        EXPECT_GT(exit_code_of(status), exit_code_of(ToolExit::Frozen));
         EXPECT_LT(exit_code_of(status), exit_code_of(ToolExit::Internal));
     }
 }
@@ -1245,4 +1332,220 @@ TEST_F(ToolTest, AKeyIdTheLogWasNotWrittenWithIsRefusedAsALogThatDidNotRecover) 
     EXPECT_TRUE(logs_untouched());
     EXPECT_TRUE(audit_lock_free());
     EXPECT_TRUE(control_lock_free());
+}
+
+// ============================================================ 6. the 429/418 freeze in the control-plane log ===============================================
+
+class ToolFreezeTest : public ToolTest {
+protected:
+    LimitingExchange limited_{exchange_, provider_};
+    FreezeSleeper freeze_sleeper_{sleeper_, provider_};
+
+    void SetUp() override {
+        ASSERT_NO_FATAL_FAILURE(ToolTest::SetUp());
+        provider_.port = &limited_;
+        ASSERT_NO_FATAL_FAILURE(write_logs(ambiguous_history(kA)));
+    }
+
+    static std::int64_t wall_ms() { return fetch_clock_pair().system_ms(); }
+
+    // What an earlier process left in the log.
+    RateLimitFreezePayload record_freeze(std::uint8_t source, std::int64_t deadline_utc_ms, std::int64_t conservative_wait_ms) {
+        RateLimitFreezePayload freeze{};
+        freeze.source = source;
+        freeze.freeze_epoch = 1;
+        freeze.deadline_utc_ms = deadline_utc_ms;
+        freeze.conservative_wait_ms = conservative_wait_ms;
+        freeze.wait_generation = conservative_wait_ms > 0 ? 1 : 0;
+        freeze.recorded_utc_ms = deadline_utc_ms > 0 ? wall_ms() : 0;
+        const FrameTimeKind kind = deadline_utc_ms > 0 ? FrameTimeKind::ServerCorrectedUtc : FrameTimeKind::UnknownBootstrap;
+        {
+            ControlPlaneLogSink sink(cp_path_, *ring_, kKeyA);
+            EXPECT_TRUE(sink.append_freeze_epoch_watermark(2, kind).acked());
+            EXPECT_TRUE(sink.append_rate_freeze(freeze, kind).acked());
+        }
+        cp_before_ = file_bytes(cp_path_);  // (Windows does not let anybody read the log while a sink has it open)
+        return freeze;
+    }
+
+    // What the next process would find in it.
+    RateFreezeRestore recorded(RateLimitFreezePayload* known = nullptr) {
+        ControlPlaneLogSink sink(cp_path_, *ring_, kKeyA);
+        EXPECT_TRUE(sink.is_open() && !sink.fenced());
+        RestRateLimitFreeze freeze;
+        DurableRateFreeze durable(freeze, sink);
+        if (known != nullptr) *known = durable.known();
+        return durable.restore();
+    }
+
+    void expect_refused(std::string_view why) {
+        EXPECT_EQ(run(resolve_args(kA.coid), &freeze_sleeper_), exit_code_of(ToolExit::Frozen)) << transcript();
+        EXPECT_TRUE(err_says(why)) << transcript();
+        EXPECT_EQ(limited_.signed_requests, 0);
+        EXPECT_EQ(freeze_sleeper_.freeze_steps, 0) << "it is not waited for";
+        expect_nothing_written();
+    }
+};
+
+TEST_F(ToolFreezeTest, ARecordedFreezeIsWaitedOutBeforeAnythingIsSigned) {
+    const auto freeze = record_freeze(kFreezeSourceTimed429, wall_ms() + 300, 0);
+    EXPECT_EQ(run(resolve_args(kA.coid), &freeze_sleeper_), 0) << transcript();
+    EXPECT_GE(limited_.signed_requests, 4);
+    EXPECT_EQ(limited_.signed_while_frozen, 0);
+    EXPECT_GT(freeze_sleeper_.freeze_steps, 0);
+    EXPECT_GE(wall_ms(), freeze.deadline_utc_ms);
+    EXPECT_TRUE(err_says("FROZEN: the control-plane log records an HTTP 429/418 freeze (epoch 1). No signed request is sent until " +
+                         exchange_time_text(freeze.deadline_utc_ms) + " (exchange time).")) << transcript();
+    EXPECT_TRUE(err_says(" s for the recorded freeze to end, with both logs locked (Ctrl+C ends the tool; nothing is written).")) << transcript();
+    EXPECT_TRUE(err_says("The recorded freeze is over."));
+    EXPECT_EQ(file_bytes(cp_path_), cp_before_) << "what came from the log is not written to it again";
+}
+
+// Recorded without exchange time: every process waits all of it, so one that refused could never serve it.
+TEST_F(ToolFreezeTest, AFreezeWithoutExchangeTimeIsServedInThisProcess) {
+    record_freeze(kFreezeSourceUnnamed429, 0, 300);
+    const auto start = std::chrono::steady_clock::now();
+    EXPECT_EQ(run(resolve_args(kA.coid), &freeze_sleeper_), 0) << transcript();
+    EXPECT_GE(std::chrono::steady_clock::now() - start, std::chrono::milliseconds(300));
+    EXPECT_EQ(limited_.signed_while_frozen, 0);
+    EXPECT_EQ(limited_.time_reads_while_frozen, 0) << "the fence is counted from a reading after the wait";
+}
+
+TEST_F(ToolFreezeTest, AToolThatIsStoppedWhileItWaitsHasSentNothingAndWrittenNothing) {
+    record_freeze(kFreezeSourceUnnamed429, 0, 420'000);
+    freeze_sleeper_.stop_the_tool = true;
+    EXPECT_EQ(run(resolve_args(kA.coid), &freeze_sleeper_), exit_code_of(ToolExit::Internal)) << transcript();
+    EXPECT_TRUE(err_says("No signed request is sent for 420 s after every start (recorded without exchange time).")) << transcript();
+    EXPECT_TRUE(err_says("Waiting 420 s for the recorded freeze to end")) << transcript();
+    EXPECT_TRUE(exchange_.calls.empty());
+    expect_nothing_written();
+}
+
+TEST_F(ToolFreezeTest, APermanentFreezeIsRefusedWithTheCommandThatEndsItAndListStillWorks) {
+    record_freeze(kFreezeSourcePermanent, 0, 0);
+    expect_refused("No signed request is sent until an operator clears the freeze with hy_freeze_clear (the exchange named no end).");
+    EXPECT_TRUE(exchange_.calls.empty()) << "not even the time is asked for";
+
+    EXPECT_EQ(run(list_args(), &freeze_sleeper_), 0) << transcript();
+    EXPECT_TRUE(out_.printed("-> can be resolved")) << transcript();
+    EXPECT_TRUE(exchange_.calls.empty());
+    EXPECT_TRUE(logs_untouched());
+}
+
+TEST_F(ToolFreezeTest, ARecordThatIsNotUnderstoodIsRefused) {
+    record_freeze(kFreezeSourceTimed429, 0, 0);  // it ends, but does not say when
+    expect_refused("No signed request is sent because this program does not understand the record.");
+    EXPECT_FALSE(err_says("hy_freeze_clear")) << "which would refuse it as well";
+    EXPECT_TRUE(exchange_.calls.empty());
+}
+
+TEST_F(ToolFreezeTest, AFreezeThatCannotBeComparedWithTheExchangesTimeIsRefused) {
+    record_freeze(kFreezeSourceTimed418, wall_ms() - 60'000, 0);  // over, if one only knew
+    exchange_.fail_time_from_read = 0;
+    expect_refused("error: the exchange's time could not be read, so nothing says whether this freeze is over. Nothing signed was sent.");
+    EXPECT_EQ(exchange_.calls.size(), 1u) << "the one question for the time";
+
+    // a time the client did not take as its clock is no better
+    exchange_.fail_time_from_read = -1;
+    limited_.publish_time = false;
+    provider_.process_freeze.emplace();
+    err_.lines.clear();
+    expect_refused("error: the exchange's time could not be read");
+}
+
+TEST_F(ToolFreezeTest, AFreezeThatHasPassedDelaysNothing) {
+    record_freeze(kFreezeSourceTimed418, wall_ms() - 60'000, 0);
+    EXPECT_EQ(run(resolve_args(kA.coid), &freeze_sleeper_), 0) << transcript();
+    EXPECT_TRUE(err_says("The recorded HTTP 429/418 freeze has passed on the exchange's clock.")) << transcript();
+    EXPECT_EQ(freeze_sleeper_.freeze_steps, 0);
+}
+
+TEST_F(ToolFreezeTest, AFreezeTheRunMeetsIsRecordedBeforeTheNextRequestWhicheverRequestMetIt) {
+    for (const char* kind : {"account", "order", "allOrders", "openOrders"}) {
+        SCOPED_TRACE(kind);
+        ASSERT_TRUE(fs::create_directory(dir_.path / kind));
+        audit_path_ = (dir_.path / kind / "audit.log").string();
+        cp_path_ = (dir_.path / kind / "control.log").string();
+        ASSERT_NO_FATAL_FAILURE(write_logs(ambiguous_history(kA)));
+        out_.lines.clear();
+        err_.lines.clear();
+
+        provider_.process_freeze.emplace();
+        LimitingExchange first(exchange_, provider_);
+        first.limit_on = kind;
+        first.on_request_after_limit = [&] { EXPECT_GT(fs::file_size(cp_path_), cp_before_.size()) << "a request went out before the record"; };
+        provider_.port = &first;
+        const int code = run(resolve_args(kA.coid), &freeze_sleeper_);
+        EXPECT_GT(code, kResolveExitBase) << transcript();
+        EXPECT_TRUE(err_says("ALERT: the exchange answered HTTP 429/418. No order, cancel or signed query is sent until ")) << transcript();
+        EXPECT_FALSE(err_says("did not take the record")) << transcript();
+        EXPECT_EQ(file_bytes(audit_path_), audit_before_);
+        RateLimitFreezePayload known{};
+        EXPECT_EQ(recorded(&known), RateFreezeRestore::NeedsExchangeTime);
+        EXPECT_EQ(known.source, kFreezeSourceTimed429);
+        EXPECT_GT(known.deadline_utc_ms, wall_ms() + 3'500'000);
+
+        // the next process obeys it
+        provider_.process_freeze.emplace();
+        LimitingExchange second(exchange_, provider_);
+        provider_.port = &second;
+        freeze_sleeper_.stop_the_tool = true;
+        EXPECT_EQ(run(resolve_args(kA.coid), &freeze_sleeper_), exit_code_of(ToolExit::Internal)) << "stopped while it waited";
+        EXPECT_EQ(second.signed_requests, 0);
+        freeze_sleeper_.stop_the_tool = false;
+    }
+}
+
+TEST_F(ToolFreezeTest, ARunThatEndsWithAnExceptionHasRecordedItsFreeze) {
+    limited_.limit_on = "order";
+    limited_.throw_after_limit = true;
+    EXPECT_EQ(run(resolve_args(kA.coid), &freeze_sleeper_), exit_code_of(ToolExit::Internal)) << transcript();
+    EXPECT_EQ(recorded(), RateFreezeRestore::NeedsExchangeTime);
+    EXPECT_EQ(file_bytes(audit_path_), audit_before_);
+}
+
+TEST_F(ToolFreezeTest, AFreezeTheLogDoesNotTakeIsNeverASuccess) {
+    const std::string blocked = cp_path_ + ".cp.tip.tmp";  // a directory here makes the tip anchor write fail on every platform
+    ASSERT_TRUE(fs::create_directory(blocked));
+
+    // The procedure failed anyway: its own code says more.
+    limited_.limit_on = "account";
+    EXPECT_EQ(run(resolve_args(kA.coid), &freeze_sleeper_), exit_code_of(ResolveStatus::AccountUnverified)) << transcript();
+    EXPECT_TRUE(err_says("ALERT: the control-plane log did not take the record of that freeze, so only this process knows it.")) << transcript();
+    EXPECT_EQ(file_bytes(audit_path_), audit_before_);
+}
+
+// The real port cannot do this (after a 429 it fails every read), so this is the rule and not a case that is known to happen.
+TEST_F(ToolFreezeTest, AResolvedOrderWhoseFreezeWasNotRecordedDoesNotExitWithZero) {
+    const std::string blocked = cp_path_ + ".cp.tip.tmp";
+    ASSERT_TRUE(fs::create_directory(blocked));
+    limited_.limit_on = "openOrders";
+    limited_.limit_comes_with_an_answer = true;
+    EXPECT_EQ(run(resolve_args(kA.coid), &freeze_sleeper_), exit_code_of(ToolExit::Frozen)) << transcript();
+    EXPECT_TRUE(out_.printed("result: Resolved (exit code 7)")) << transcript();
+    EXPECT_TRUE(err_says("did not take the record of that freeze")) << transcript();
+}
+
+TEST_F(ToolFreezeTest, OnlyTheStoresOwnControlPlaneLogIsAcceptedForResolving) {
+    // the same log from before the freeze, twice: under another name beside the audit log, and in another directory
+    ASSERT_TRUE(fs::create_directory(dir_.path / "elsewhere"));
+    const std::string own = cp_path_;
+    const std::vector<std::string> others{dir_.file("control-copy.log"), (dir_.path / "elsewhere" / "control.log").string()};
+    for (const std::string& other : others) {
+        fs::copy_file(own, other);
+        fs::copy_file(own + ".cp.tip", other + ".cp.tip");
+    }
+    record_freeze(kFreezeSourcePermanent, 0, 0);
+    for (const std::string& other : others) {
+        SCOPED_TRACE(other);
+        cp_path_ = other;
+        err_.lines.clear();
+        EXPECT_EQ(run(resolve_args(kA.coid), &freeze_sleeper_), exit_code_of(ToolExit::Logs)) << transcript();
+        EXPECT_TRUE(err_says("error: --control-log is not " + own + ", the store's own control-plane log.")) << transcript();
+        EXPECT_TRUE(exchange_.calls.empty());
+        EXPECT_EQ(run(list_args(), &freeze_sleeper_), 0) << "reading the orders needs no such thing: " << transcript();
+    }
+    // another spelling of the right path is the right path
+    cp_path_ = (dir_.path / "elsewhere" / ".." / "control.log").string();
+    EXPECT_EQ(run(resolve_args(kA.coid), &freeze_sleeper_), exit_code_of(ToolExit::Frozen)) << transcript();
 }

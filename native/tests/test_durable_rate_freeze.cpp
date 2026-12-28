@@ -616,7 +616,16 @@ TEST(DurableRateFreezeText, TheEndIsReadableAndRoundedUp) {
     EXPECT_EQ(rate_freeze_end_text(payload(3, 0, 420'000)), "for 420 s after every start (recorded without exchange time)");
     EXPECT_EQ(rate_freeze_end_text(payload(0, 1'798'365'605'000, 420'001)),
               "until 2026-12-27 10:00:05 UTC (exchange time), and for 421 s after every start (recorded without exchange time)");
-    EXPECT_EQ(rate_freeze_end_text(payload(2, 1'798'365'605'000, 420'000)), "until an operator clears the freeze (the exchange named no end)");
+    EXPECT_EQ(rate_freeze_end_text(payload(2, 1'798'365'605'000, 420'000)), "until an operator clears the freeze with hy_freeze_clear (the exchange named no end)");
+}
+
+TEST(DurableRateFreezeText, WhatARecordMeansForTheStart) {
+    EXPECT_EQ(recorded_freeze_text(RateFreezeRestore::Frozen, payload(3, 0, 420'000, 7)),
+              "FROZEN: the control-plane log records an HTTP 429/418 freeze (epoch 7). No signed request is sent for 420 s after every start (recorded without "
+              "exchange time).");
+    EXPECT_EQ(recorded_freeze_text(RateFreezeRestore::NotUnderstood, payload(9, 0, 0, 7)),
+              "FROZEN: the control-plane log records an HTTP 429/418 freeze (epoch 7). No signed request is sent because this program does not understand the "
+              "record.");
 }
 
 TEST(DurableRateFreezeCost, LookingForSomethingNewAllocatesNothing) {

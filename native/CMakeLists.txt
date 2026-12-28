@@ -2163,6 +2163,7 @@ if(HY_BUILD_TESTS)
         # And across a restart: a process that is answered 429/418 and leaves through std::_Exit, and new processes over the same store, which must not sign
         # anything until the wait is over. A real client, a local TLS exchange, a store made by hy_r6_prepare_drill; the harness binary and
         # hy_operator_resolve run over the same store, up to the point where they would need credentials; hy_freeze_clear ends a permanent freeze of it.
+        # The operator-tool scenarios run what hy_operator_resolve runs when it resolves an order, with its connection going to the local exchange.
         add_executable(rate_freeze_crash_probe tests/helpers/rate_freeze_crash_probe.cpp)
         target_link_libraries(rate_freeze_crash_probe PRIVATE
             hengyuan_dataplane Boost::system OpenSSL::SSL OpenSSL::Crypto ${HY_OPENSSL_WIN32_LIBS} Threads::Threads)
@@ -2194,6 +2195,12 @@ if(HY_BUILD_TESTS)
         hengyuan_rate_freeze_restart_test(RateFreezeRestartNoExchangeTime no-exchange-time)
         hengyuan_rate_freeze_restart_test(RateFreezeRestartWaitedOut waited-out)
         hengyuan_rate_freeze_restart_test(RateFreezeCrashBeforeTheRecord crash-before-the-record)
+        hengyuan_rate_freeze_restart_test(RateFreezeOperatorToolFrozen operator-tool-frozen)
+        hengyuan_rate_freeze_restart_test(RateFreezeOperatorToolNoExchangeTime operator-tool-no-exchange-time)
+        hengyuan_rate_freeze_restart_test(RateFreezeOperatorToolPermanent operator-tool-permanent)
+        hengyuan_rate_freeze_restart_test(RateFreezeOperatorToolWaits operator-tool-waits)
+        hengyuan_rate_freeze_restart_test(RateFreezeOperatorToolAnswered429 operator-tool-answered-429)
+        hengyuan_rate_freeze_restart_test(RateFreezeOperatorToolAnswered418 operator-tool-answered-418)
 
     endif()
 

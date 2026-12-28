@@ -808,10 +808,7 @@ bool pass_recorded_freeze(RateFreezeRestore state, const DurableRateFreeze& dura
         std::puts("The recorded HTTP 429/418 freeze has passed on the exchange's clock.");
         return true;
     }
-    const std::string end = state == RateFreezeRestore::NotUnderstood ? "because this program does not understand the record"
-                                                                      : rate_freeze_end_text(durable.known());
-    std::fprintf(stderr, "FROZEN: the control-plane log records an HTTP 429/418 freeze (epoch %" PRIu32 "). No signed request is sent %s.\n",
-                 durable.known().freeze_epoch, end.c_str());
+    std::fprintf(stderr, "%s\n", recorded_freeze_text(state, durable.known()).c_str());
     if (cancel_only) {
         std::fputs("--cancel-only cannot cancel anything while the freeze lasts. Cancel open orders on the exchange itself (website or app).\n", stderr);
     }
@@ -858,13 +855,11 @@ public:
         if (!durable_) return true;
         const RateFreezePersist result = durable_->persist(clock_);
         if (result != RateFreezePersist::NothingNew) {
-            std::fprintf(stderr, "ALERT: the exchange answered HTTP 429/418. No order, cancel or signed query is sent %s.%s\n",
-                         rate_freeze_end_text(durable_->known()).c_str(),
+            std::fprintf(stderr, "%s%s\n", met_freeze_text(durable_->known()).c_str(),
                          cancel_only_ ? " This run cannot cancel until then: cancel open orders on the exchange itself (website or app)." : "");
         }
         if (result == RateFreezePersist::Failed) {
-            std::fputs("ALERT: the control-plane log did not take the record of that freeze, so only this process knows it. It sends nothing signed any more. "
-                       "Do not start any program that signs for this account before the time above, and find out why the log cannot be written.\n", stderr);
+            std::fprintf(stderr, "%.*s\n", static_cast<int>(kFreezeNotRecordedText.size()), kFreezeNotRecordedText.data());
         }
         return !durable_->failed();
     }

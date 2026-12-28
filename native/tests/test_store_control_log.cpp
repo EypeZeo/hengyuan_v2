@@ -149,6 +149,10 @@ protected:
                                                         operator_resolution::ConsolePort&) override {
                 return nullptr;
             }
+            RestRateLimitFreeze& freeze() noexcept override { return freeze_; }
+            const ClockOffsetPublisher& clock() noexcept override { return clock_; }
+            RestRateLimitFreeze freeze_;
+            ClockOffsetPublisher clock_;
         } exchange;
         operator_resolution::testing::FakeWorld world;
         operator_resolution::testing::FakeSleeper sleeper(world);

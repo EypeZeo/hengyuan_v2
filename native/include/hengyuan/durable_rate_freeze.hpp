@@ -44,6 +44,7 @@
 #include <cstdio>
 #include <limits>
 #include <string>
+#include <string_view>
 
 namespace hy {
 
@@ -269,7 +270,7 @@ inline std::string exchange_time_text(std::int64_t utc_ms) {
 
 // When a freeze ends, in words that follow "no signed request is sent".
 inline std::string rate_freeze_end_text(const RateLimitFreezePayload& freeze) {
-    if (freeze.source == kFreezeSourcePermanent) return "until an operator clears the freeze (the exchange named no end)";
+    if (freeze.source == kFreezeSourcePermanent) return "until an operator clears the freeze with hy_freeze_clear (the exchange named no end)";
     std::string text;
     if (freeze.deadline_utc_ms > 0) text = "until " + exchange_time_text(freeze.deadline_utc_ms) + " (exchange time)";
     if (freeze.conservative_wait_ms > 0) {
@@ -279,5 +280,21 @@ inline std::string rate_freeze_end_text(const RateLimitFreezePayload& freeze) {
     }
     return text.empty() ? "until its end is known" : text;
 }
+
+// What a program says before it signs anything, when restore() found a freeze that still holds (every state but NoFreeze and Served).
+inline std::string recorded_freeze_text(RateFreezeRestore state, const RateLimitFreezePayload& freeze) {
+    return "FROZEN: the control-plane log records an HTTP 429/418 freeze (epoch " + std::to_string(freeze.freeze_epoch) + "). No signed request is sent " +
+           (state == RateFreezeRestore::NotUnderstood ? "because this program does not understand the record" : rate_freeze_end_text(freeze)) + ".";
+}
+
+// What it says when persist() found a new one, whatever became of the record.
+inline std::string met_freeze_text(const RateLimitFreezePayload& freeze) {
+    return "ALERT: the exchange answered HTTP 429/418. No order, cancel or signed query is sent " + rate_freeze_end_text(freeze) + ".";
+}
+
+// And, after that line, when persist() answered Failed.
+inline constexpr std::string_view kFreezeNotRecordedText =
+    "ALERT: the control-plane log did not take the record of that freeze, so only this process knows it. It sends nothing signed any more. "
+    "Do not start any program that signs for this account before the time above, and find out why the log cannot be written.";
 
 }  // namespace hy

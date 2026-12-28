@@ -6,11 +6,15 @@
 // ahead of this machine's by almost as much as sync_clock() accepts. Hours of difference are in test_durable_rate_freeze.cpp. The credentials are
 // synthetic (bound_test_credentials.hpp).
 //
+// `operator-tool` is hy_operator_resolve over the store: run_operator_tool() with the real provider, credentials loader and client, whose connection goes
+// to the local exchange. (The binary itself is never run in resolve mode here: it would connect to the real exchange if it did not stop in time.)
+//
 // It is also the Owner's signer for the store of the hy_freeze_clear scenario: a throwaway P-256 key in the scratch directory.
 //
 // std::_Exit ends the process without destructors. It is not a forced kill from outside and says nothing about power loss.
 #include <hengyuan/binance_private_rest.hpp>
 #include <hengyuan/durable_rate_freeze.hpp>
+#include <hengyuan/operator_resolution_real_exchange.hpp>
 #include <hengyuan/spot_owner_key_store.hpp>
 #include <hengyuan/store_control_log.hpp>
 
@@ -23,7 +27,9 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
@@ -35,6 +41,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <vector>
 
 using namespace hy;
 namespace fs = std::filesystem;
@@ -110,6 +117,9 @@ public:
         BinancePrivateRestClientTestHooks::use_loopback(*client, fixture("test_leaf_cert_testnet_host.pem"));
         return client;
     }
+
+    std::string port() const { return std::to_string(server_.port()); }
+    static std::string certificate() { return fixture("test_leaf_cert_testnet_host.pem"); }
 
     std::size_t signed_requests() const {
         const auto all = server_.requests();
@@ -239,6 +249,88 @@ int restarted(const fs::path& directory, std::string_view expected) {
     return 0;
 }
 
+namespace tool = operator_resolution;
+
+// hy_operator_resolve's provider, connected to the local exchange.
+class LocalProvider final : public tool::ExchangeProvider {
+public:
+    explicit LocalProvider(const Exchange& exchange) : real_(config(exchange), tool::TrustStoreCheck::Skip) {}
+    tool::ExchangeReadPort* open(const tool::ToolOptions& options, tool::SleepPort& sleeper, tool::ConsolePort& err) override {
+        tool::ExchangeReadPort* const port = real_.open(options, sleeper, err);
+        if (port) BinancePrivateRestClientTestHooks::use_loopback(*real_.client(), Exchange::certificate());
+        return port;
+    }
+    RestRateLimitFreeze& freeze() noexcept override { return real_.freeze(); }
+    const ClockOffsetPublisher& clock() noexcept override { return real_.clock(); }
+
+private:
+    static PrivateRestConfig config(const Exchange& exchange) {
+        PrivateRestConfig c;
+        c.port = exchange.port();
+        return c;
+    }
+    tool::RealExchangeProvider real_;
+};
+
+// Waits like the tool does. With `stop_in_freeze` the first step of waiting out a freeze is the end of the process, as if the operator pressed Ctrl+C.
+class ToolSleeper final : public tool::SleepPort {
+public:
+    ToolSleeper(LocalProvider& provider, const Exchange& exchange, bool stop_in_freeze)
+        : provider_(provider), exchange_(exchange), stop_in_freeze_(stop_in_freeze) {}
+    void sleep_for(std::chrono::milliseconds duration) override {
+        if (stop_in_freeze_ && provider_.freeze().frozen()) {
+            REQUIRE(exchange_.signed_requests() == 0);
+            std::cout << "leaving the tool while it waits" << std::endl;
+            std::_Exit(kCrashExit);
+        }
+        std::this_thread::sleep_for(duration);
+    }
+
+private:
+    LocalProvider& provider_;
+    const Exchange& exchange_;
+    bool stop_in_freeze_;
+};
+
+// operator-tool <store> <client order id> <status> <retry-after or -> <signed requests> <stop|wait>
+// The exchange answers the account request, the first signed one, with `status`: 200 is another account than the store's, where the tool stops as well,
+// before its own wait of 270 s. Exits with the tool's exit code.
+int operator_tool(const fs::path& directory, std::string_view order, int status, std::string_view retry_after, std::size_t signed_requests,
+                  bool stop_in_freeze) {
+    const std::string credentials = (directory.parent_path() / "operator.env").string();
+    {
+        std::ofstream out(credentials, std::ios::trunc);
+        out << "HENGYUAN_OPERATOR_TESTNET_API_KEY=" << std::string(64, 'k') << "\nHENGYUAN_OPERATOR_TESTNET_API_SECRET=" << std::string(64, 's') << '\n';
+        out.close();
+        REQUIRE(out.good());
+        fs::permissions(credentials, fs::perms::owner_read | fs::perms::owner_write);
+    }
+    constexpr std::string_view kOtherAccount = R"({"uid":72,"balances":[],"permissions":["SPOT"]})";
+    Exchange exchange(status == 200 ? "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(kOtherAccount.size()) +
+                                          "\r\nConnection: close\r\n\r\n" + std::string(kOtherAccount)
+                                    : http_answer(status, retry_after));
+    LocalProvider provider(exchange);
+    ToolSleeper sleeper(provider, exchange, stop_in_freeze);
+    tool::StdConsole out(stdout);
+    tool::StdConsole err(stderr);
+    tool::ToolEnvironment environment{out, err, sleeper, provider};
+    const std::string audit_log = (directory / "audit.log").string(), control_log = (directory / "control.log").string();
+    const std::string kek = (directory / "operator.kek").string(), keys = (directory / "audit.keys").string();
+    const std::vector<std::string_view> arguments{"--audit-log", audit_log, "--control-log", control_log, "--kek-file", kek, "--key-file", keys,
+                                                  "--audit-key-id", "1", "--control-key-id", "1", "--coid", order, "--env", "testnet", "--uid", "71",
+                                                  "--operator", "probe", "--credentials-file", credentials};
+    const int code = tool::run_operator_tool(arguments, environment);
+    REQUIRE(exchange.signed_requests() == signed_requests);
+    if (status != 200) {  // for `restarted`, as in answered()
+        std::ofstream end(directory.parent_path() / "freeze-end.txt", std::ios::trunc);
+        end << freeze_end_wall_ms(provider.freeze()) << '\n';
+        end.close();
+        REQUIRE(end.good());
+    }
+    std::fflush(nullptr);
+    return code;
+}
+
 std::string file_bytes(const fs::path& path) {
     std::ifstream in(path, std::ios::binary);
     REQUIRE(in.good());
@@ -298,6 +390,10 @@ int main(int argc, char* argv[]) {
             return answered(store, std::atoi(argv[3]), argv[4], std::string_view(argv[5]) == "clock", std::string_view(argv[6]) == "recorded");
         }
         if (g_phase == "restarted" && argc == 4) return restarted(store, argv[3]);
+        if (g_phase == "operator-tool" && argc == 8) {
+            return operator_tool(store, argv[3], std::atoi(argv[4]), argv[5], static_cast<std::size_t>(std::atoi(argv[6])),
+                                 std::string_view(argv[7]) == "stop");
+        }
         if (g_phase == "owner-key" && argc == 3) return make_owner_key(argv[2]);
         if (g_phase == "sign" && argc == 5) return sign(argv[2], argv[3], argv[4]);
         std::cerr << "unknown arguments\n";
