@@ -68,7 +68,7 @@ A pending cancel that stays without a final answer for 5 sent queries and 5 seco
 
 `hy_freeze_clear` records in `control.log` that a freeze without an end is over. It is an offline tool: it needs no credentials and sends nothing. **It does not lift a ban and cannot tell whether there still is one.** If the ban is not over, the next process is answered 418 again and freezes again, and requests during a ban can make it longer.
 
-First make sure that the ban of this address is over. Do not find out by sending requests from it. Ask the exchange, or wait: it documents bans of 2 minutes to 3 days, so three days in which nothing at all is sent from that address cover the longest. Stop every process that uses the store; the tool refuses to run beside one.
+First confirm with the exchange that the ban of this address is over: the text you sign says that you did. Do not find out by sending requests from that address. Waiting is not a confirmation. The exchange documents bans of 2 minutes to 3 days, so send nothing at all from that address for at least three days if you cannot get an answer sooner, and still ask before you sign. Stop every process that uses the store; the tool refuses to run beside one.
 
 Once per store, enroll the P-256 public key (DER SubjectPublicKeyInfo) that may do this. It has its own registration, `<log>.owner-freeze.pub`; the keys enrolled for cancel, reset and scope do not count, and an existing registration is never replaced.
 
