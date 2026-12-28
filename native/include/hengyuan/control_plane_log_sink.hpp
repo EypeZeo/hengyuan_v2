@@ -10,29 +10,40 @@
 // two safety-critical recovery fold rules, below, and sharing DurableLogStore
 // with DurableAuditSink instead of duplicating its platform code).
 //
-// SCOPE -- MECHANICS ONLY, EXPLICITLY NOT BUSINESS RULES:
-//   Every append_* method here durably persists whatever valid-shaped
+// SCOPE -- MECHANICS ONLY, EXPLICITLY NOT BUSINESS RULES, WITH ONE EXCEPTION
+// (append_freeze_clear, below):
+//   Every other append_* method here durably persists whatever valid-shaped
 //   payload it is given (fsync, hash-chained v4 frame, tip-anchor, a real
 //   per-frame KeyRing key lookup) and Acks -- it does NOT implement the
 //   elaborate cross-frame "MUST reject if..." validation documented in each
 //   method's own SPEC-METHOD comment in durable_control_plane.hpp:
 //     - append_freeze_probe_attempt: attempt_ordinal no-gap enforcement,
 //       purpose-vs-clock-state gating, folded-wait-vs-Satisfied cross-check
-//     - append_freeze_clear/append_freeze_wait_satisfied: wait_generation
-//       sequencing at APPEND time (recover_control_plane below DOES gate
-//       wait_generation, but only at recovery, not at append)
+//     - append_freeze_wait_satisfied: wait_generation sequencing at APPEND
+//       time (recover_control_plane below DOES gate wait_generation, but only
+//       at recovery, not at append)
 //     - append_compacted_*: compaction-session/baseline verification (moot
 //       here -- see supports_compaction() below, this class never runs them)
 //   This is a deliberate, user-confirmed gap -- not silently done. A future
 //   round implements the append-time causal checks; this round is the
 //   durable-mechanics foundation they will sit on top of.
 //
+//   THE EXCEPTION: append_freeze_clear writes a clear only if
+//   freeze_clear_rules.hpp calls it legal for the freeze and the log position
+//   of that moment; otherwise Failed, nothing written, not fenced. A clear is
+//   the one record here that makes a process send MORE than it would without
+//   it, so a wrong one must not become durable. What the rule does not check
+//   (the Owner's signature, the store uuid, any clock) is listed there.
+//
 // THREE SAFETY-CRITICAL RECOVERY FOLD RULES (the one piece of "business logic"
 // this round DOES implement, because leaving it out was judged a real
 // security hole, not a scope simplification -- see recover_control_plane()):
 //   1. A FreezeClear frame retracts out_has_freeze for the RateLimitFreeze
 //      epoch it clears -- a pure latest-frame-wins fold would otherwise
-//      report an already-cleared freeze as still active after a restart.
+//      report an already-cleared freeze as still active after a restart. It
+//      does so only if it passes the same rule as at append time. One that
+//      does not is no clear: the freeze stays in force, out_latest_clear /
+//      out_has_clear do not report it, recovered_refused_clears() counts it.
 //   2. out_has_wait_satisfied requires wait_generation to match the folded
 //      freeze's wait_generation (and be > 0) -- otherwise a stale, prior-
 //      generation WaitSatisfied frame would be misread as current evidence.
@@ -44,11 +55,12 @@
 //      "one active episode" rule: they are folded into the same aggregate,
 //      out_uncleared_epoch_count says 2 ("more than one"), and no later
 //      FreezeClear or WaitSatisfied frame is credited to that aggregate --
-//      it can no longer be told apart by epoch.
+//      it can no longer be told apart by epoch. Nothing in this code base
+//      ends that state: it stays a freeze.
 //   Everything else recover_control_plane folds is naive latest-frame-wins
-//   with NO other cross-frame reasoning (out_has_wait_arm, whether a
-//   FreezeClear was a legal one, etc.) -- see the method's own comment for
-//   the complete, explicitly disclosed list of what's NOT done.
+//   with NO other cross-frame reasoning (out_has_wait_arm, etc.) -- see the
+//   method's own comment for the complete, explicitly disclosed list of
+//   what's NOT done.
 //
 // KEY SELECTION: active_key_id is a constructor parameter; rotate_active_key()
 // (Phase 4, docs/SPEC_INVARIANTS.md) is the ONE place it is ever reassigned,
@@ -100,6 +112,7 @@
                                               // OrderEvent-specific, no need for a third copy
 #include <hengyuan/durable_control_plane.hpp>
 #include <hengyuan/durable_log_store.hpp>
+#include <hengyuan/freeze_clear_rules.hpp>
 #include <hengyuan/key_ring.hpp>
 #include <hengyuan/secure_wipe.hpp>
 
@@ -203,6 +216,17 @@ public:
     // How many symbol-registry snapshot frames the recovery scan read.
     std::uint64_t recovered_snapshot_count() const noexcept { return fold_.snapshot_count; }
 
+    // The uncleared freeze as of now: what recovery read plus every freeze and clear acknowledged since. (recover_control_plane() keeps reporting what
+    // recovery read.) Meaningful only when recovery came back Clean/Recovered.
+    const ActiveFreeze& active_freeze() const noexcept { return live_freeze_; }
+    // The last record of the log, which a FreezeClear has to name. nullopt for a log that holds none, or whose recovery failed.
+    std::optional<ControlLogTip> tip() const noexcept {
+        if (fenced_ || next_sequence_ == 0) return std::nullopt;
+        return ControlLogTip{next_sequence_ - 1, tip_mac_};
+    }
+    // FreezeClear frames recovery read and ignored because they were not legal where they stand. No writer of this repo produces one.
+    std::uint64_t recovered_refused_clears() const noexcept { return fold_.refused_clears; }
+
     // Capability gate for the 2 compaction-only methods below -- callers
     // MUST check this before calling them. Always false: there is no
     // CompactionSourceBaseline/compaction-session machinery anywhere in this
@@ -264,12 +288,14 @@ public:
     AuditAppendResult append_rate_freeze(const RateLimitFreezePayload& freeze,
                                          FrameTimeKind time_kind) noexcept override {
         const std::int64_t recorded_utc_ms = time_kind == FrameTimeKind::UnknownBootstrap ? 0 : freeze.recorded_utc_ms;
-        return append_generic(kRateLimitFreezeFrameSize, [&](std::span<std::byte> out, std::uint32_t key_id,
-                                                               std::uint64_t seq,
-                                                               std::span<const std::byte, kMacLen> prev,
-                                                               std::span<const std::byte> key) {
+        const auto result = append_generic(kRateLimitFreezeFrameSize, [&](std::span<std::byte> out, std::uint32_t key_id,
+                                                                            std::uint64_t seq,
+                                                                            std::span<const std::byte, kMacLen> prev,
+                                                                            std::span<const std::byte> key) {
             return encode_rate_limit_freeze_frame(out, key_id, seq, time_kind, recorded_utc_ms, freeze, prev, key);
         });
+        if (result.acked()) live_freeze_.add(freeze);
+        return result;
     }
 
     AuditAppendResult append_compacted_freeze_snapshot(const RateLimitFreezePayload&, FrameTimeKind,
@@ -351,14 +377,18 @@ public:
         });
     }
 
+    // Refused -- Failed, nothing written, not fenced -- unless freeze_clear_rules.hpp calls the clear legal here and now.
     AuditAppendResult append_freeze_clear(const FreezeClearPayload& clear, FrameTimeKind time_kind) noexcept override {
         const std::int64_t recorded_utc_ms = 0;
-        return append_generic(kFreezeClearFrameSize, [&](std::span<std::byte> out, std::uint32_t key_id,
-                                                          std::uint64_t seq,
-                                                          std::span<const std::byte, kMacLen> prev,
-                                                          std::span<const std::byte> key) {
+        const auto result = append_generic(kFreezeClearFrameSize, [&](std::span<std::byte> out, std::uint32_t key_id,
+                                                                       std::uint64_t seq,
+                                                                       std::span<const std::byte, kMacLen> prev,
+                                                                       std::span<const std::byte> key) -> std::size_t {
+            if (check_freeze_clear(live_freeze_, clear, tip_before(seq, prev), key_id, key) != FreezeClearCheck::Legal) return 0;
             return encode_freeze_clear_frame(out, key_id, seq, time_kind, recorded_utc_ms, clear, prev, key);
         });
+        if (result.acked()) live_freeze_.end();
+        return result;
     }
 
     AuditAppendResult append_freeze_wait_arm(const FreezeWaitArmPayload& arm, FrameTimeKind time_kind) noexcept override {
@@ -417,11 +447,11 @@ public:
                                               FreezeWaitSatisfiedPayload& out_wait_satisfied,
                                               bool& out_has_wait_satisfied, FreezeWaitArmPayload& out_wait_arm,
                                               bool& out_has_wait_arm) noexcept override {
-        out_active_freeze = fold_.active_freeze;
-        out_has_freeze = fold_.has_freeze;
-        out_permanent_latch = fold_.has_freeze && freeze_source_severity(fold_.active_freeze.source) >=
-                                                      freeze_source_severity(kFreezeSourcePermanent);
-        out_uncleared_epoch_count = !fold_.has_freeze ? std::uint8_t{0} : fold_.several_uncleared_epochs ? std::uint8_t{2} : std::uint8_t{1};
+        out_active_freeze = fold_.freeze.folded;
+        out_has_freeze = fold_.freeze.active;
+        out_permanent_latch = fold_.freeze.active && freeze_source_severity(fold_.freeze.folded.source) >=
+                                                         freeze_source_severity(kFreezeSourcePermanent);
+        out_uncleared_epoch_count = !fold_.freeze.active ? std::uint8_t{0} : fold_.freeze.several_epochs ? std::uint8_t{2} : std::uint8_t{1};
         out_weights = fold_.weights;
         out_has_weights = fold_.has_weights;
         out_usage = fold_.usage;
@@ -443,7 +473,7 @@ public:
         // and is > 0 -- a stale cross-generation frame must never read as
         // current evidence.
         out_wait_satisfied = fold_.wait_satisfied;
-        out_has_wait_satisfied = fold_.has_wait_satisfied_raw && out_has_freeze && !fold_.several_uncleared_epochs &&
+        out_has_wait_satisfied = fold_.has_wait_satisfied_raw && out_has_freeze && !fold_.freeze.several_epochs &&
                                   fold_.wait_satisfied.wait_generation == out_active_freeze.wait_generation &&
                                   fold_.wait_satisfied.wait_generation > 0;
 
@@ -466,6 +496,13 @@ private:
     static_assert(kMaxFixedFrameBytes >= kRateLimitUsageSnapshotFrameSize);
     static_assert(kMaxFixedFrameBytes >= kOperatorOverrideFrameSize);
     static_assert(kMaxFixedFrameBytes >= kGenerationBridgeFrameSize);
+
+    // The record directly before the one with sequence number `seq`. For the first record of a log it names nothing, and no freeze is active there.
+    static ControlLogTip tip_before(std::uint64_t seq, std::span<const std::byte, kMacLen> prev_mac) noexcept {
+        ControlLogTip tip{seq - 1, {}};
+        std::memcpy(tip.mac.data(), prev_mac.data(), prev_mac.size());
+        return tip;
+    }
 
     static AuditAppendResult failed_result() noexcept {
         AuditAppendResult r{};
@@ -547,9 +584,7 @@ private:
     struct FoldState {
         std::array<SymbolNameSlot, kMaxSymbols> symbol_names{};  // D5 / R3-0, see fold_symbol_names()
         std::uint64_t snapshot_count{0};
-        RateLimitFreezePayload active_freeze{};
-        bool has_freeze{false};
-        bool several_uncleared_epochs{false};  // active_freeze then aggregates more than one epoch
+        ActiveFreeze freeze{};
         EndpointWeightConfig weights{};
         bool has_weights{false};
         RateLimitUsageSnapshotPayload usage{};
@@ -560,8 +595,9 @@ private:
         bool has_freeze_epoch_watermark{false};
         std::array<FreezeProbeAttemptPayload, 8> probe_ring{};
         std::size_t probe_count{0};
-        FreezeClearPayload latest_clear{};
+        FreezeClearPayload latest_clear{};  // the latest LEGAL one
         bool has_clear{false};
+        std::uint64_t refused_clears{0};
         FreezeWaitSatisfiedPayload wait_satisfied{};
         bool has_wait_satisfied_raw{false};  // existence-only; generation-gated at read time (see recover_control_plane)
         FreezeWaitArmPayload wait_arm{};
@@ -706,13 +742,7 @@ private:
                         return RecoveryScanStatus::Corrupt;
                     }
                     // Safety-critical rule 3: every frame of an uncleared epoch counts.
-                    if (!fold_.has_freeze) {
-                        fold_.active_freeze = f.payload;
-                        fold_.has_freeze = true;
-                    } else {
-                        if (f.payload.freeze_epoch != fold_.active_freeze.freeze_epoch) fold_.several_uncleared_epochs = true;
-                        fold_rate_limit_freeze(fold_.active_freeze, f.payload);
-                    }
+                    fold_.freeze.add(f.payload);
                     frame_mac = f.mac;
                     dispatched_ok = true;
                     break;
@@ -738,13 +768,17 @@ private:
                     if (f.sequence_number != expected_seq || f.prev_mac != running_prev_mac) {
                         return RecoveryScanStatus::Corrupt;
                     }
-                    fold_.latest_clear = f.payload;
-                    fold_.has_clear = true;
                     // Safety-critical rule 1: retract out_has_freeze for the
-                    // epoch this clear frame terminates.
-                    if (fold_.has_freeze && !fold_.several_uncleared_epochs &&
-                        f.payload.freeze_epoch == fold_.active_freeze.freeze_epoch) {
-                        fold_.has_freeze = false;
+                    // epoch this clear frame terminates -- if it is a legal clear.
+                    // An authentic frame that is not leaves the log readable and the
+                    // freeze in force.
+                    if (check_freeze_clear(fold_.freeze, f.payload, tip_before(f.sequence_number, f.prev_mac), f.key_id, key) ==
+                        FreezeClearCheck::Legal) {
+                        fold_.latest_clear = f.payload;
+                        fold_.has_clear = true;
+                        fold_.freeze.end();
+                    } else {
+                        ++fold_.refused_clears;
                     }
                     frame_mac = f.mac;
                     dispatched_ok = true;
@@ -921,6 +955,7 @@ private:
 
         next_sequence_ = expected_seq;
         tip_mac_ = last_mac;
+        live_freeze_ = fold_.freeze;
         return RecoveryScanStatus::Recovered;
     }
 
@@ -979,7 +1014,8 @@ private:
     std::array<std::byte, kMacLen> tip_mac_{};
     std::uint64_t torn_tail_bytes_{0};
 
-    FoldState fold_{};
+    FoldState fold_{};           // what recovery read; not changed afterwards
+    ActiveFreeze live_freeze_{};  // fold_.freeze, kept up to date by the appends: what append_freeze_clear() judges by
 };
 
 }  // namespace hy
