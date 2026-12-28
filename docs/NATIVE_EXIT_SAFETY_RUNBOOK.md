@@ -60,7 +60,11 @@ While a freeze lasts `--cancel-only` cannot cancel anything: cancel open orders 
 
 If the log could not take the record, the process prints `ALERT: the control-plane log did not take the record of that freeze`, sends nothing signed any more and keeps running until the wait or its run time is over, because it holds the only copy. It then exits with code 2. Note the time it prints, start nothing that signs for this account before then, and find out why the log cannot be written. A process that is killed between the answer and the record forgets the freeze.
 
-#### Clear a permanent 418 freeze
+For Spot Testnet use `TESTNET` in both commands and its independent account, log and key. The credentials file uses `HENGYUAN_BINANCE_LIVE_API_KEY` and `HENGYUAN_BINANCE_LIVE_SECRET` in Production, or `HENGYUAN_BINANCE_TESTNET_API_KEY` and `HENGYUAN_BINANCE_TESTNET_SECRET` in Testnet. For a working order the process prints the payload and corresponding signature paths. Sign that payload using the registered hardware key and write the signature to the printed path. The process installs the grant in memory and handles one claimed cancellation before exiting. To recover after an interruption, start the same cancellation command against the same log. Existing pending attempts are reconciled without a signature. New attempts require a signature for the current activation.
+
+A pending cancel that stays without a final answer for 5 sent queries and 5 seconds (or 15 seconds) is reported as `CANCEL_UNKNOWN`. When the process also has a signed grant for this activation, and there is no new working order to cancel, it records the attempt and sends the same DELETE again (same order ID and cancel ID), at most once per run, and only if the exchange still shows the order working. Without a signature it only reports the order. A rejected or unanswered resend leaves the cancel pending; run the command again to reconcile it, or cancel the order in Binance. A log that holds a resend cannot be opened by builds older than the resend support. The resend has not been exercised on Testnet.
+
+### Clear a permanent 418 freeze
 
 `hy_freeze_clear` records in `control.log` that a freeze without an end is over. It is an offline tool: it needs no credentials and sends nothing. **It does not lift a ban and cannot tell whether there still is one.** If the ban is not over, the next process is answered 418 again and freezes again, and requests during a ban can make it longer.
 
@@ -90,10 +94,6 @@ A signature is good for one clear of this freeze in this store. The tool refuses
 Exit code 3 (`NOT CONFIRMED`) means that the disk did not confirm the record. Find out why the log cannot be written, then run `request` again: `the store has no freeze to clear` means that the clear is there.
 
 The hour is counted on this machine's clock, because an offline tool has no exchange time. What keeps an old signature from working is the last record of the log. This has been tested with throwaway keys over local stores and a local TLS server, never after a real ban.
-
-For Spot Testnet use `TESTNET` in both commands and its independent account, log and key. The credentials file uses `HENGYUAN_BINANCE_LIVE_API_KEY` and `HENGYUAN_BINANCE_LIVE_SECRET` in Production, or `HENGYUAN_BINANCE_TESTNET_API_KEY` and `HENGYUAN_BINANCE_TESTNET_SECRET` in Testnet. For a working order the process prints the payload and corresponding signature paths. Sign that payload using the registered hardware key and write the signature to the printed path. The process installs the grant in memory and handles one claimed cancellation before exiting. To recover after an interruption, start the same cancellation command against the same log. Existing pending attempts are reconciled without a signature. New attempts require a signature for the current activation.
-
-A pending cancel that stays without a final answer for 5 sent queries and 5 seconds (or 15 seconds) is reported as `CANCEL_UNKNOWN`. When the process also has a signed grant for this activation, and there is no new working order to cancel, it records the attempt and sends the same DELETE again (same order ID and cancel ID), at most once per run, and only if the exchange still shows the order working. Without a signature it only reports the order. A rejected or unanswered resend leaves the cancel pending; run the command again to reconcile it, or cancel the order in Binance. A log that holds a resend cannot be opened by builds older than the resend support. The resend has not been exercised on Testnet.
 
 ### Register a production reset key
 
