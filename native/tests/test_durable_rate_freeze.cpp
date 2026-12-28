@@ -194,7 +194,9 @@ TEST(DurableRateFreezeWrites, ANewFreezeIsAWatermarkAndThenAnExchangeTimeDeadlin
         const bool worse_kind = row.source == 3;
         EXPECT_EQ(durable.persist(clock), worse_kind ? RateFreezePersist::Recorded : RateFreezePersist::NothingNew) << what;
         ASSERT_EQ(log.frames.size(), worse_kind ? 3u : 2u) << what;
-        if (worse_kind) EXPECT_EQ(log.frames[2].freeze.source, 0) << what;
+        if (worse_kind) {
+            EXPECT_EQ(log.frames[2].freeze.source, 0) << what;
+        }
     }
 }
 
