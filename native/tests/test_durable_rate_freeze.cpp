@@ -190,8 +190,11 @@ TEST(DurableRateFreezeWrites, ANewFreezeIsAWatermarkAndThenAnExchangeTimeDeadlin
 
         EXPECT_EQ(durable.persist(clock), RateFreezePersist::NothingNew) << what << ": written once";
         answer(freeze, 429, "1");
-        EXPECT_EQ(durable.persist(clock), RateFreezePersist::NothingNew) << what << ": a shorter wait adds nothing";
-        EXPECT_EQ(log.frames.size(), 2u) << what;
+        // A shorter wait adds nothing, unless it names a worse kind than the record does: a named 429 outranks one that named no wait (L4 7.3.1).
+        const bool worse_kind = row.source == 3;
+        EXPECT_EQ(durable.persist(clock), worse_kind ? RateFreezePersist::Recorded : RateFreezePersist::NothingNew) << what;
+        ASSERT_EQ(log.frames.size(), worse_kind ? 3u : 2u) << what;
+        if (worse_kind) EXPECT_EQ(log.frames[2].freeze.source, 0) << what;
     }
 }
 
@@ -254,6 +257,24 @@ TEST(DurableRateFreezeWrites, AWaitThatIsOverBeforeItCanBeWrittenLeavesNothing) 
     answer(freeze, 429, "0");
     EXPECT_EQ(durable.persist(ExchangeClock{}), RateFreezePersist::NothingNew);
     EXPECT_TRUE(log.frames.empty());
+}
+
+TEST(DurableRateFreezeWrites, A418ThatEndsBeforeTheRecorded429IsStillWritten) {
+    FakeLog log;
+    RestRateLimitFreeze freeze;
+    DurableRateFreeze durable(freeze, log);
+    const ExchangeClock clock;
+
+    answer(freeze, 429, "1200");
+    ASSERT_EQ(durable.persist(clock), RateFreezePersist::Recorded);
+    answer(freeze, 418, "10");
+    ASSERT_EQ(durable.persist(clock), RateFreezePersist::Recorded) << "the wait is not longer, the kind of freeze is worse";
+    EXPECT_EQ(durable.persist(clock), RateFreezePersist::NothingNew);
+
+    ASSERT_EQ(log.frames.size(), 3u);
+    EXPECT_EQ(log.frames[2].freeze.source, 1);
+    EXPECT_EQ(log.frames[2].freeze.freeze_epoch, 1u);
+    EXPECT_GE(log.frames[2].freeze.deadline_utc_ms, log.frames[1].freeze.deadline_utc_ms) << "the wait stays the longer one";
 }
 
 TEST(DurableRateFreezeWrites, ALaterAnswerJoinsTheOpenEpisode) {

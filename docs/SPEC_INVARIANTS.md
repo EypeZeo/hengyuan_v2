@@ -1229,7 +1229,7 @@ POSIX flock/Windows 无共享 CreateFileA、每次 append 同步 fsync、本地 
 - **重启后的等待绝不比重启前短**：有新鲜的交易所时钟时，记录的截止时刻取交易所时间的上界加剩余等待，恢复时减去交易所时间的
   下界，两边的误差都只会延长等待。没有时（从未同步、超过有效期、本机时钟跳变）不编造 UTC：帧记为
   `FrameTimeKind::UnknownBootstrap`，只带一个不短于 420 s 的时长，**每次启动都从头等满**。本机墙钟从不变成截止时刻。
-- **写入次序**：新的一段冻结先写 `FreezeEpochWatermark`，得到确认后才写 `RateLimitFreeze`；未解除的一段再次变长时沿用原 epoch，
+- **写入次序**：新的一段冻结先写 `FreezeEpochWatermark`，得到确认后才写 `RateLimitFreeze`；未解除的一段再次变长、或来了更严重的回答时（更短的 418 晚于更长的 429）沿用原 epoch，
   来源取较严重者，已知截止时刻照抄不清零，带时长的帧把 `wait_generation` 加一（不能再加时按写入失败处理）。
   `ControlPlaneLogSink` 不检查这些约定，由写入方保证（它只检查 `FreezeClear`，见下）。
 - **读不懂就不启动**：来源未定义、epoch 为 0、时间为负、没有任何等待信息，或日志恢复状态不是正常，都按永久冻结处理并拒绝启动。
