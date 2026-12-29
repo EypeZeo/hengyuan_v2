@@ -229,6 +229,67 @@ TEST_F(StoreControlLogTest, FreezeFramesLeaveTheSymbolNamesReadableAndTheFreezeI
     EXPECT_EQ(durable.restore(), RateFreezeRestore::Permanent);
 }
 
+// --- FI-039: a later run is held to the symbol_ids an earlier one recorded ----------------------------------------------------------
+
+// A new run: open the log, bind what it records, try to publish `names`.
+class StoreControlLogRestart : public StoreControlLogTest {
+protected:
+    SymbolRefreshRefusal restart_and_refresh(std::initializer_list<std::string_view> names) {
+        const StoreControlLog log = open();
+        EXPECT_TRUE(log.sink) << control_log_open_status_text(log.status);
+        SymbolRegistry registry;
+        EXPECT_TRUE(log.sink && bind_recorded_symbol_names(registry, *log.sink));
+        SymbolRefreshRefusal refusal{};
+        const bool published = log.sink && registry.refresh_from_exchange_info(*log.sink, exchange_info(names, kRefreshMs), &refusal);
+        EXPECT_EQ(published, refusal == SymbolRefreshRefusal::None);
+        return refusal;
+    }
+};
+
+TEST_F(StoreControlLogRestart, TheSameIdsAreAcceptedAndMayBeAppendedTo) {
+    EXPECT_EQ(restart_and_refresh({"BTCUSDT"}), SymbolRefreshRefusal::None);
+    EXPECT_EQ(restart_and_refresh({"BTCUSDT", "ETHUSDT"}), SymbolRefreshRefusal::None);
+    EXPECT_EQ(restart_and_refresh({"BTCUSDT", "ETHUSDT"}), SymbolRefreshRefusal::None);
+    EXPECT_EQ(open().sink->recovered_snapshot_count(), 4u);
+}
+
+TEST_F(StoreControlLogRestart, AnotherSymbolAtARecordedIdIsRefusedAndTheLogIsLeftAsItWas) {
+    ASSERT_NO_FATAL_FAILURE(run_refresh({"BTCUSDT", "ETHUSDT"}, kRefreshMs));
+    const std::string before = file_text(control_path_);
+    EXPECT_EQ(restart_and_refresh({"ETHUSDT", "BTCUSDT"}), SymbolRefreshRefusal::BoundIdRenamed);
+    EXPECT_EQ(restart_and_refresh({"BTCUSDT", "SOLUSDT"}), SymbolRefreshRefusal::BoundIdRenamed);
+    EXPECT_EQ(restart_and_refresh({"BTCUSDT"}), SymbolRefreshRefusal::BoundIdRemoved);
+    EXPECT_EQ(file_text(control_path_), before) << "a refused list that reached the log would poison the ids for good";
+    EXPECT_EQ(restart_and_refresh({"BTCUSDT", "ETHUSDT"}), SymbolRefreshRefusal::None);
+}
+
+// A log written without the check (two runs, each accepting what it was given) cannot say what id 0 means.
+TEST_F(StoreControlLogRestart, ALogThatGivesAnIdTwoNamesBindsNothing) {
+    ASSERT_NO_FATAL_FAILURE(run_refresh({"ETHUSDT"}, kRefreshMs));
+    const StoreControlLog log = open();
+    ASSERT_TRUE(log.sink);
+    SymbolRegistry registry;
+    EXPECT_FALSE(bind_recorded_symbol_names(registry, *log.sink));
+}
+
+TEST_F(StoreControlLogRestart, ALogThatGivesOneNameToTwoIdsBindsNothing) {
+    {
+        const StoreControlLog log = open();
+        ASSERT_TRUE(log.sink);
+        std::array<SymbolRules, 2> twice{};
+        for (SymbolRules& rules : twice) std::string_view("BTCUSDT").copy(rules.symbol, kSymbolNameLen - 1);
+        SymbolRegistrySnapshotPayload snap{};
+        snap.timestamp_ms = kRefreshMs;
+        snap.rules_version = 2;
+        snap.symbol_count = 2;
+        ASSERT_TRUE(log.sink->append_snapshot(snap, twice).acked());
+    }
+    const StoreControlLog log = open();
+    ASSERT_TRUE(log.sink);
+    SymbolRegistry registry;
+    EXPECT_FALSE(bind_recorded_symbol_names(registry, *log.sink));
+}
+
 // --- a snapshot that is not durable is not published ---------------------------------------------------------------------------------
 
 TEST_F(StoreControlLogTest, ASnapshotWithoutADurableAcknowledgementIsNotPublished) {
@@ -404,6 +465,9 @@ TEST_F(StoreControlLogWiring, TheHarnessOpensTheStoresLogBeforeAnythingCanBeSign
     const std::size_t chosen = position_of_the_only(
         "DurableControlPlaneSink& cp_sink = control_log.sink ? static_cast<DurableControlPlaneSink&>(*control_log.sink) : unrecorded_control_plane;");
     const std::size_t refreshed = position_of_the_only("if (!registry.refresh_from_exchange_info(cp_sink, parsed, &refresh_refusal)) {");
+    const std::size_t bound = position_of_the_only("if (!bind_recorded_symbol_names(registry, *control_log.sink)) {");
+    EXPECT_LT(opened, bound);
+    EXPECT_LT(bound, credentials) << "a log that cannot say what an id means stops the run before a key is loaded";
     const std::size_t first_signed_request = position_of_the_only("fetch_exchange_account_uid(client, exchange_uid)");
     EXPECT_LT(condition, opened);
     EXPECT_LT(opened, credentials) << "no key is loaded yet when the log is judged";

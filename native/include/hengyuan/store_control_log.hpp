@@ -17,7 +17,10 @@
 #include <hengyuan/control_plane_log_sink.hpp>
 #include <hengyuan/durable_control_plane.hpp>
 #include <hengyuan/key_ring.hpp>
+#include <hengyuan/symbol_registry.hpp>
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -72,6 +75,21 @@ inline StoreControlLog open_store_control_log(const std::string& audit_log_path,
     if (!sink->fenced() && sink->recovery_status() == RecoveryScanStatus::Clean) return {ControlLogOpenStatus::NoFrame, nullptr};
     if (sink->fenced() || sink->recovery_status() != RecoveryScanStatus::Recovered) return {ControlLogOpenStatus::NotRecovered, nullptr};
     return {ControlLogOpenStatus::Ok, std::move(sink)};
+}
+
+// FI-039: holds `registry` to the symbol_id -> name mapping that the log's snapshots record, before its first refresh. False, with
+// nothing bound, if the log does not give each recorded id exactly one symbol: two snapshots that disagree, a name that is not a
+// symbol, or one name at two ids. A log that records no symbol binds nothing.
+inline bool bind_recorded_symbol_names(SymbolRegistry& registry, const ControlPlaneLogSink& log) noexcept {
+    std::array<std::string_view, kMaxSymbols> names{};
+    std::size_t count = 0;
+    for (std::uint32_t id = 0; id < kMaxSymbols; ++id) {
+        const SymbolNameLookup recorded = log.recovered_symbol_name(id);
+        if (recorded.status == SymbolNameStatus::Unknown) continue;
+        if (recorded.status != SymbolNameStatus::Known || id != count) return false;
+        names[count++] = recorded.name;
+    }
+    return registry.require_recorded_names(std::span<const std::string_view>(names.data(), count));
 }
 
 }  // namespace hy

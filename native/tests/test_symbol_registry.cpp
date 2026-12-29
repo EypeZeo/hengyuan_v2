@@ -8,7 +8,9 @@
 
 #include <cstring>
 #include <initializer_list>
+#include <string>
 #include <string_view>
+#include <vector>
 
 using hy::FakeSymbolRegistrySink;
 using hy::ParsedExchangeInfo;
@@ -281,4 +283,101 @@ TEST(SymbolRegistry, UnackedAppendIsReportedAsSuch) {
         p.sink, make_named({"BTCUSDT", "ETHUSDT", "BNBUSDT"}, 900), &why));
     EXPECT_EQ(why, SymbolRefreshRefusal::DurableWriteNotAcked);
     EXPECT_EQ(p.registry.current_rules_version(), 1u);
+}
+
+// --- FI-039 across restarts: the names an earlier run recorded hold the first refresh ---
+
+namespace {
+
+// A new process over a store whose log records BTCUSDT, ETHUSDT as ids 0, 1.
+struct RecordedTwo {
+    SymbolRegistry registry;
+    FakeSymbolRegistrySink sink;
+
+    RecordedTwo() {
+        const std::string_view names[] = {"BTCUSDT", "ETHUSDT"};
+        EXPECT_TRUE(registry.require_recorded_names(names));
+    }
+
+    void expect_first_refresh_refused(const ParsedExchangeInfo& parsed, SymbolRefreshRefusal expected) {
+        SymbolRefreshRefusal why = SymbolRefreshRefusal::None;
+        EXPECT_FALSE(registry.refresh_from_exchange_info(sink, parsed, &why));
+        EXPECT_EQ(why, expected) << hy::symbol_refresh_refusal_name(why);
+        EXPECT_EQ(sink.append_snapshot_call_count(), 0u) << "a refused list must not reach the log";
+        EXPECT_EQ(registry.current_rules_version(), 0u);
+    }
+};
+
+}  // namespace
+
+TEST(SymbolRegistry, RecordedNamesPublishNothingByThemselves) {
+    RecordedTwo r;
+    EXPECT_EQ(r.registry.current_rules_version(), 0u);
+    for (std::uint32_t id = 0; id < 2; ++id) {
+        const SymbolRules rules = r.registry.current_rules(id);
+        EXPECT_EQ(rules.rules_version, 0u) << "id " << id;
+        EXPECT_TRUE(rules.symbol_name().empty()) << "id " << id;
+    }
+}
+
+TEST(SymbolRegistry, FirstRefreshThatKeepsTheRecordedNamesIsPublishedAndMayAppend) {
+    RecordedTwo r;
+    ASSERT_TRUE(r.registry.refresh_from_exchange_info(r.sink, make_named({"BTCUSDT", "ETHUSDT", "BNBUSDT"})));
+    EXPECT_EQ(r.registry.current_rules_version(), 1u);
+    EXPECT_EQ(r.registry.current_rules(2).symbol_name(), "BNBUSDT");
+}
+
+TEST(SymbolRegistry, FirstRefreshThatRenamesARecordedIdIsRefused) {
+    RecordedTwo r;
+    r.expect_first_refresh_refused(make_named({"ETHUSDT", "BTCUSDT"}), SymbolRefreshRefusal::BoundIdRenamed);
+    r.expect_first_refresh_refused(make_named({"BTCUSDT", "SOLUSDT"}), SymbolRefreshRefusal::BoundIdRenamed);
+}
+
+TEST(SymbolRegistry, FirstRefreshThatLeavesARecordedIdOutIsRefused) {
+    RecordedTwo r;
+    r.expect_first_refresh_refused(make_named({"BTCUSDT"}), SymbolRefreshRefusal::BoundIdRemoved);
+    r.expect_first_refresh_refused(make_named({}), SymbolRefreshRefusal::BoundIdRemoved);
+}
+
+TEST(SymbolRegistry, NoRecordedNameConstrainsNothing) {
+    SymbolRegistry registry;
+    FakeSymbolRegistrySink sink;
+    ASSERT_TRUE(registry.require_recorded_names({}));
+    EXPECT_TRUE(registry.refresh_from_exchange_info(sink, make_named({"ETHUSDT"})));
+}
+
+TEST(SymbolRegistry, RecordedNamesAreTakenOnceAndOnlyBeforeTheFirstRefresh) {
+    const std::string_view one[] = {"BTCUSDT"};
+    const std::string_view other[] = {"ETHUSDT"};
+    {
+        RecordedTwo r;
+        EXPECT_FALSE(r.registry.require_recorded_names(other));
+        r.expect_first_refresh_refused(make_named({"ETHUSDT", "BTCUSDT"}), SymbolRefreshRefusal::BoundIdRenamed);
+    }
+    PublishedThree p;
+    EXPECT_FALSE(p.registry.require_recorded_names(one));
+    SymbolRegistry empty_published;
+    FakeSymbolRegistrySink sink;
+    ASSERT_TRUE(empty_published.refresh_from_exchange_info(sink, make_named({})));
+    EXPECT_FALSE(empty_published.require_recorded_names(one));
+}
+
+TEST(SymbolRegistry, RecordedNamesThatAreNotOneSymbolPerIdBindNothing) {
+    const std::string longest(hy::kSymbolNameLen - 1, 'A');
+    const std::string too_long(hy::kSymbolNameLen, 'A');
+    const std::string with_nul("BTC\0USDT", 8);
+    const std::vector<std::vector<std::string_view>> bad = {
+        {""}, {"BTCUSDT", ""}, {too_long}, {with_nul}, {"BTCUSDT", "ETHUSDT", "BTCUSDT"},
+        std::vector<std::string_view>(kMaxSymbols + 1, "BTCUSDT")};
+    for (std::size_t i = 0; i < bad.size(); ++i) {
+        SymbolRegistry registry;
+        FakeSymbolRegistrySink sink;
+        EXPECT_FALSE(registry.require_recorded_names(bad[i])) << "case " << i;
+        EXPECT_TRUE(registry.refresh_from_exchange_info(sink, make_named({"SOLUSDT"}))) << "case " << i;
+    }
+    SymbolRegistry registry;
+    FakeSymbolRegistrySink sink;
+    const std::string_view names[] = {longest};
+    ASSERT_TRUE(registry.require_recorded_names(names));
+    EXPECT_TRUE(registry.refresh_from_exchange_info(sink, make_named({longest})));
 }
