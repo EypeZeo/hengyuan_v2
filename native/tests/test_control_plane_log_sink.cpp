@@ -9,12 +9,14 @@
 #include <gtest/gtest.h>
 #include <hengyuan/control_plane_log_sink.hpp>
 
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <iterator>
 #include <memory>
 #include <string>
+#include <thread>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -187,25 +189,41 @@ TEST_F(ControlPlaneLogSinkTest, AppendEachSupportedMethodAcksWithIncrementingSeq
     ASSERT_TRUE(r6.acked());
     EXPECT_EQ(r6.sequence, 6u);
 
-    FreezeWaitArmPayload arm{};
-    auto r7 = sink.append_freeze_wait_arm(arm, FrameTimeKind::ServerCorrectedUtc);
+    RateLimitFreezePayload unnamed{};
+    unnamed.freeze_epoch = 2;
+    unnamed.source = kFreezeSourceUnnamed429;
+    unnamed.conservative_wait_ms = 1;
+    unnamed.wait_generation = 1;
+    auto r7 = sink.append_rate_freeze(unnamed, FrameTimeKind::UnknownBootstrap);
     ASSERT_TRUE(r7.acked());
     EXPECT_EQ(r7.sequence, 7u);
 
-    FreezeWaitSatisfiedPayload wait{};
-    auto r8 = sink.append_freeze_wait_satisfied(wait, FrameTimeKind::ServerCorrectedUtc);
+    const FreezeWaitArmPayload arm{2, 1, 1, 1};
+    auto r8 = sink.append_freeze_wait_arm(arm, FrameTimeKind::UnknownBootstrap);
     ASSERT_TRUE(r8.acked());
     EXPECT_EQ(r8.sequence, 8u);
 
-    auto r9 = sink.append_freeze_epoch_watermark(2, FrameTimeKind::ServerCorrectedUtc);
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    FreezeWaitSatisfiedPayload wait{};
+    wait.freeze_epoch = 2;
+    wait.bound_conservative_wait_ms = 1;
+    wait.wait_generation = 1;
+    wait.arm_ordinal = 1;
+    wait.arm_frame_seq = r8.sequence;
+    wait.elapsed_steady_ms_claimed = 1;
+    auto r9 = sink.append_freeze_wait_satisfied(wait, FrameTimeKind::UnknownBootstrap);
     ASSERT_TRUE(r9.acked());
     EXPECT_EQ(r9.sequence, 9u);
 
-    SymbolRegistrySnapshotPayload snap{};
-    snap.symbol_count = 0;
-    auto r10 = sink.append_snapshot(snap, {});
+    auto r10 = sink.append_freeze_epoch_watermark(3, FrameTimeKind::ServerCorrectedUtc);
     ASSERT_TRUE(r10.acked());
     EXPECT_EQ(r10.sequence, 10u);
+
+    SymbolRegistrySnapshotPayload snap{};
+    snap.symbol_count = 0;
+    auto r11 = sink.append_snapshot(snap, {});
+    ASSERT_TRUE(r11.acked());
+    EXPECT_EQ(r11.sequence, 11u);
 }
 
 TEST_F(ControlPlaneLogSinkTest, UnsupportedMethodsReturnFailedWithoutFencing) {
@@ -339,14 +357,26 @@ TEST_F(ControlPlaneLogSinkTest, StaleGenerationWaitSatisfiedIsNotReportedAsCurre
     {
         ControlPlaneLogSink sink(base_path_, *key_ring_, 1);
         // WaitSatisfied for generation 1 lands first...
+        RateLimitFreezePayload freeze{};
+        freeze.freeze_epoch = 1;
+        freeze.source = kFreezeSourceUnnamed429;
+        freeze.conservative_wait_ms = 1;
+        freeze.wait_generation = 1;
+        ASSERT_TRUE(sink.append_rate_freeze(freeze, FrameTimeKind::UnknownBootstrap).acked());
+        const auto armed = sink.append_freeze_wait_arm(FreezeWaitArmPayload{1, 1, 1, 1}, FrameTimeKind::UnknownBootstrap);
+        ASSERT_TRUE(armed.acked());
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
         FreezeWaitSatisfiedPayload wait{};
+        wait.freeze_epoch = 1;
+        wait.bound_conservative_wait_ms = 1;
         wait.wait_generation = 1;
-        ASSERT_TRUE(sink.append_freeze_wait_satisfied(wait, FrameTimeKind::ServerCorrectedUtc).acked());
+        wait.arm_ordinal = 1;
+        wait.arm_frame_seq = armed.sequence;
+        wait.elapsed_steady_ms_claimed = 1;
+        ASSERT_TRUE(sink.append_freeze_wait_satisfied(wait, FrameTimeKind::UnknownBootstrap).acked());
 
         // ...then the freeze is (re)folded at generation 2 (a new episode's
         // wait_generation advance) with no matching Satisfy for gen 2 yet.
-        RateLimitFreezePayload freeze{};
-        freeze.freeze_epoch = 1;
         freeze.wait_generation = 2;
         ASSERT_TRUE(sink.append_rate_freeze(freeze, FrameTimeKind::ServerCorrectedUtc).acked());
     }
@@ -523,7 +553,8 @@ TEST_F(ControlPlaneFreezeFoldTest, ASecondUnclearedEpochHidesNothingAndNoClearEn
         FreezeWaitSatisfiedPayload satisfied{};
         satisfied.freeze_epoch = 2;
         satisfied.wait_generation = 1;
-        ASSERT_TRUE(sink.append_freeze_wait_satisfied(satisfied, FrameTimeKind::ServerCorrectedUtc).acked());
+        EXPECT_FALSE(sink.append_freeze_wait_arm(FreezeWaitArmPayload{2, 420'000, 1, 1}, FrameTimeKind::UnknownBootstrap).acked());
+        EXPECT_FALSE(sink.append_freeze_wait_satisfied(satisfied, FrameTimeKind::ServerCorrectedUtc).acked());
     }
     Recovered r = recover();
     EXPECT_EQ(r.uncleared, 2) << "more than one: the reader has to know";
@@ -546,6 +577,187 @@ TEST_F(ControlPlaneFreezeFoldTest, ASecondUnclearedEpochHidesNothingAndNoClearEn
         EXPECT_FALSE(r.has_clear) << epoch;
         append(freeze(2, 0, 5'000'000, 420'000, 1));  // re-anchors the log: only one frame may be without an anchor
     }
+}
+
+// --- FreezeWaitArm, FreezeWaitSatisfied and the clear of a served wait (freeze_clear_rules.hpp) --------------------------------------------------
+
+class ControlPlaneWaitEvidenceTest : public ControlPlaneFreezeFoldTest {
+protected:
+    static constexpr std::int64_t kWaitMs = 200;  // long enough that nothing here passes it by accident
+
+    static RateLimitFreezePayload unnamed(std::uint32_t epoch = 1, std::int64_t deadline_ms = 0, std::uint32_t generation = 1) {
+        return freeze(epoch, kFreezeSourceUnnamed429, deadline_ms, kWaitMs, generation);
+    }
+    static FreezeWaitArmPayload arm_of(const RateLimitFreezePayload& f) { return {f.freeze_epoch, f.conservative_wait_ms, f.wait_generation, 1}; }
+    static FreezeWaitSatisfiedPayload satisfied_of(const RateLimitFreezePayload& f, std::uint64_t arm_sequence) {
+        FreezeWaitSatisfiedPayload w{};
+        w.freeze_epoch = f.freeze_epoch;
+        w.bound_conservative_wait_ms = f.conservative_wait_ms;
+        w.wait_generation = f.wait_generation;
+        w.arm_ordinal = 1;
+        w.arm_frame_seq = arm_sequence;
+        w.elapsed_steady_ms_claimed = f.conservative_wait_ms;
+        return w;
+    }
+    static FreezeClearPayload waited_clear_of(const RateLimitFreezePayload& f) {
+        FreezeClearPayload c{};
+        c.freeze_epoch = f.freeze_epoch;
+        c.clear_kind = FreezeClearKind::ConservativeWaitCompleted;
+        c.bound_conservative_wait_ms = f.conservative_wait_ms;
+        c.bound_wait_generation = f.wait_generation;
+        return c;
+    }
+    static void sit_out() { std::this_thread::sleep_for(std::chrono::milliseconds(kWaitMs + 20)); }
+
+    static bool arm_and_satisfy(ControlPlaneLogSink& sink, const RateLimitFreezePayload& f) {
+        const auto armed = sink.append_freeze_wait_arm(arm_of(f), FrameTimeKind::UnknownBootstrap);
+        sit_out();
+        return armed.acked() && sink.append_freeze_wait_satisfied(satisfied_of(f, armed.sequence), FrameTimeKind::UnknownBootstrap).acked();
+    }
+    static bool clear_waited(ControlPlaneLogSink& sink, const RateLimitFreezePayload& f) {
+        return sink.append_freeze_clear(waited_clear_of(f), FrameTimeKind::UnknownBootstrap).acked();
+    }
+
+    // Behind the sink's back, like put_clear_into_the_file(): an authentic frame whose content the sink would have refused.
+    void put_satisfied_into_the_file(const FreezeWaitSatisfiedPayload& wait) {
+        ControlLogTip tip{};
+        {
+            ControlPlaneLogSink sink(base_path_, *key_ring_, 1);
+            ASSERT_TRUE(sink.tip()) << describe_sink(sink);
+            tip = *sink.tip();
+        }
+        const auto pin = key_ring_->pin_key(1);
+        ASSERT_TRUE(pin.handle);
+        std::array<std::byte, kFreezeWaitSatisfiedFrameSize> frame{};
+        ASSERT_EQ(encode_freeze_wait_satisfied_frame(frame, 1, tip.sequence + 1, FrameTimeKind::UnknownBootstrap, 0, wait, tip.mac, pin.handle->key_bytes()),
+                  frame.size());
+        std::ofstream out(base_path_, std::ios::binary | std::ios::app);
+        out.write(reinterpret_cast<const char*>(frame.data()), static_cast<std::streamsize>(frame.size()));
+        ASSERT_TRUE(out.good());
+    }
+};
+
+TEST_F(ControlPlaneWaitEvidenceTest, AServedWaitIsRecordedOnlyAfterTheSinkHasSeenItPassAndThenClearsTheFreeze) {
+    const auto f = unnamed();
+    append(f);
+    {
+        ControlPlaneLogSink sink(base_path_, *key_ring_, 1);
+        const auto armed = sink.append_freeze_wait_arm(arm_of(f), FrameTimeKind::UnknownBootstrap);
+        ASSERT_TRUE(armed.acked());
+        EXPECT_FALSE(sink.append_freeze_wait_satisfied(satisfied_of(f, armed.sequence), FrameTimeKind::UnknownBootstrap).acked()) << "too early";
+        EXPECT_FALSE(clear_waited(sink, f)) << "nothing is satisfied yet";
+        sit_out();
+        ASSERT_TRUE(sink.append_freeze_wait_satisfied(satisfied_of(f, armed.sequence), FrameTimeKind::UnknownBootstrap).acked());
+        EXPECT_FALSE(sink.fenced()) << "a refusal is not a fault";
+        ASSERT_TRUE(clear_waited(sink, f));
+        EXPECT_FALSE(sink.active_freeze().active);
+    }
+    const Recovered r = recover();
+    EXPECT_FALSE(r.has_freeze);
+    EXPECT_TRUE(r.has_clear);
+    EXPECT_EQ(r.refused_clears, 0u);
+}
+
+TEST_F(ControlPlaneWaitEvidenceTest, AnArmOfAnEarlierProcessMeasuresNothing) {
+    const auto f = unnamed();
+    append(f);
+    std::uint64_t earlier_arm = 0;
+    {
+        ControlPlaneLogSink sink(base_path_, *key_ring_, 1);
+        const auto armed = sink.append_freeze_wait_arm(arm_of(f), FrameTimeKind::UnknownBootstrap);
+        ASSERT_TRUE(armed.acked());
+        earlier_arm = armed.sequence;
+    }
+    sit_out();
+    ControlPlaneLogSink sink(base_path_, *key_ring_, 1);
+    EXPECT_FALSE(sink.append_freeze_wait_satisfied(satisfied_of(f, earlier_arm), FrameTimeKind::UnknownBootstrap).acked());
+    EXPECT_TRUE(arm_and_satisfy(sink, f)) << "with an Arm of its own, and the whole wait again";
+}
+
+TEST_F(ControlPlaneWaitEvidenceTest, OnlyRecordsThatNameTheFreezeAsItStandsAreTaken) {
+    const auto f = unnamed();
+    append(f);
+    ControlPlaneLogSink sink(base_path_, *key_ring_, 1);
+    for (const auto change : {+[](FreezeWaitArmPayload& a) { ++a.freeze_epoch; }, +[](FreezeWaitArmPayload& a) { --a.bound_conservative_wait_ms; },
+                              +[](FreezeWaitArmPayload& a) { ++a.wait_generation; }, +[](FreezeWaitArmPayload& a) { a.arm_ordinal = 0; }}) {
+        FreezeWaitArmPayload arm = arm_of(f);
+        change(arm);
+        EXPECT_FALSE(sink.append_freeze_wait_arm(arm, FrameTimeKind::UnknownBootstrap).acked());
+    }
+    const auto armed = sink.append_freeze_wait_arm(arm_of(f), FrameTimeKind::UnknownBootstrap);
+    ASSERT_TRUE(armed.acked());
+    sit_out();
+    int which = 0;
+    for (const auto change : {+[](FreezeWaitSatisfiedPayload& w) { ++w.freeze_epoch; }, +[](FreezeWaitSatisfiedPayload& w) { --w.bound_conservative_wait_ms; },
+                              +[](FreezeWaitSatisfiedPayload& w) { ++w.wait_generation; }, +[](FreezeWaitSatisfiedPayload& w) { ++w.arm_ordinal; },
+                              +[](FreezeWaitSatisfiedPayload& w) { ++w.arm_frame_seq; }, +[](FreezeWaitSatisfiedPayload& w) { --w.elapsed_steady_ms_claimed; }}) {
+        FreezeWaitSatisfiedPayload wait = satisfied_of(f, armed.sequence);
+        change(wait);
+        EXPECT_FALSE(sink.append_freeze_wait_satisfied(wait, FrameTimeKind::UnknownBootstrap).acked()) << which++;
+    }
+    EXPECT_TRUE(sink.append_freeze_wait_satisfied(satisfied_of(f, armed.sequence), FrameTimeKind::UnknownBootstrap).acked()) << "the control";
+}
+
+TEST_F(ControlPlaneWaitEvidenceTest, ANewerAnswerWithAWaitMakesTheEvidenceWorthless) {
+    const auto f = unnamed();
+    append(f);
+    ControlPlaneLogSink sink(base_path_, *key_ring_, 1);
+    ASSERT_TRUE(arm_and_satisfy(sink, f));
+    const auto again = unnamed(1, 0, 2);
+    ASSERT_TRUE(sink.append_rate_freeze(again, FrameTimeKind::UnknownBootstrap).acked());
+    EXPECT_FALSE(sink.active_freeze().wait_satisfied());
+    EXPECT_FALSE(clear_waited(sink, f)) << "the old clear";
+    EXPECT_FALSE(clear_waited(sink, again)) << "nor one that names the new generation";
+}
+
+TEST_F(ControlPlaneWaitEvidenceTest, TheEvidenceOfAClearedEpisodeSaysNothingAboutTheNextOne) {
+    append(unnamed());
+    {
+        ControlPlaneLogSink sink(base_path_, *key_ring_, 1);
+        ASSERT_TRUE(arm_and_satisfy(sink, unnamed()));
+        ASSERT_TRUE(clear_waited(sink, unnamed()));
+    }
+    append(unnamed(2));  // the next episode starts again at generation 1
+    const Recovered r = recover();
+    EXPECT_TRUE(r.has_freeze);
+    EXPECT_FALSE(r.wait_satisfied);
+}
+
+TEST_F(ControlPlaneWaitEvidenceTest, AServedWaitDoesNotEndAFreezeThatAlsoHasADeadline) {
+    const auto f = unnamed(1, 5'000'000);
+    append(f);
+    {
+        ControlPlaneLogSink sink(base_path_, *key_ring_, 1);
+        ASSERT_TRUE(arm_and_satisfy(sink, f));
+        EXPECT_FALSE(clear_waited(sink, f));
+    }
+    const Recovered r = recover();
+    EXPECT_TRUE(r.has_freeze);
+    EXPECT_TRUE(r.wait_satisfied);
+    EXPECT_EQ(r.freeze.deadline_utc_ms, 5'000'000);
+}
+
+TEST_F(ControlPlaneWaitEvidenceTest, APermanentFreezeTakesNoWaitRecord) {
+    append(freeze(1, kFreezeSourcePermanent, 0, kWaitMs, 1));
+    ControlPlaneLogSink sink(base_path_, *key_ring_, 1);
+    EXPECT_FALSE(sink.append_freeze_wait_arm(FreezeWaitArmPayload{1, kWaitMs, 1, 1}, FrameTimeKind::UnknownBootstrap).acked());
+    EXPECT_FALSE(sink.append_freeze_clear(waited_clear_of(unnamed()), FrameTimeKind::UnknownBootstrap).acked());
+    EXPECT_TRUE(sink.active_freeze().active);
+}
+
+// What a log holds is judged by the same rule as an append: an authentic record that is not legal where it stands changes nothing.
+TEST_F(ControlPlaneWaitEvidenceTest, RecoveryCreditsNoRecordThatTheSinkWouldHaveRefused) {
+    const auto f = unnamed();
+    append(f);
+    put_satisfied_into_the_file(satisfied_of(f, 1));  // no Arm before it
+    Recovered r = recover();
+    EXPECT_FALSE(r.wait_satisfied);
+    append(f);  // re-anchors the log: only one frame may be without an anchor
+    put_clear_into_the_file(waited_clear_of(f));
+    r = recover();
+    EXPECT_TRUE(r.has_freeze);
+    EXPECT_FALSE(r.has_clear);
+    EXPECT_EQ(r.refused_clears, 1u);
 }
 
 // --- which FreezeClear the sink takes (freeze_clear_rules.hpp) ----------------------------------------------------------------------------------

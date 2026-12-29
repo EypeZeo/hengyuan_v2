@@ -801,14 +801,14 @@ int enroll_owner_key(int argc, char* argv[], OwnerKeyPurpose purpose) {
 
 // Before anything signed can be sent: what the freeze an earlier run recorded means for this one. False = the run does not start. A freeze that is still
 // in force is waited out right here, in the process, because one that was recorded without an exchange time is served in no other way.
-bool pass_recorded_freeze(RateFreezeRestore state, const DurableRateFreeze& durable, const RestRateLimitFreeze& freeze, bool cancel_only,
+bool pass_recorded_freeze(RateFreezeRestore state, DurableRateFreeze& durable, const RestRateLimitFreeze& freeze, bool cancel_only,
                           std::uint32_t run_seconds) {
     if (state == RateFreezeRestore::NoFreeze) return true;
     if (state == RateFreezeRestore::Served) {
-        std::puts("The recorded HTTP 429/418 freeze has passed on the exchange's clock.");
+        std::puts("The recorded HTTP 429/418 freeze is over.");
         return true;
     }
-    std::fprintf(stderr, "%s\n", recorded_freeze_text(state, durable.known()).c_str());
+    std::fprintf(stderr, "%s\n", recorded_freeze_text(state, durable.outstanding()).c_str());
     if (cancel_only) {
         std::fputs("--cancel-only cannot cancel anything while the freeze lasts. Cancel open orders on the exchange itself (website or app).\n", stderr);
     }
@@ -837,6 +837,9 @@ bool pass_recorded_freeze(RateFreezeRestore state, const DurableRateFreeze& dura
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
     std::puts("The recorded freeze is over.");
+    if (const std::string_view recorded = wait_record_text(durable.record_wait_served()); !recorded.empty()) {
+        std::printf("%.*s\n", static_cast<int>(recorded.size()), recorded.data());
+    }
     return true;
 }
 

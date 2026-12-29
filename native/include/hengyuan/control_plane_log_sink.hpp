@@ -44,9 +44,11 @@
 //      does so only if it passes the same rule as at append time. One that
 //      does not is no clear: the freeze stays in force, out_latest_clear /
 //      out_has_clear do not report it, recovered_refused_clears() counts it.
-//   2. out_has_wait_satisfied requires wait_generation to match the folded
-//      freeze's wait_generation (and be > 0) -- otherwise a stale, prior-
-//      generation WaitSatisfied frame would be misread as current evidence.
+//   2. FreezeWaitArm and FreezeWaitSatisfied count only for the episode, wait
+//      and wait_generation they name, and a WaitSatisfied only after the Arm
+//      it cites (freeze_clear_rules.hpp, at append and at recovery) -- a
+//      stale one, of an earlier generation or episode, is no evidence. At
+//      append the sink also requires its own Arm and measures the wait.
 //   3. The RateLimitFreeze frames of one uncleared epoch are folded with
 //      fold_rate_limit_freeze(): longest deadline, longest wait, highest
 //      wait_generation, worst source. A frame states its own event only, so
@@ -117,6 +119,7 @@
 #include <hengyuan/secure_wipe.hpp>
 
 #include <array>
+#include <chrono>
 #include <cstring>
 #include <optional>
 #include <span>
@@ -393,23 +396,39 @@ public:
 
     AuditAppendResult append_freeze_wait_arm(const FreezeWaitArmPayload& arm, FrameTimeKind time_kind) noexcept override {
         const std::int64_t recorded_utc_ms = 0;
-        return append_generic(kFreezeWaitArmFrameSize, [&](std::span<std::byte> out, std::uint32_t key_id,
-                                                            std::uint64_t seq,
-                                                            std::span<const std::byte, kMacLen> prev,
-                                                            std::span<const std::byte> key) {
+        const auto result = append_generic(kFreezeWaitArmFrameSize, [&](std::span<std::byte> out, std::uint32_t key_id,
+                                                                          std::uint64_t seq,
+                                                                          std::span<const std::byte, kMacLen> prev,
+                                                                          std::span<const std::byte> key) -> std::size_t {
+            if (!check_wait_arm(live_freeze_, arm)) return 0;
             return encode_freeze_wait_arm_frame(out, key_id, seq, time_kind, recorded_utc_ms, arm, prev, key);
         });
+        if (result.acked()) {
+            take_wait_arm(live_freeze_, arm, result.sequence);
+            armed_here_ = true;  // the measurement starts after the acknowledgement, so it can only come out short
+            armed_here_sequence_ = result.sequence;
+            armed_here_at_ = std::chrono::steady_clock::now();
+        }
+        return result;
     }
 
     AuditAppendResult append_freeze_wait_satisfied(const FreezeWaitSatisfiedPayload& wait,
                                                     FrameTimeKind time_kind) noexcept override {
         const std::int64_t recorded_utc_ms = 0;
-        return append_generic(kFreezeWaitSatisfiedFrameSize, [&](std::span<std::byte> out, std::uint32_t key_id,
-                                                                  std::uint64_t seq,
-                                                                  std::span<const std::byte, kMacLen> prev,
-                                                                  std::span<const std::byte> key) {
+        // Only this object's own Arm, and only after it has seen the whole wait pass on the steady clock: what the payload claims is not the evidence.
+        if (!armed_here_ || wait.arm_frame_seq != armed_here_sequence_ ||
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - armed_here_at_).count() < wait.bound_conservative_wait_ms) {
+            return failed_result();
+        }
+        const auto result = append_generic(kFreezeWaitSatisfiedFrameSize, [&](std::span<std::byte> out, std::uint32_t key_id,
+                                                                                std::uint64_t seq,
+                                                                                std::span<const std::byte, kMacLen> prev,
+                                                                                std::span<const std::byte> key) -> std::size_t {
+            if (!check_wait_satisfied(live_freeze_, wait)) return 0;
             return encode_freeze_wait_satisfied_frame(out, key_id, seq, time_kind, recorded_utc_ms, wait, prev, key);
         });
+        if (result.acked()) live_freeze_.satisfied_generation = wait.wait_generation;
+        return result;
     }
 
     AuditAppendResult append_freeze_epoch_watermark(std::uint32_t next_freeze_epoch,
@@ -473,9 +492,7 @@ public:
         // and is > 0 -- a stale cross-generation frame must never read as
         // current evidence.
         out_wait_satisfied = fold_.wait_satisfied;
-        out_has_wait_satisfied = fold_.has_wait_satisfied_raw && out_has_freeze && !fold_.freeze.several_epochs &&
-                                  fold_.wait_satisfied.wait_generation == out_active_freeze.wait_generation &&
-                                  fold_.wait_satisfied.wait_generation > 0;
+        out_has_wait_satisfied = fold_.freeze.wait_satisfied();
 
         return recovery_status_;
     }
@@ -571,6 +588,12 @@ private:
         return result;
     }
 
+    static void take_wait_arm(ActiveFreeze& freeze, const FreezeWaitArmPayload& arm, std::uint64_t sequence) noexcept {
+        freeze.arm_sequence = sequence;
+        freeze.arm_ordinal = arm.arm_ordinal;
+        freeze.armed_generation = arm.wait_generation;
+    }
+
     // --- Recovery scan: naive fold + the three safety-critical rules ---
 
     // D5 / R3-0: one symbol_id's name as the snapshots of the log have given it.
@@ -599,7 +622,6 @@ private:
         bool has_clear{false};
         std::uint64_t refused_clears{0};
         FreezeWaitSatisfiedPayload wait_satisfied{};
-        bool has_wait_satisfied_raw{false};  // existence-only; generation-gated at read time (see recover_control_plane)
         FreezeWaitArmPayload wait_arm{};
         bool has_wait_arm{false};
     };
@@ -792,8 +814,11 @@ private:
                     if (f.sequence_number != expected_seq || f.prev_mac != running_prev_mac) {
                         return RecoveryScanStatus::Corrupt;
                     }
-                    fold_.wait_arm = f.payload;
-                    fold_.has_wait_arm = true;
+                    if (check_wait_arm(fold_.freeze, f.payload)) {
+                        take_wait_arm(fold_.freeze, f.payload, f.sequence_number);
+                        fold_.wait_arm = f.payload;
+                        fold_.has_wait_arm = true;
+                    }
                     frame_mac = f.mac;
                     dispatched_ok = true;
                     break;
@@ -806,8 +831,10 @@ private:
                     if (f.sequence_number != expected_seq || f.prev_mac != running_prev_mac) {
                         return RecoveryScanStatus::Corrupt;
                     }
-                    fold_.wait_satisfied = f.payload;
-                    fold_.has_wait_satisfied_raw = true;
+                    if (check_wait_satisfied(fold_.freeze, f.payload)) {
+                        fold_.freeze.satisfied_generation = f.payload.wait_generation;
+                        fold_.wait_satisfied = f.payload;
+                    }
                     frame_mac = f.mac;
                     dispatched_ok = true;
                     break;
@@ -1015,7 +1042,11 @@ private:
     std::uint64_t torn_tail_bytes_{0};
 
     FoldState fold_{};           // what recovery read; not changed afterwards
-    ActiveFreeze live_freeze_{};  // fold_.freeze, kept up to date by the appends: what append_freeze_clear() judges by
+    ActiveFreeze live_freeze_{};  // fold_.freeze, kept up to date by the appends: what the freeze appends are judged by
+    // The FreezeWaitArm this object wrote, if any. Never set by recovery: an Arm of an earlier process measures nothing here.
+    bool armed_here_{false};
+    std::uint64_t armed_here_sequence_{0};
+    std::chrono::steady_clock::time_point armed_here_at_{};
 };
 
 }  // namespace hy
