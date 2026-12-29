@@ -37,6 +37,7 @@ python tools/closure_ledger_check.py --self-test
 - 2026-12-27（429/418 冻结跨重启）：`--scope-run` 与 `--cancel-only` 把冻结写进存储的控制面日志，下一次启动先服完剩余等待再签名；7 个 `RateFreeze*` ctest 场景用真实客户端、本地 TLS 服务器与 `std::_Exit` 验证。FI-012、FI-013 仍为 `PARTIAL`，`result`、`gate_result` 不变，补证据并改写仍缺的部分。没有对真实端点验证。
 - 2026-12-27（永久 418 冻结的操作员解除）：离线工具 `hy_freeze_clear` 凭 Owner 对明文请求的签名写入一条 `FreezeClear{OperatorAuthorized}`；控制面日志在追加与恢复时都拒绝不合法的解除。FI-013 仍为 `PARTIAL`，`result`、`gate_result` 不变，补证据并改写仍缺的部分；FI-012 不变（带等待的冻结不能由操作员解除）。只有临时密钥、本地存储与本地 TLS 服务器的证据，没有经历过真实封禁。
 - 2026-12-28（离线工具的 429/418 冻结）：`hy_operator_resolve` 结清订单前恢复控制面日志里的冻结，并把自己收到的写回同一份日志；6 个 `RateFreezeOperatorTool*` ctest 场景用工具的真实流程、真实客户端、本地 TLS 服务器与进程退出验证。FI-012、FI-013 仍为 `PARTIAL`，`result`、`gate_result` 不变，补证据并改写仍缺的部分。没有对真实端点验证。
+- 2026-12-29（标的编号的跨重启核对）：`--scope-run` 与 `--cancel-only` 的首次刷新按控制面日志记录的 `symbol_id` → 名字核对，改名、缺号或日志自相矛盾即拒绝启动。FI-039 仍为 `PARTIAL`，`result`、`gate_result` 不变，补证据并改写仍缺的部分。
 
 本次只同步合同说明；本表与蓝图状态一致性仍由下列核对工具验证，不能用文档合并关闭未执行的故障用例。
 
@@ -1379,9 +1380,9 @@ status: PARTIAL
 result: NOT_RUN
 gate_result: BLOCKED
 baseline: 9ed492c
-open: absent:native/include/hengyuan/symbol_registry.hpp#recovered_symbol_name
-refs: test:native/tests/test_symbol_registry.cpp#ReorderedSymbolsAreRefused test:native/tests/test_symbol_registry.cpp#RemovedSymbolInTheMiddleIsRefused test:native/tests/test_symbol_registry.cpp#RemovedTrailingSymbolIsRefusedSoItsIdCannotBeReused test:native/tests/test_symbol_registry.cpp#AppendedSymbolIsPublishedAndPublishedIdsKeepTheirNames test:native/tests/test_symbol_registry.cpp#DuplicateNameIsRefused code:native/include/hengyuan/symbol_registry.hpp#identity_refusal
-note: 同一个注册表对象内，刷新在持久写入与发布之前按名字核对已发布的 symbol_id：改名、重排、前插、删除与重名一律整批拒绝，原快照保留，拒因经 SymbolRefreshRefusal 返回；只允许在尾部追加新标的。仍缺：映射不跨进程核对——新进程的首次刷新接受任意顺序，不与控制面日志里的旧快照核对（`--scope-run` 与 `--cancel-only` 的快照已写进该日志，没有代码读它来核对）。
+open: open:native/src/live_submit_preflight_harness.cpp#unrecorded_control_plane
+refs: test:native/tests/test_store_control_log.cpp#AnotherSymbolAtARecordedIdIsRefusedAndTheLogIsLeftAsItWas test:native/tests/test_store_control_log.cpp#ALogThatGivesAnIdTwoNamesBindsNothing test:native/tests/test_symbol_registry.cpp#FirstRefreshThatRenamesARecordedIdIsRefused test:native/tests/test_symbol_registry.cpp#FirstRefreshThatLeavesARecordedIdOutIsRefused code:native/include/hengyuan/store_control_log.hpp#bind_recorded_symbol_names test:native/tests/test_symbol_registry.cpp#ReorderedSymbolsAreRefused test:native/tests/test_symbol_registry.cpp#RemovedSymbolInTheMiddleIsRefused test:native/tests/test_symbol_registry.cpp#RemovedTrailingSymbolIsRefusedSoItsIdCannotBeReused test:native/tests/test_symbol_registry.cpp#AppendedSymbolIsPublishedAndPublishedIdsKeepTheirNames test:native/tests/test_symbol_registry.cpp#DuplicateNameIsRefused code:native/include/hengyuan/symbol_registry.hpp#identity_refusal
+note: 同一个注册表对象内，刷新在持久写入与发布之前按名字核对已发布的 symbol_id：改名、重排、前插、删除与重名一律整批拒绝，原快照保留，拒因经 SymbolRefreshRefusal 返回；只允许在尾部追加新标的。跨重启：`--scope-run` 与 `--cancel-only` 在读取凭据之前用控制面日志记录的 symbol_id → 名字约束首次刷新，改名、缺号或日志自相矛盾即拒绝启动，被拒的列表不写进日志。仍缺：依据只是这份日志（换回旧副本或从未记录过时不约束）；不落盘的模式没有核对；没有运行日志，没有对真实端点验证。
 ```
 
 ```ledger
