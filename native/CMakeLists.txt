@@ -1789,11 +1789,17 @@ if(HY_BUILD_TESTS)
                 "-DSCRATCH_ROOT=${CMAKE_CURRENT_BINARY_DIR}"
                 -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_r6_prepared_drill.cmake")
 
-        # The harness binary refuses a store whose control-plane log is missing or damaged. Stops before credentials: no network.
+        # The harness binary refuses a store whose control-plane log is missing, damaged, or names one symbol_id twice. Stops before
+        # credentials: no network. The probe writes the log the last case needs.
+        add_executable(symbol_snapshot_probe tests/helpers/symbol_snapshot_probe.cpp)
+        target_link_libraries(symbol_snapshot_probe PRIVATE hengyuan_dataplane OpenSSL::Crypto ${HY_OPENSSL_WIN32_LIBS_NO_BOOST})
+        target_include_directories(symbol_snapshot_probe SYSTEM PRIVATE ${OPENSSL_INCLUDE_DIR})
+        hengyuan_set_warnings(symbol_snapshot_probe)
         add_test(NAME StoreControlLogHarness
             COMMAND ${CMAKE_COMMAND}
                 "-DHARNESS=$<TARGET_FILE:live_submit_preflight_harness>"
                 "-DDRILL=$<TARGET_FILE:hy_r6_prepare_drill>"
+                "-DPROBE=$<TARGET_FILE:symbol_snapshot_probe>"
                 "-DSPEC=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/strategy_spec/sma_crossover_btc_1h.spec.toml"
                 "-DSCRATCH_ROOT=${CMAKE_CURRENT_BINARY_DIR}"
                 -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_store_control_log_harness.cmake")

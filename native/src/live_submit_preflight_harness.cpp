@@ -1224,6 +1224,8 @@ int main(int argc, char* argv[]) {
     // The store's control-plane log, for the modes that send orders or cancels. Opened before a credential is read, so a log that cannot
     // be trusted stops the run before anything is sent. Declared after `store`: it signs with the store's keys.
     StoreControlLog control_log;
+    // FI-039: held to the symbol_id -> name mapping of that log, so a restart cannot give an id of an earlier order to another symbol.
+    SymbolRegistry registry;
     // The process's one 429/418 state (L4 7.3): every private REST client made in this process must get this object.
     RestRateLimitFreeze rest_freeze;
     // What an earlier run left of it in that log. Judged here, before a credential is read, as far as it can be without the exchange's time.
@@ -1239,6 +1241,11 @@ int main(int argc, char* argv[]) {
         }
         std::printf("Control-plane log: %s (symbol snapshots=%" PRIu64 " torn_tail_bytes=%" PRIu64 ")\n", control_log_path.c_str(),
                     control_log.sink->recovered_snapshot_count(), control_log.sink->recovered_torn_tail_bytes());
+        if (!bind_recorded_symbol_names(registry, *control_log.sink)) {
+            std::fprintf(stderr, "FATAL: control-plane log %s does not give each symbol_id one symbol; refusing to start.\n",
+                         control_log_path.c_str());
+            return 1;
+        }
         durable_freeze.emplace(rest_freeze, *control_log.sink);
         recorded_freeze = durable_freeze->restore();
         if (!pass_recorded_freeze(recorded_freeze, *durable_freeze, rest_freeze, cancel_only, persistent_options->duration_seconds)) return 1;
@@ -1335,7 +1342,6 @@ int main(int argc, char* argv[]) {
     SpotRateLimitTracker rate_limiter;
     rate_limiter.configure(/*weight*/ 6000, 500, /*raw*/ 60000, 5000, /*orders*/ 100, 10);
 
-    SymbolRegistry registry;
     BinancePrivateRestClient client(binding, std::move(creds), rest_freeze, &rate_limiter);
     RateFreezeKeeper freeze_keeper(durable_freeze ? &*durable_freeze : nullptr, client.clock_publisher(), cancel_only);
     {

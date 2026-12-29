@@ -25,7 +25,9 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 #include <shared_mutex>
+#include <span>
 #include <string_view>
 
 namespace hy {
@@ -123,11 +125,12 @@ public:
     //
     // `parsed.symbols` is positionally keyed by symbol_id -- parsed.symbols[i] becomes the rules
     // for symbol_id == i (the same "stable index space" convention hot_thread.hpp's
-    // books_[symbol_id] uses). FI-039: once this object has published a symbol_id, a later list
-    // must carry the same name at that position, or the whole refresh is refused and the previous
-    // snapshot stays. New symbols may only be appended after the published ids. A reordered list
-    // is refused, not remapped. The binding lives in this object only: the first refresh of a new
-    // process accepts whatever order it is given (it is not checked against the durable log).
+    // books_[symbol_id] uses). FI-039: once a symbol_id is bound to a name, a later list must
+    // carry that name at that position, or the whole refresh is refused and the previous snapshot
+    // stays. New symbols may only be appended after the bound ids. A reordered list is refused,
+    // not remapped. An id is bound by this object's own publications, and by the names of an
+    // earlier run given to require_recorded_names(); without that call the first refresh of a new
+    // process accepts whatever order it is given.
     //
     // On a false return `refusal` (if given) says why; on true it is None.
     bool refresh_from_exchange_info(DurableControlPlaneSink& sink,
@@ -166,12 +169,35 @@ public:
             registered_count_ = parsed.symbol_count;
             published_version_ = new_version;
         }
+        bound_count_ = parsed.symbol_count;
+        return true;
+    }
+
+    // FI-039 across restarts: binds symbol_id i to recorded_names[i], the name an earlier run
+    // published for it, so that the first refresh of this process is held to it like a later one.
+    // It publishes nothing: current_rules() still answers "unknown". Owner thread only, once,
+    // before the first refresh. False, with nothing bound, if a refresh or an earlier call came
+    // first, there are more names than kMaxSymbols, or a name is empty, too long or repeated.
+    bool require_recorded_names(std::span<const std::string_view> recorded_names) noexcept {
+        if (published_version_ != 0 || bound_count_ != 0 || recorded_names.size() > kMaxSymbols) return false;
+        for (std::size_t i = 0; i < recorded_names.size(); ++i) {
+            const std::string_view name = recorded_names[i];
+            if (name.empty() || name.size() >= kSymbolNameLen || name.find('\0') != std::string_view::npos) return false;
+            for (std::size_t j = 0; j < i; ++j) {
+                if (recorded_names[j] == name) return false;
+            }
+        }
+        std::unique_lock lock(mu_);
+        for (std::size_t i = 0; i < recorded_names.size(); ++i) {
+            recorded_names[i].copy(table_[i].symbol, kSymbolNameLen - 1);
+        }
+        bound_count_ = recorded_names.size();
         return true;
     }
 
 private:
-    // Reads table_ and registered_count_ without mu_: only the owner thread that calls
-    // refresh_from_exchange_info() writes them.
+    // Reads table_ and bound_count_ without mu_: only the owner thread that calls
+    // refresh_from_exchange_info() and require_recorded_names() writes them.
     SymbolRefreshRefusal identity_refusal(const ParsedExchangeInfo& parsed) const noexcept {
         // Defensive re-check: fetch_exchange_info() is documented to already fail closed with
         // CapacityExceeded before ever writing past kMaxSymbols, but this is a public entry
@@ -190,8 +216,8 @@ private:
             }
         }
 
-        if (parsed.symbol_count < registered_count_) return SymbolRefreshRefusal::BoundIdRemoved;
-        for (std::size_t i = 0; i < registered_count_; ++i) {
+        if (parsed.symbol_count < bound_count_) return SymbolRefreshRefusal::BoundIdRemoved;
+        for (std::size_t i = 0; i < bound_count_; ++i) {
             if (names[i] != table_[i].symbol_name()) return SymbolRefreshRefusal::BoundIdRenamed;
         }
         return SymbolRefreshRefusal::None;
@@ -200,6 +226,7 @@ private:
     mutable std::shared_mutex mu_;
     std::array<SymbolRules, kMaxSymbols> table_{};
     std::size_t registered_count_{0};
+    std::size_t bound_count_{0};  // ids whose name in table_ must not change: the published ones, or those of an earlier run
     std::uint32_t published_version_{0};
 };
 

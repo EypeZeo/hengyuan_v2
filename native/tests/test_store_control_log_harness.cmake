@@ -3,7 +3,7 @@
 # log stops at the next local check. (What those modes write to the log is in test_store_control_log.cpp.)
 cmake_minimum_required(VERSION 3.22)
 
-foreach(required_var IN ITEMS HARNESS DRILL SPEC SCRATCH_ROOT)
+foreach(required_var IN ITEMS HARNESS DRILL PROBE SPEC SCRATCH_ROOT)
     if(NOT EXISTS "${${required_var}}")
         message(FATAL_ERROR "${required_var} does not exist: ${${required_var}}")
     endif()
@@ -66,5 +66,19 @@ endforeach()
 
 file(RENAME "${scratch}/control.log" "${store}/control.log")
 expect_stop(--scope-run "scope key registration" TRUE)
+
+# A second name for symbol_id 0 (the drill recorded BTCUSDT): neither mode can say which symbol an earlier order meant.
+execute_process(COMMAND "${PROBE}" "${store}" ETHUSDT RESULT_VARIABLE probe_result OUTPUT_VARIABLE probe_output ERROR_VARIABLE probe_output)
+if(NOT probe_result STREQUAL "0")
+    message(FATAL_ERROR "The snapshot probe returned ${probe_result}. Scratch directory retained at ${scratch}.\n${probe_output}")
+endif()
+file(SHA256 "${store}/control.log" control_before)
+foreach(mode IN ITEMS --scope-run --cancel-only)
+    expect_stop(${mode} "does not give each symbol_id one symbol" TRUE)
+endforeach()
+file(SHA256 "${store}/control.log" control_after)
+if(NOT control_after STREQUAL control_before)
+    message(FATAL_ERROR "A refused run changed the control-plane log. Scratch directory retained at ${scratch}")
+endif()
 
 file(REMOVE_RECURSE "${scratch}")

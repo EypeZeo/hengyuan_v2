@@ -644,10 +644,12 @@ TEST(OperatorResolutionGuard, TheFlowAsksAboutTheOrderAndOnlyTheWriterAndTheRead
 // was in use when the order was placed. The tool therefore never takes a symbol name straight from the log: it asks through
 // symbol_for_order(), which measures the log's first naming of the id against the order's own send time. The pins below keep that the
 // only way in (the listing and the resolution share it, so neither can say "can be resolved" for what the other refuses) and keep the
-// send time the one the allOrders interval is built from.
+// send time the one the allOrders interval is built from. The one other reader, bind_recorded_symbol_names() (FI-039), only holds a
+// symbol registry to the log's names before its first refresh: it can make a run refuse to start, and names nothing to the exchange.
 TEST(OperatorResolutionGuard, TheSymbolOfAnOrderIsAskedOfTheLogOnlyThroughTheJudgeThatMeasuresItAgainstTheOrdersSendTime) {
     constexpr const char* kControlPlaneSink = "include/hengyuan/control_plane_log_sink.hpp";
     expect_named_only_in("recovered_symbol_name", {{kControlPlaneSink, 1, "the definition"},
+                                                   {"include/hengyuan/store_control_log.hpp", 1, "bind_recorded_symbol_names()"},
                                                    {kFlow, 1, "symbol_for_order(), the one place the tool asks"}});
     expect_named_only_in("symbol_for_order", {{kFlow, 3, "the definition, resolve_order() and list_unresolved_orders()"}});
     expect_named_only_in("frame_anchor_of", {{kFlow, 3, "the definition, symbol_for_order() and resolve_order()"}});
