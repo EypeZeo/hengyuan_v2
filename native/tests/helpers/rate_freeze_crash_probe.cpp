@@ -198,7 +198,24 @@ int answered(const fs::path& directory, int status, std::string_view retry_after
     std::_Exit(kCrashExit);
 }
 
-// restarted <store> <frozen|permanent|waited|open>
+// recorded <store> <wait ms>: what a 429 without exchange time leaves in the log, with a wait short enough for a test to sit out.
+int recorded(const fs::path& directory, std::int64_t wait_ms) {
+    Store store(directory);
+    RateLimitFreezePayload freeze{};
+    freeze.freeze_epoch = 1;
+    freeze.source = kFreezeSourceUnnamed429;
+    freeze.conservative_wait_ms = wait_ms;
+    freeze.wait_generation = 1;
+    REQUIRE(store.control.sink->append_freeze_epoch_watermark(2, FrameTimeKind::UnknownBootstrap).acked());
+    REQUIRE(store.control.sink->append_rate_freeze(freeze, FrameTimeKind::UnknownBootstrap).acked());
+    std::ofstream end(directory.parent_path() / "freeze-end.txt", std::ios::trunc);
+    end << local_wall_ms() + wait_ms << '\n';
+    end.close();
+    REQUIRE(end.good());
+    return 0;
+}
+
+// restarted <store> <frozen|permanent|waited|served|open>
 int restarted(const fs::path& directory, std::string_view expected) {
     Store store(directory);
     RestRateLimitFreeze freeze;
@@ -240,6 +257,15 @@ int restarted(const fs::path& directory, std::string_view expected) {
     if (expected == "waited") {
         wait_until_over(freeze);
         REQUIRE(local_wall_ms() >= end_before);
+        AccountSnapshot account;
+        (void)client->fetch_account(account);
+        REQUIRE(exchange.signed_requests() == 1);
+        return 0;
+    }
+    if (expected == "served") {
+        wait_until_over(freeze);
+        REQUIRE(local_wall_ms() >= end_before);
+        REQUIRE(durable.record_wait_served() == RateFreezeWaitRecord::Cleared);
         AccountSnapshot account;
         (void)client->fetch_account(account);
         REQUIRE(exchange.signed_requests() == 1);
@@ -390,6 +416,7 @@ int main(int argc, char* argv[]) {
             return answered(store, std::atoi(argv[3]), argv[4], std::string_view(argv[5]) == "clock", std::string_view(argv[6]) == "recorded");
         }
         if (g_phase == "restarted" && argc == 4) return restarted(store, argv[3]);
+        if (g_phase == "recorded" && argc == 4) return recorded(store, std::atoll(argv[3]));
         if (g_phase == "operator-tool" && argc == 8) {
             return operator_tool(store, argv[3], std::atoi(argv[4]), argv[5], static_cast<std::size_t>(std::atoi(argv[6])),
                                  std::string_view(argv[7]) == "stop");

@@ -546,7 +546,106 @@ protected:
         DurableRateFreeze durable;
     };
     std::unique_ptr<Process> start() { return std::make_unique<Process>(path_, *keys_); }
+
+    // What a 429 without exchange time leaves in the log, with a wait short enough to sit out here.
+    void record(std::int64_t wait_ms, std::int64_t deadline_ms = 0) {
+        const auto p = start();
+        ASSERT_TRUE(p->log.append_freeze_epoch_watermark(2, FrameTimeKind::UnknownBootstrap).acked());
+        ASSERT_TRUE(p->log.append_rate_freeze(payload(3, deadline_ms, wait_ms, 1, 1), FrameTimeKind::UnknownBootstrap).acked());
+    }
+    static void sit_out(const RestRateLimitFreeze& freeze) {
+        while (freeze.frozen()) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
 };
+
+TEST_F(DurableRateFreezeRestart, AWaitThatWasServedIsNotRepeatedAndTheFreezeIsClosed) {
+    record(200);
+    {
+        const auto p = start();
+        EXPECT_EQ(p->durable.record_wait_served(), RateFreezeWaitRecord::Nothing) << "nothing was read yet";
+        ASSERT_EQ(p->durable.restore(), RateFreezeRestore::Frozen);
+        EXPECT_EQ(p->durable.record_wait_served(), RateFreezeWaitRecord::Nothing) << "not while it lasts";
+        sit_out(p->freeze);
+        EXPECT_EQ(p->durable.record_wait_served(), RateFreezeWaitRecord::Cleared);
+        EXPECT_EQ(p->durable.record_wait_served(), RateFreezeWaitRecord::Nothing) << "once";
+        EXPECT_EQ(p->durable.restore(), RateFreezeRestore::Served);
+        EXPECT_EQ(p->durable.persist(ExchangeClock{}), RateFreezePersist::NothingNew);
+    }
+    const auto p = start();
+    ASSERT_EQ(p->durable.restore(), RateFreezeRestore::NoFreeze);
+    EXPECT_FALSE(p->freeze.frozen());
+    answer(p->freeze, 429, "30");
+    ASSERT_EQ(p->durable.persist(ExchangeClock{}), RateFreezePersist::Recorded);
+    EXPECT_EQ(p->durable.known().freeze_epoch, 2u) << "a new episode, not the closed one again";
+}
+
+TEST_F(DurableRateFreezeRestart, AnAnswerAfterTheClearInTheSameProcessOpensANewEpisode) {
+    record(100);
+    {
+        const auto p = start();
+        ASSERT_EQ(p->durable.restore(), RateFreezeRestore::Frozen);
+        sit_out(p->freeze);
+        ASSERT_EQ(p->durable.record_wait_served(), RateFreezeWaitRecord::Cleared);
+        answer(p->freeze, 429, "30");
+        ASSERT_EQ(p->durable.persist(ExchangeClock{}), RateFreezePersist::Recorded);
+        EXPECT_EQ(p->durable.known().freeze_epoch, 2u);
+    }
+    EXPECT_EQ(start()->durable.restore(), RateFreezeRestore::NeedsExchangeTime);
+}
+
+TEST_F(DurableRateFreezeRestart, AWaitThatWasNotServedToTheEndIsWaitedAllOverAgain) {
+    record(300);
+    {
+        const auto p = start();
+        ASSERT_EQ(p->durable.restore(), RateFreezeRestore::Frozen);  // and ends here
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(320));  // the time passes, but nobody measured it
+    const auto p = start();
+    ASSERT_EQ(p->durable.restore(), RateFreezeRestore::Frozen);
+    EXPECT_GT(left_ms(p->freeze), 200);
+}
+
+// The process ended between the two records.
+TEST_F(DurableRateFreezeRestart, AServedWaitWhoseClearIsMissingIsClosedByTheNextStart) {
+    record(50);
+    {
+        const auto p = start();
+        const auto armed = p->log.append_freeze_wait_arm(FreezeWaitArmPayload{1, 50, 1, 1}, FrameTimeKind::UnknownBootstrap);
+        ASSERT_TRUE(armed.acked());
+        std::this_thread::sleep_for(std::chrono::milliseconds(70));
+        FreezeWaitSatisfiedPayload wait{};
+        wait.freeze_epoch = 1;
+        wait.bound_conservative_wait_ms = 50;
+        wait.wait_generation = 1;
+        wait.arm_ordinal = 1;
+        wait.arm_frame_seq = armed.sequence;
+        wait.elapsed_steady_ms_claimed = 50;
+        ASSERT_TRUE(p->log.append_freeze_wait_satisfied(wait, FrameTimeKind::UnknownBootstrap).acked());
+    }
+    {
+        const auto p = start();
+        EXPECT_EQ(p->durable.restore(), RateFreezeRestore::Served);
+        EXPECT_FALSE(p->freeze.frozen());
+    }
+    EXPECT_EQ(start()->durable.restore(), RateFreezeRestore::NoFreeze);
+}
+
+TEST_F(DurableRateFreezeRestart, AServedWaitLeavesTheDeadlineToTheExchangesClock) {
+    record(100, wall_now_ms() + 600'000);
+    {
+        const auto p = start();
+        ASSERT_EQ(p->durable.restore(), RateFreezeRestore::NeedsExchangeTime);
+        sit_out(p->freeze);  // the wait alone; the deadline was not applied yet
+        EXPECT_EQ(p->durable.record_wait_served(), RateFreezeWaitRecord::Served);
+        EXPECT_EQ(p->durable.outstanding().conservative_wait_ms, 0);
+    }
+    const auto p = start();
+    ASSERT_EQ(p->durable.restore(), RateFreezeRestore::NeedsExchangeTime);
+    EXPECT_FALSE(p->freeze.frozen()) << "the wait is not held again";
+    EXPECT_EQ(p->durable.outstanding().conservative_wait_ms, 0);
+    EXPECT_EQ(p->durable.outstanding().deadline_utc_ms, p->durable.known().deadline_utc_ms);
+    EXPECT_EQ(p->durable.restore(ExchangeClock{}), RateFreezeRestore::Frozen);
+}
 
 TEST_F(DurableRateFreezeRestart, TheWaitIsNeverShorterAfterwardsWhateverTheClockErrorsWere) {
     // The exchange's clock is `ahead` of this machine's; each process read it with an error within the bound it noted. Both instants are of the same steady
@@ -636,15 +735,15 @@ TEST(DurableRateFreezeText, TheEndIsReadableAndRoundedUp) {
     EXPECT_EQ(exchange_time_text(-1), "-1 ms since 1970-01-01 UTC");
 
     EXPECT_EQ(rate_freeze_end_text(payload(0, 1'798'365'605'000, 0)), "until 2026-12-27 10:00:05 UTC (exchange time)");
-    EXPECT_EQ(rate_freeze_end_text(payload(3, 0, 420'000)), "for 420 s after every start (recorded without exchange time)");
+    EXPECT_EQ(rate_freeze_end_text(payload(3, 0, 420'000)), "for 420 s of waiting in one run (recorded without exchange time)");
     EXPECT_EQ(rate_freeze_end_text(payload(0, 1'798'365'605'000, 420'001)),
-              "until 2026-12-27 10:00:05 UTC (exchange time), and for 421 s after every start (recorded without exchange time)");
+              "until 2026-12-27 10:00:05 UTC (exchange time), and for 421 s of waiting in one run (recorded without exchange time)");
     EXPECT_EQ(rate_freeze_end_text(payload(2, 1'798'365'605'000, 420'000)), "until an operator clears the freeze with hy_freeze_clear (the exchange named no end)");
 }
 
 TEST(DurableRateFreezeText, WhatARecordMeansForTheStart) {
     EXPECT_EQ(recorded_freeze_text(RateFreezeRestore::Frozen, payload(3, 0, 420'000, 7)),
-              "FROZEN: the control-plane log records an HTTP 429/418 freeze (epoch 7). No signed request is sent for 420 s after every start (recorded without "
+              "FROZEN: the control-plane log records an HTTP 429/418 freeze (epoch 7). No signed request is sent for 420 s of waiting in one run (recorded without "
               "exchange time).");
     EXPECT_EQ(recorded_freeze_text(RateFreezeRestore::NotUnderstood, payload(9, 0, 0, 7)),
               "FROZEN: the control-plane log records an HTTP 429/418 freeze (epoch 7). No signed request is sent because this program does not understand the "

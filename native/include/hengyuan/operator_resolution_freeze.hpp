@@ -50,10 +50,10 @@ public:
         if (state == RateFreezeRestore::NeedsExchangeTime && exchange_.server_time()) state = durable_.restore(clock_);
         if (state == RateFreezeRestore::NoFreeze) return true;
         if (state == RateFreezeRestore::Served) {
-            err_.write_line("The recorded HTTP 429/418 freeze has passed on the exchange's clock.");
+            err_.write_line("The recorded HTTP 429/418 freeze is over.");
             return true;
         }
-        err_.write_line(recorded_freeze_text(state, durable_.known()));
+        err_.write_line(recorded_freeze_text(state, durable_.outstanding()));
         if (state != RateFreezeRestore::Frozen) {
             err_.write_line(state == RateFreezeRestore::NeedsExchangeTime
                                 ? "error: the exchange's time could not be read, so nothing says whether this freeze is over. Nothing signed was sent."
@@ -62,10 +62,11 @@ public:
         }
         const std::int64_t seconds = std::chrono::ceil<std::chrono::seconds>(RestRateLimitFreeze::Clock::duration(freeze_.observe().until_ticks) -
                                                                              RestRateLimitFreeze::Clock::now().time_since_epoch()).count();
-        err_.write_line("Waiting " + std::to_string(seconds) + " s for the recorded freeze to end, with both logs locked (Ctrl+C ends the tool; nothing is "
-                        "written).");
+        err_.write_line("Waiting " + std::to_string(seconds) + " s for the recorded freeze to end, with both logs locked (Ctrl+C ends the tool; the next "
+                        "run waits again).");
         while (freeze_.frozen()) sleeper_.sleep_for(std::chrono::milliseconds(100));
         err_.write_line("The recorded freeze is over.");
+        if (const std::string_view recorded = wait_record_text(durable_.record_wait_served()); !recorded.empty()) err_.write_line(recorded);
         return true;
     }
 

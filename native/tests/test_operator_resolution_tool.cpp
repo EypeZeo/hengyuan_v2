@@ -1396,7 +1396,7 @@ TEST_F(ToolFreezeTest, ARecordedFreezeIsWaitedOutBeforeAnythingIsSigned) {
     EXPECT_GE(wall_ms(), freeze.deadline_utc_ms);
     EXPECT_TRUE(err_says("FROZEN: the control-plane log records an HTTP 429/418 freeze (epoch 1). No signed request is sent until " +
                          exchange_time_text(freeze.deadline_utc_ms) + " (exchange time).")) << transcript();
-    EXPECT_TRUE(err_says(" s for the recorded freeze to end, with both logs locked (Ctrl+C ends the tool; nothing is written).")) << transcript();
+    EXPECT_TRUE(err_says(" s for the recorded freeze to end, with both logs locked (Ctrl+C ends the tool; the next run waits again).")) << transcript();
     EXPECT_TRUE(err_says("The recorded freeze is over."));
     EXPECT_EQ(file_bytes(cp_path_), cp_before_) << "what came from the log is not written to it again";
 }
@@ -1409,16 +1409,23 @@ TEST_F(ToolFreezeTest, AFreezeWithoutExchangeTimeIsServedInThisProcess) {
     EXPECT_GE(std::chrono::steady_clock::now() - start, std::chrono::milliseconds(300));
     EXPECT_EQ(limited_.signed_while_frozen, 0);
     EXPECT_EQ(limited_.time_reads_while_frozen, 0) << "the fence is counted from a reading after the wait";
+    EXPECT_TRUE(err_says("Recorded in the control-plane log: the wait was served, and the freeze is closed.")) << transcript();
+    EXPECT_EQ(recorded(), RateFreezeRestore::NoFreeze) << "the next process does not wait it again";
 }
 
-TEST_F(ToolFreezeTest, AToolThatIsStoppedWhileItWaitsHasSentNothingAndWrittenNothing) {
+// All it leaves is the FreezeWaitArm, which says that a wait began and counts for nothing.
+TEST_F(ToolFreezeTest, AToolThatIsStoppedWhileItWaitsHasSentNothingAndTheWaitIsStillOwed) {
     record_freeze(kFreezeSourceUnnamed429, 0, 420'000);
     freeze_sleeper_.stop_the_tool = true;
     EXPECT_EQ(run(resolve_args(kA.coid), &freeze_sleeper_), exit_code_of(ToolExit::Internal)) << transcript();
-    EXPECT_TRUE(err_says("No signed request is sent for 420 s after every start (recorded without exchange time).")) << transcript();
+    EXPECT_TRUE(err_says("No signed request is sent for 420 s of waiting in one run (recorded without exchange time).")) << transcript();
     EXPECT_TRUE(err_says("Waiting 420 s for the recorded freeze to end")) << transcript();
     EXPECT_TRUE(exchange_.calls.empty());
-    expect_nothing_written();
+    EXPECT_EQ(file_bytes(audit_path_), audit_before_);
+    EXPECT_EQ(file_bytes(cp_path_).size(), cp_before_.size() + kFreezeWaitArmFrameSize);
+    RateLimitFreezePayload known{};
+    EXPECT_EQ(recorded(&known), RateFreezeRestore::Frozen);
+    EXPECT_EQ(known.conservative_wait_ms, 420'000);
 }
 
 TEST_F(ToolFreezeTest, APermanentFreezeIsRefusedWithTheCommandThatEndsItAndListStillWorks) {
@@ -1456,7 +1463,7 @@ TEST_F(ToolFreezeTest, AFreezeThatCannotBeComparedWithTheExchangesTimeIsRefused)
 TEST_F(ToolFreezeTest, AFreezeThatHasPassedDelaysNothing) {
     record_freeze(kFreezeSourceTimed418, wall_ms() - 60'000, 0);
     EXPECT_EQ(run(resolve_args(kA.coid), &freeze_sleeper_), 0) << transcript();
-    EXPECT_TRUE(err_says("The recorded HTTP 429/418 freeze has passed on the exchange's clock.")) << transcript();
+    EXPECT_TRUE(err_says("The recorded HTTP 429/418 freeze is over.")) << transcript();
     EXPECT_EQ(freeze_sleeper_.freeze_steps, 0);
 }
 

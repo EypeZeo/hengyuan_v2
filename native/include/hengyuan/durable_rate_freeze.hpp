@@ -18,13 +18,15 @@
 //   * With a fresh exchange clock the frame holds an exchange-time deadline: the UPPER bound of the exchange's time now plus the rest of the wait.
 //     restore() subtracts the LOWER bound of the exchange's time then. Both only lengthen the wait, together by two seconds plus twice the clock error.
 //   * Without one (never synchronized, older than its time to live, or the wall clock jumped) no UTC is made up: the frame is UnknownBootstrap and holds a
-//     duration, never less than the default wait. restore() waits all of it again, on every start: a record that says "for so long" cannot tell how much of
-//     it has passed. Ending that takes the Arm / WaitSatisfied / FreezeClear frames of 7.3.1, which nothing writes yet.
+//     duration, never less than the default wait. A record that says "for so long" cannot tell how much of it has passed, so restore() waits all of it,
+//     writes FreezeWaitArm when it begins, and record_wait_served() writes FreezeWaitSatisfied when it is over. A later start does not wait it again. A
+//     process that ends before that leaves only the Arm, which counts for nothing: the next one waits all of it (7.3.1 item 2).
 //   * The local wall clock alone never becomes a deadline.
 //
-// WHAT IS NOT DONE. No FreezeClear is written here, so an episode with an end stays open for good. Once its exchange-time deadline has passed it delays
-// nothing any more, but each start needs the exchange clock to see that. A permanent freeze stays permanent until the operator's offline tool ends it
-// (owner_freeze_clear.hpp, src/hy_freeze_clear.cpp); the next freeze of that log then gets a new epoch.
+// WHAT ENDS AN EPISODE. One that holds no exchange-time deadline is closed with FreezeClear{ConservativeWaitCompleted} once its wait is satisfied. One
+// that holds a deadline stays open for good: once the deadline has passed it delays nothing any more, but each start needs the exchange clock to see that.
+// A permanent freeze stays permanent until the operator's offline tool ends it (owner_freeze_clear.hpp, src/hy_freeze_clear.cpp). After a clear the next
+// freeze of that log gets a new epoch.
 //
 // IF THE LOG DOES NOT TAKE THE FRAME, this process holds the only copy of the freeze. persist() makes it permanent in memory and answers Failed once;
 // failed() stays true. Ending the process would lose the freeze, so the caller should keep it until unrecorded_wait_over().
@@ -51,7 +53,7 @@ namespace hy {
 
 enum class RateFreezeRestore : std::uint8_t {
     NoFreeze = 0,           // the log holds no freeze that was not cleared
-    Served = 1,             // it holds one whose exchange-time deadline has passed: nothing is left to wait for
+    Served = 1,             // it holds one with nothing left to wait for: its deadline has passed, or its wait was served before
     Frozen = 2,             // the freeze object now holds the rest of the wait
     Permanent = 3,          // only an operator's clear could end it; the freeze object is permanent
     NeedsExchangeTime = 4,  // it ends at an exchange time and there is no fresh exchange clock. Synchronize the clock (an unsigned request) and call
@@ -60,6 +62,13 @@ enum class RateFreezeRestore : std::uint8_t {
 };
 
 enum class RateFreezePersist : std::uint8_t { NothingNew = 0, Recorded = 1, Failed = 2 };
+
+enum class RateFreezeWaitRecord : std::uint8_t {
+    Nothing = 0,   // there was no wait to record, or it is not over
+    Served = 1,    // FreezeWaitSatisfied is written; the exchange-time deadline of the episode stays
+    Cleared = 2,   // FreezeWaitSatisfied and FreezeClear are written: the log holds no freeze any more
+    Failed = 3,    // the log did not take it. The next start waits again.
+};
 
 class DurableRateFreeze {
 public:
@@ -77,10 +86,16 @@ public:
             hold_forever();
             return understood_ ? RateFreezeRestore::Permanent : RateFreezeRestore::NotUnderstood;
         }
-        if (!has_episode_) return RateFreezeRestore::NoFreeze;
+        if (!has_episode_) return closed_here_ ? RateFreezeRestore::Served : RateFreezeRestore::NoFreeze;
         if (known_.conservative_wait_ms > 0 && !wait_begun_) {
             wait_begun_ = true;  // once per process: a second call must not start it again
-            hold_for(known_.conservative_wait_ms);
+            if (satisfied_) {
+                // Served by an earlier process. If it ended between the two records, the clear is still to be written.
+                if (close_waited_episode() == RateFreezeWaitRecord::Cleared) return RateFreezeRestore::Served;
+            } else {
+                arm_wait();  // before the hold below, so that the log's measurement is never longer than the wait
+                hold_for(known_.conservative_wait_ms);
+            }
         }
         if (known_.deadline_utc_ms > 0) {
             // The exchange time first, the steady clock after it (in hold_for): time that passes in between lengthens the wait.
@@ -95,6 +110,23 @@ public:
         }
         if (freeze_.permanent()) return RateFreezeRestore::Permanent;
         return freeze_.frozen() ? RateFreezeRestore::Frozen : RateFreezeRestore::Served;
+    }
+
+    // To be called once the freeze object has left the wait restore() put into it, before anything signed is sent. Writes that the conservative wait was
+    // served, and ends the episode if nothing else holds it.
+    RateFreezeWaitRecord record_wait_served() noexcept {
+        if (!arm_written_ || freeze_.frozen()) return RateFreezeWaitRecord::Nothing;
+        arm_written_ = false;
+        FreezeWaitSatisfiedPayload wait{};
+        wait.freeze_epoch = known_.freeze_epoch;
+        wait.bound_conservative_wait_ms = known_.conservative_wait_ms;
+        wait.wait_generation = known_.wait_generation;
+        wait.arm_ordinal = 1;
+        wait.arm_frame_seq = arm_sequence_;
+        wait.elapsed_steady_ms_claimed = known_.conservative_wait_ms;
+        if (!log_.append_freeze_wait_satisfied(wait, FrameTimeKind::UnknownBootstrap).acked()) return RateFreezeWaitRecord::Failed;
+        satisfied_ = true;
+        return close_waited_episode();
     }
 
     // Writes the freeze if it became longer, or worse in kind, than what the log covers.
@@ -142,6 +174,13 @@ public:
     // The episode as the log has it, folded over its frames, plus the frame that could not be written if failed(). For messages. All zero when there is none.
     [[nodiscard]] const RateLimitFreezePayload& known() const noexcept { return known_; }
 
+    // known() without a wait that has been served: what a start still has to sit out.
+    [[nodiscard]] RateLimitFreezePayload outstanding() const noexcept {
+        RateLimitFreezePayload rest = known_;
+        if (satisfied_) rest.conservative_wait_ms = 0;
+        return rest;
+    }
+
 private:
     static constexpr std::int64_t kTicksPerMs = RestRateLimitFreeze::Clock::period::den / 1000;
     static_assert(RestRateLimitFreeze::Clock::period::num == 1 && RestRateLimitFreeze::Clock::period::den % 1000 == 0, "whole ticks per millisecond");
@@ -174,6 +213,8 @@ private:
             known_, has_episode_, permanent, epochs, weights, has_weights, usage, has_usage, bridge, has_bridge, next_epoch, has_watermark, attempts,
             attempt_count, clear, has_clear, satisfied, has_satisfied, arm, has_arm);
         next_epoch_ = has_watermark ? next_epoch : 1;
+        satisfied_ = has_episode_ && has_satisfied && satisfied.freeze_epoch == known_.freeze_epoch && satisfied.wait_generation == known_.wait_generation &&
+                     satisfied.bound_conservative_wait_ms == known_.conservative_wait_ms;
         understood_ = status == RecoveryScanStatus::Clean || status == RecoveryScanStatus::Recovered;
         if (!has_episode_) {
             known_ = RateLimitFreezePayload{};
@@ -183,6 +224,33 @@ private:
         const bool names_a_wait = known_.source == kFreezeSourcePermanent || known_.deadline_utc_ms > 0 || known_.conservative_wait_ms > 0;
         understood_ = understood_ && known_.source <= kFreezeSourceUnnamed429 && known_.freeze_epoch != 0 && known_.deadline_utc_ms >= 0 &&
                       known_.conservative_wait_ms >= 0 && names_a_wait;
+    }
+
+    void arm_wait() noexcept {
+        FreezeWaitArmPayload arm{};
+        arm.freeze_epoch = known_.freeze_epoch;
+        arm.bound_conservative_wait_ms = known_.conservative_wait_ms;
+        arm.wait_generation = known_.wait_generation;
+        arm.arm_ordinal = 1;
+        const AuditAppendResult result = log_.append_freeze_wait_arm(arm, FrameTimeKind::UnknownBootstrap);
+        arm_written_ = result.acked();  // not written: the wait is held all the same, and the next start holds it again
+        arm_sequence_ = result.sequence;
+    }
+
+    // The wait of the episode is satisfied in the log. With no exchange-time deadline nothing else holds the episode.
+    RateFreezeWaitRecord close_waited_episode() noexcept {
+        if (known_.deadline_utc_ms != 0) return RateFreezeWaitRecord::Served;
+        FreezeClearPayload clear{};
+        clear.freeze_epoch = known_.freeze_epoch;
+        clear.clear_kind = FreezeClearKind::ConservativeWaitCompleted;
+        clear.bound_conservative_wait_ms = known_.conservative_wait_ms;
+        clear.bound_wait_generation = known_.wait_generation;
+        if (!log_.append_freeze_clear(clear, FrameTimeKind::UnknownBootstrap).acked()) return RateFreezeWaitRecord::Failed;
+        known_ = RateLimitFreezePayload{};
+        has_episode_ = false;
+        satisfied_ = false;
+        closed_here_ = true;
+        return RateFreezeWaitRecord::Cleared;
     }
 
     // The frame for this event (L4 7.3.1 item 1): the kind of freeze from the answer, then the time it can be given.
@@ -224,6 +292,7 @@ private:
             if (epoch == 0 || epoch == std::numeric_limits<std::uint32_t>::max()) return false;  // 0 is never an epoch, and there must be a next one
             if (!log_.append_freeze_epoch_watermark(epoch + 1, time_kind).acked()) return false;
             event.freeze_epoch = epoch;
+            next_epoch_ = epoch + 1;
         }
         return log_.append_rate_freeze(event, time_kind).acked();
     }
@@ -251,6 +320,10 @@ private:
     bool understood_{false};
     bool wait_begun_{false};
     bool failed_{false};
+    bool satisfied_{false};    // the log holds FreezeWaitSatisfied for the wait of known_
+    bool arm_written_{false};  // this object wrote FreezeWaitArm and has not recorded the wait yet
+    bool closed_here_{false};  // this object wrote the FreezeClear of the episode it read
+    std::uint64_t arm_sequence_{0};
     std::uint32_t next_epoch_{1};
     std::int64_t covered_until_{RestRateLimitFreeze::kNeverFrozen};     // the freeze up to this instant is in the log
     std::int64_t unrecorded_until_{RestRateLimitFreeze::kNeverFrozen};  // meaningful only when failed_
@@ -280,9 +353,20 @@ inline std::string rate_freeze_end_text(const RateLimitFreezePayload& freeze) {
     if (freeze.conservative_wait_ms > 0) {
         if (!text.empty()) text += ", and ";
         text += "for " + std::to_string(freeze.conservative_wait_ms / 1000 + (freeze.conservative_wait_ms % 1000 != 0 ? 1 : 0)) +
-                " s after every start (recorded without exchange time)";
+                " s of waiting in one run (recorded without exchange time)";
     }
     return text.empty() ? "until its end is known" : text;
+}
+
+// What a program says after record_wait_served(). Empty when there was nothing to record.
+inline std::string_view wait_record_text(RateFreezeWaitRecord result) noexcept {
+    switch (result) {
+        case RateFreezeWaitRecord::Nothing: break;
+        case RateFreezeWaitRecord::Served: return "Recorded in the control-plane log: the wait without exchange time was served. A later start does not repeat it.";
+        case RateFreezeWaitRecord::Cleared: return "Recorded in the control-plane log: the wait was served, and the freeze is closed.";
+        case RateFreezeWaitRecord::Failed: return "ALERT: the control-plane log did not take the record that the wait was served; the next start waits again.";
+    }
+    return {};
 }
 
 // What a program says before it signs anything, when restore() found a freeze that still holds (every state but NoFreeze and Served).

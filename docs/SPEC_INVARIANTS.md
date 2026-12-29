@@ -1232,10 +1232,14 @@ POSIX flock/Windows 无共享 CreateFileA、每次 append 同步 fsync、本地 
 并在下一个进程签名任何请求之前恢复它（§7.3.1）。不变量：
 - **重启后的等待绝不比重启前短**：有新鲜的交易所时钟时，记录的截止时刻取交易所时间的上界加剩余等待，恢复时减去交易所时间的
   下界，两边的误差都只会延长等待。没有时（从未同步、超过有效期、本机时钟跳变）不编造 UTC：帧记为
-  `FrameTimeKind::UnknownBootstrap`，只带一个不短于 420 s 的时长，**每次启动都从头等满**。本机墙钟从不变成截止时刻。
+  `FrameTimeKind::UnknownBootstrap`，只带一个不短于 420 s 的时长。本机墙钟从不变成截止时刻。
+- **时长只能在一个进程内从头服满**：`restore()` 开始等待时写 `FreezeWaitArm`，等完后 `record_wait_served()` 写
+  `FreezeWaitSatisfied`，此后的启动不再重等。进程在此之前结束，只留下 Arm，它什么也不算，下一个进程重新等满。没有交易所时间
+  截止时刻的一段随即写 `FreezeClear{ConservativeWaitCompleted}` 关闭；两条记录之间中断时由下一次启动补写。带截止时刻的一段只记
+  “时长已服满”，截止时刻仍按交易所时钟判断，保持打开。
 - **写入次序**：新的一段冻结先写 `FreezeEpochWatermark`，得到确认后才写 `RateLimitFreeze`；未解除的一段再次变长、或来了更严重的回答时（更短的 418 晚于更长的 429）沿用原 epoch，
   来源取较严重者，已知截止时刻照抄不清零，带时长的帧把 `wait_generation` 加一（不能再加时按写入失败处理）。
-  `ControlPlaneLogSink` 不检查这些约定，由写入方保证（它只检查 `FreezeClear`，见下）。
+  `ControlPlaneLogSink` 不检查这些约定，由写入方保证（它检查等待证据与 `FreezeClear`，见下）。
 - **读不懂就不启动**：来源未定义、epoch 为 0、时间为负、没有任何等待信息，或日志恢复状态不是正常，都按永久冻结处理并拒绝启动。
   永久冻结（418 缺头或头不合法、无法表示的等待值）同样写盘，恢复后仍是永久，两个模式都拒绝启动，直到 Owner 签名解除（见下）。
 - **单线程**：两个模式的全部签名 REST 请求与控制面日志都在主线程；预检线束在每个可能收到 429/418 的步骤之后、以及进程
@@ -1244,8 +1248,8 @@ POSIX flock/Windows 无共享 CreateFileA、每次 append 同步 fsync、本地 
   或到达本次运行的时限时，以退出码 2 结束。
 - **恢复次序**：先读日志再读凭据；需要交易所时间时只先发一次不签名的 `/time`。等待在进程内进行，`--cancel-only` 剩余时间超过本次
   时限则不启动，并提示到交易所网站或应用撤单。
-- **仍有的窗口与缺口**：从响应头到达至冻结帧刷盘之间被杀，这次冻结丢失（`native/tests/test_rate_freeze_restart.cmake` 固定了这一点）；非永久的
-  冻结没有任何写入方写 `FreezeClear`，所以永远保持打开，截止时刻已过的只需交易所时钟确认，没有时间的每次启动都重新等满；冻结期间启动时的那次
+- **仍有的窗口与缺口**：从响应头到达至冻结帧刷盘之间被杀，这次冻结丢失（`native/tests/test_rate_freeze_restart.cmake` 固定了这一点）；带交易所
+  时间截止时刻的冻结没有任何写入方写 `FreezeClear`（规范要求 `ProbeVerified`，探针未实现），所以保持打开，截止时刻已过的只需交易所时钟确认；冻结期间启动时的那次
   `/time` 与既有的周期对时没有 `FreezeProbeAttempt`，与 §7.3.1 不符；预检、`--owner-reset` 与 `--owner-reset-drill` 既不写也不恢复冻结。
 
 **[已实现：`hy_operator_resolve`]** 离线工具结清订单时用同一个 `DurableRateFreeze`（`operator_resolution_freeze.hpp` 的 `FreezeKeepingExchange`，
@@ -1258,11 +1262,23 @@ POSIX flock/Windows 无共享 CreateFileA、每次 append 同步 fsync、本地 
   `--list` 不受此限。工具从不创建控制面日志。看不出来的只有连同旧 tip 锚点一起放回去的旧日志（与线束相同）。
 - **仍有的窗口**：从响应头到达至冻结帧刷盘之间被杀，这次冻结丢失；`/time` 自己收到的 429/418 不记录。
 
+**[已实现：等待证据]** `freeze_clear_rules.hpp` 的 `check_wait_arm()`、`check_wait_satisfied()` 与 `check_freeze_clear()`，
+`ControlPlaneLogSink` 在追加前与恢复时用同一套判定。不变量：
+- **证据只认当前这一段、这个时长、这个代数**：只对单个未解除、非永久、时长大于 0、代数大于 0 的冻结有效；新的带时长回答把代数加一，
+  旧的 Arm 与 Satisfied 作废；新 epoch 从没有证据开始；两个未解除的 epoch 不收任何证据。
+- **时间由 sink 自己量**：`FreezeWaitSatisfied` 必须引用**本对象**写下并得到确认的 Arm，且从确认起单调时钟走满时长；载荷里自报的
+  已过时间不作证据。上一个进程的 Arm 量不出任何东西。恢复时只能核对帧的次序与内容，时间由当时写它的进程量过（持有存储密钥者能伪造，
+  与其他帧相同）。
+- **`ConservativeWaitCompleted` 解除**：非永久、`deadline_utc_ms == 0`、当前代数已有 Satisfied、解除帧的时长与代数等于折叠值。
+  缺任何一项都不写一个字节；日志里出现这样的帧时冻结继续有效。
+- **不写 `FreezeProbeAttempt`，不发任何请求**；`--scope-run`、`--cancel-only`（`pass_recorded_freeze`）与 `hy_operator_resolve`
+  在等待循环结束后、第一个签名请求之前记录。记录写失败只告警：本次照常继续（时间确实等过了），下一次启动重新等。
+
 **[已实现：永久冻结的操作员解除]** `freeze_clear_rules.hpp` 的 `check_freeze_clear()` 判定一条 `FreezeClear` 是否合法，`ControlPlaneLogSink`
 在追加前与恢复时用同一个函数；`owner_freeze_clear.hpp` 与离线工具 `hy_freeze_clear` 是唯一的写入方（§7.3.1，`FreezeClearKind::OperatorAuthorized`）。不变量：
 - **只解除被点名的那一个永久冻结**：来源必须恰好是 2，epoch 与唯一未解除的冻结相同，等待值与等待代数等于折叠值，压实代数为 0（本仓库没有压实），
-  `bound_tip_seq` / `bound_tip_mac` 恰好是解除帧的前一帧，`mac` 用签日志帧的同一把密钥验证。其余一律不合法，包括任何冻结上的
-  `ProbeVerified` / `ConservativeWaitCompleted`（规范允许，但其证据这里无法核验，也没有写入方）。
+  `bound_tip_seq` / `bound_tip_mac` 恰好是解除帧的前一帧，`mac` 用签日志帧的同一把密钥验证。`OperatorAuthorized` 的其余情形一律
+  不合法；`ProbeVerified` 在任何冻结上都不合法（规范允许，但其证据这里无法核验，也没有写入方）。
 - **不合法的解除不是解除**：追加时返回 `Failed`，不写一个字节，也不围栏；日志里真有这样一帧时冻结继续有效，恢复不报告它，只计数
   （`recovered_refused_clears()`）。残缺的解除帧按撕裂尾部截掉，冻结仍在。
 - **不止一个未解除的 epoch，或冻结记录违反约定（epoch 为 0、时间为负、来源未定义）时，没有任何东西能解除**，保持冻结；`DurableRateFreeze` 不会写出这种日志。
@@ -3083,9 +3099,9 @@ baseline 校验等）——刻意延后，`recover_control_plane` 里 `out_uncle
   - `recover_control_plane`：对多数记录类型是 latest-frame-wins（同 Phase 0 之前的原始设计），
     但对 `RateLimitFreeze`/`FreezeClear`/`FreezeWaitSatisfied` 三者加三条**安全关键** fold 规则：
     (a) 扫描到**合法**的 `FreezeClear` 帧时（`check_freeze_clear()`，见上文冻结子系统），`out_has_freeze` 置 false，
-    之后若有更新的 `RateLimitFreeze` 帧再重新置 true；(b) `out_has_wait_satisfied` 只有在折叠出的
-    最新 `WaitSatisfied`/`CompactedFreezeWaitEvidence` 帧的 `wait_generation` 等于折叠出的
-    `out_active_freeze.wait_generation`（且 > 0）时才为 true，跨代残留证据一律视为不满足；(c) 未解除的一段冻结取它**全部**帧的
+    之后若有更新的 `RateLimitFreeze` 帧再重新置 true；(b) `out_has_wait_satisfied` 只有在当前这一段里有合法的
+    `FreezeWaitSatisfied`（引用在它之前的合法 Arm，见上文“等待证据”）且其 `wait_generation` 仍等于折叠值时才为 true，
+    跨代、跨段的残留证据一律视为不满足；(c) 未解除的一段冻结取它**全部**帧的
     折叠（`fold_rate_limit_freeze`：最晚截止时刻、最长等待、最大代数、最严重来源），不是最后一帧——否则较短的一帧会缩短等待、
     普通 429 会盖掉永久冻结；出现第二个未解除的 epoch 时合并两者并报告 2（“多于一个”），此后任何单个 epoch 的解除或等待证据都不作数。
     这三条是从"业务规则"里挑出来实现的部分。8 槽 `FreezeProbeAttemptPayload` 环：索引 0 最老，

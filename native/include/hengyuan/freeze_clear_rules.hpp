@@ -1,10 +1,17 @@
 // SPDX-License-Identifier: proprietary
-// freeze_clear_rules.hpp -- which FreezeClear record ends a 429/418 freeze (docs/BINANCE_PRIVATE_REST_L4_SPEC.md 7.3.1 and 10, append_freeze_clear).
+// freeze_clear_rules.hpp -- which records end a 429/418 freeze, or a part of its wait (docs/BINANCE_PRIVATE_REST_L4_SPEC.md 7.3.1 and 10,
+// append_freeze_wait_arm, append_freeze_wait_satisfied, append_freeze_clear).
 //
-// ONE RULE, TWO PLACES. ControlPlaneLogSink asks check_freeze_clear() before it writes a clear, and again for every clear it reads back, each time against
-// the freeze and the log position of that moment. A clear that fails is not a clear: it is not written, and in a log it changes nothing.
+// ONE RULE, TWO PLACES. ControlPlaneLogSink asks these functions before it writes one of the three records, and again for every one it reads back, each
+// time against the freeze and the log position of that moment. A record that fails is not evidence: it is not written, and in a log it changes nothing.
 //
-// WHAT IS ACCEPTED. Only OperatorAuthorized, only for one permanent freeze, and only from the place in the log it was made for:
+// A SERVED WAIT. A freeze recorded without exchange time holds a duration. FreezeWaitArm says its wait has begun, FreezeWaitSatisfied that the whole of it
+// has passed since that Arm; both name the episode, the wait and the wait generation, and count for nothing else. A newer wait-bearing answer advances the
+// generation, a new episode starts with no evidence, and two uncleared epochs take none. That the time really passed is NOT in these functions: the sink
+// measures it on the steady clock from its own Arm (a record read back was measured by the process that wrote it).
+//
+// WHICH CLEARS ARE ACCEPTED. ConservativeWaitCompleted: one freeze that is not permanent, holds no exchange-time deadline, and whose wait is satisfied.
+// OperatorAuthorized: only for one permanent freeze, and only from the place in the log it was made for:
 //   * the freeze named is the one that is active, it is permanent (source exactly 2), and it is the only uncleared one. Two uncleared epochs share one
 //     folded record, so no clear can name both; nothing here ends that state, nor a freeze whose record breaks its contract;
 //   * bound_tip_seq and bound_tip_mac are the record directly before the clear. Any other record in between, or the same clear a second time, breaks this;
@@ -12,8 +19,8 @@
 //     generation), and `mac` verifies under the key that signs the log record itself.
 //
 // STRICTER THAN THE SPEC, on purpose:
-//   * ProbeVerified and ConservativeWaitCompleted are legal in the spec for a freeze that is not permanent, on evidence (a probe proof, a wait the sink
-//     measured). Nothing here can check that evidence and nothing writes those records, so they are refused for every freeze.
+//   * ProbeVerified is legal in the spec for a freeze that is not permanent, on a probe proof. Nothing here can check that proof and nothing writes the
+//     record, so it is refused for every freeze.
 //   * the spec does not say that OperatorAuthorized is illegal for a freeze that is not permanent; formal/freeze_episode_recovery.tla only lets it end a
 //     permanent one, and so does this rule. A timed freeze ends by itself.
 //
@@ -44,9 +51,25 @@ struct ActiveFreeze {
     bool active{false};
     bool several_epochs{false};  // `folded` then aggregates more than one epoch
 
+    // The wait evidence of this episode. A generation of 0 is no evidence: a frame with a wait has a generation of at least 1.
+    std::uint64_t arm_sequence{0};          // the log sequence of the latest legal FreezeWaitArm
+    std::uint32_t arm_ordinal{0};           // and its ordinal
+    std::uint32_t armed_generation{0};      // and the wait generation it armed
+    std::uint32_t satisfied_generation{0};  // of the latest legal FreezeWaitSatisfied
+    std::int64_t satisfied_wait_ms{0};      // and the wait it was for
+
+    // The whole conservative wait of the freeze as it stands now has been served.
+    [[nodiscard]] bool wait_satisfied() const noexcept {
+        // The wait is compared as well: a longer one under the same generation has not been served.
+        return active && !several_epochs && satisfied_generation != 0 && satisfied_generation == folded.wait_generation &&
+               satisfied_wait_ms == folded.conservative_wait_ms;
+    }
+
     void add(const RateLimitFreezePayload& frame) noexcept {
         if (!active) {
-            *this = {frame, true, false};
+            *this = ActiveFreeze{};  // a new episode starts with no wait evidence
+            folded = frame;
+            active = true;
             return;
         }
         if (frame.freeze_epoch != folded.freeze_epoch) several_epochs = true;
@@ -74,6 +97,7 @@ enum class FreezeClearCheck : std::uint8_t {
     OtherTip = 9,         // made for another place in the log
     Incomplete = 10,      // no store uuid, nonce or operator, or an expiry that is not after the time of the clear
     BadMac = 11,
+    NotWaited = 12,       // ConservativeWaitCompleted without a satisfied wait, for this generation
 };
 
 // Can this freeze be ended by an operator at all? The part of the rule that needs no clear.
@@ -85,6 +109,24 @@ constexpr FreezeClearCheck check_clearable(const ActiveFreeze& freeze) noexcept 
         return FreezeClearCheck::NotUnderstood;
     }
     return folded.source == kFreezeSourcePermanent ? FreezeClearCheck::Legal : FreezeClearCheck::NotPermanent;
+}
+
+// Whether this freeze has a conservative wait that records can speak of, and these name it.
+constexpr bool names_the_wait(const ActiveFreeze& freeze, std::uint32_t epoch, std::int64_t wait_ms, std::uint32_t generation) noexcept {
+    const auto& folded = freeze.folded;
+    return freeze.active && !freeze.several_epochs && folded.freeze_epoch != 0 && folded.source != kFreezeSourcePermanent &&
+           folded.source <= kFreezeSourceUnnamed429 && folded.deadline_utc_ms >= 0 && folded.conservative_wait_ms > 0 && folded.wait_generation != 0 &&
+           epoch == folded.freeze_epoch && wait_ms == folded.conservative_wait_ms && generation == folded.wait_generation;
+}
+
+constexpr bool check_wait_arm(const ActiveFreeze& freeze, const FreezeWaitArmPayload& arm) noexcept {
+    return names_the_wait(freeze, arm.freeze_epoch, arm.bound_conservative_wait_ms, arm.wait_generation) && arm.arm_ordinal != 0;
+}
+
+constexpr bool check_wait_satisfied(const ActiveFreeze& freeze, const FreezeWaitSatisfiedPayload& wait) noexcept {
+    return names_the_wait(freeze, wait.freeze_epoch, wait.bound_conservative_wait_ms, wait.wait_generation) &&
+           freeze.armed_generation == wait.wait_generation && wait.arm_frame_seq == freeze.arm_sequence && wait.arm_ordinal == freeze.arm_ordinal &&
+           wait.elapsed_steady_ms_claimed >= wait.bound_conservative_wait_ms;
 }
 
 // HMAC-SHA256 over the wire form of the whole payload with `mac` zero, behind a domain string (with its NUL) that no log record starts with. The spec asks
@@ -103,6 +145,22 @@ inline crypto::Sha256Digest freeze_clear_mac(FreezeClearPayload clear, std::span
 // `before` is the record directly before the clear; `key_id` and `key` sign the log record that carries it.
 inline FreezeClearCheck check_freeze_clear(const ActiveFreeze& freeze, const FreezeClearPayload& clear, const ControlLogTip& before, std::uint32_t key_id,
                                            std::span<const std::byte> key) noexcept {
+    if (clear.clear_kind == FreezeClearKind::ConservativeWaitCompleted) {
+        if (!freeze.active) return FreezeClearCheck::NoFreeze;
+        if (freeze.several_epochs) return FreezeClearCheck::SeveralEpochs;
+        const auto& folded = freeze.folded;
+        if (folded.freeze_epoch == 0 || folded.deadline_utc_ms < 0 || folded.conservative_wait_ms < 0 || folded.source > kFreezeSourceUnnamed429) {
+            return FreezeClearCheck::NotUnderstood;
+        }
+        // A permanent freeze is the operator's, and an exchange-time deadline is judged against the exchange's clock, not against a wait.
+        if (folded.source == kFreezeSourcePermanent || folded.deadline_utc_ms != 0) return FreezeClearCheck::KindRefused;
+        if (clear.freeze_epoch != folded.freeze_epoch) return FreezeClearCheck::OtherEpoch;
+        if (clear.bound_conservative_wait_ms != folded.conservative_wait_ms || clear.bound_wait_generation != folded.wait_generation) {
+            return FreezeClearCheck::OtherWait;
+        }
+        if (clear.bound_generation != 0) return FreezeClearCheck::OtherGeneration;
+        return folded.conservative_wait_ms > 0 && freeze.wait_satisfied() ? FreezeClearCheck::Legal : FreezeClearCheck::NotWaited;
+    }
     if (const auto clearable = check_clearable(freeze); clearable != FreezeClearCheck::Legal) return clearable;
     if (clear.freeze_epoch != freeze.folded.freeze_epoch) return FreezeClearCheck::OtherEpoch;
     if (clear.clear_kind != FreezeClearKind::OperatorAuthorized) return FreezeClearCheck::KindRefused;
