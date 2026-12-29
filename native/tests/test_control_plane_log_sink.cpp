@@ -710,6 +710,19 @@ TEST_F(ControlPlaneWaitEvidenceTest, ANewerAnswerWithAWaitMakesTheEvidenceWorthl
     EXPECT_FALSE(clear_waited(sink, again)) << "nor one that names the new generation";
 }
 
+// The writer in this tree advances the generation with every wait; a frame that does not must not borrow the evidence of the shorter wait.
+TEST_F(ControlPlaneWaitEvidenceTest, ALongerWaitUnderTheSameGenerationHasNotBeenServed) {
+    const auto f = unnamed();
+    append(f);
+    ControlPlaneLogSink sink(base_path_, *key_ring_, 1);
+    ASSERT_TRUE(arm_and_satisfy(sink, f));
+    auto longer = f;
+    longer.conservative_wait_ms = kWaitMs * 10;
+    ASSERT_TRUE(sink.append_rate_freeze(longer, FrameTimeKind::UnknownBootstrap).acked());
+    EXPECT_FALSE(sink.active_freeze().wait_satisfied());
+    EXPECT_FALSE(clear_waited(sink, longer));
+}
+
 TEST_F(ControlPlaneWaitEvidenceTest, TheEvidenceOfAClearedEpisodeSaysNothingAboutTheNextOne) {
     append(unnamed());
     {

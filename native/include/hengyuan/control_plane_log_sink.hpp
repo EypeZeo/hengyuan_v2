@@ -427,7 +427,7 @@ public:
             if (!check_wait_satisfied(live_freeze_, wait)) return 0;
             return encode_freeze_wait_satisfied_frame(out, key_id, seq, time_kind, recorded_utc_ms, wait, prev, key);
         });
-        if (result.acked()) live_freeze_.satisfied_generation = wait.wait_generation;
+        if (result.acked()) take_wait_satisfied(live_freeze_, wait);
         return result;
     }
 
@@ -592,6 +592,11 @@ private:
         freeze.arm_sequence = sequence;
         freeze.arm_ordinal = arm.arm_ordinal;
         freeze.armed_generation = arm.wait_generation;
+    }
+
+    static void take_wait_satisfied(ActiveFreeze& freeze, const FreezeWaitSatisfiedPayload& wait) noexcept {
+        freeze.satisfied_generation = wait.wait_generation;
+        freeze.satisfied_wait_ms = wait.bound_conservative_wait_ms;
     }
 
     // --- Recovery scan: naive fold + the three safety-critical rules ---
@@ -832,7 +837,7 @@ private:
                         return RecoveryScanStatus::Corrupt;
                     }
                     if (check_wait_satisfied(fold_.freeze, f.payload)) {
-                        fold_.freeze.satisfied_generation = f.payload.wait_generation;
+                        take_wait_satisfied(fold_.freeze, f.payload);
                         fold_.wait_satisfied = f.payload;
                     }
                     frame_mac = f.mac;

@@ -56,10 +56,13 @@ struct ActiveFreeze {
     std::uint32_t arm_ordinal{0};           // and its ordinal
     std::uint32_t armed_generation{0};      // and the wait generation it armed
     std::uint32_t satisfied_generation{0};  // of the latest legal FreezeWaitSatisfied
+    std::int64_t satisfied_wait_ms{0};      // and the wait it was for
 
     // The whole conservative wait of the freeze as it stands now has been served.
     [[nodiscard]] bool wait_satisfied() const noexcept {
-        return active && !several_epochs && satisfied_generation != 0 && satisfied_generation == folded.wait_generation;
+        // The wait is compared as well: a longer one under the same generation has not been served.
+        return active && !several_epochs && satisfied_generation != 0 && satisfied_generation == folded.wait_generation &&
+               satisfied_wait_ms == folded.conservative_wait_ms;
     }
 
     void add(const RateLimitFreezePayload& frame) noexcept {
