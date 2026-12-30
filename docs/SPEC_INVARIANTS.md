@@ -433,18 +433,18 @@ python tools/spec_xref_check.py is_exchange_final AuditAppendResult
   `symbol_id`，之后的刷新必须在同一位置给出同一个名字，否则整批拒绝：不追加持久快照、不发布、版本号不变，旧快照继续生效。
   改名、重排、在已发布序号之前插入、条数变少（含只删尾部，否则该序号之后会被别的标的占用）、重名、空名或无结尾的名字都拒绝；
   只允许在尾部追加新名字；拒因经可选的出参返回。重排按拒绝处理，不做按名字重映射。检查由 owner 线程在持久写入之前完成，发布仍在 `mu_` 写锁内。
-  - **跨重启**（`bind_recorded_symbol_names` + `require_recorded_names`，2026-12-29）：`--scope-run` 与 `--cancel-only` 打开控制面日志后、
+  - **跨重启**（`bind_recorded_symbol_names` + `require_recorded_names`，2026-12-29）：`--scope-run`、`--cancel-only` 与 `--owner-reset` 打开控制面日志后、
     读取凭据之前，把日志快照给出的 `symbol_id` → 名字交给注册表，首次刷新按上面同样的规则核对：改名或缺号拒绝启动，被拒的列表不写进日志。
-    日志自身不能给出一一对应时（同一序号两个名字、名字不是标的名、同一名字占两个序号）两种模式都拒绝启动，没有解除或迁移工具；
+    日志自身不能给出一一对应时（同一序号两个名字、名字不是标的名、同一名字占两个序号）这三种模式都拒绝启动，没有解除或迁移工具；
     此时要撤单只能在交易所侧操作。
   - **没有覆盖**：核对依据只是这份日志。日志与锚点一起被换回旧副本，或从未记录过任何标的时，首次刷新仍接受任意顺序（L-50 的相邻问题）。
-    预检、`--owner-reset` 与 `--owner-reset-drill` 用不落盘的 sink，没有核对依据。
+    预检与 `--owner-reset-drill` 用不落盘的 sink，没有核对依据。
   - **拒绝之后做什么没有规定**：旧快照（含已下架标的的 `is_trading`）继续生效，`current_rules_version()` 不变；目前没有运行期
     刷新调度，唯一的生产调用者是预检线束的冷启动。
 
 ### 存储的控制面日志（`store_control_log.hpp`）
 
-- `open_store_control_log` — `--scope-run` 与 `--cancel-only` 在读取凭据之前打开审计日志同目录的 `control.log`，用同一个 `KeyRing`
+- `open_store_control_log` — `--scope-run`、`--cancel-only` 与 `--owner-reset`（2026-12-30 起）在读取凭据之前打开审计日志同目录的 `control.log`，用同一个 `KeyRing`
   和审计密钥 id（与 `native/src/hy_r6_prepare_drill.cpp` 创建的布局相同），`SymbolRegistry` 的快照追加到它。快照没有得到持久确认就不发布，
   进程在第一个签名请求之前退出。
   - **绝不创建**：存储里没有任何记录说明它有过控制面日志，日志连同锚点一起被删之后与“从来没有过”无法区分。本仓库创建绑定存储的工具
@@ -453,7 +453,7 @@ python tools/spec_xref_check.py is_exchange_final AuditAppendResult
     最后一次追加被撕裂时按 `ControlPlaneLogSink` 的既有规则截掉后接受。
   - **单写者**：`ControlPlaneLogSink` 自己的独占锁（`control.log.cp.lock`），不等待；次序是先审计日志后控制面日志，与 `hy_operator_resolve` 相同。
   - **没有覆盖**：日志与锚点一起被换回同一存储的旧副本看不出来；两份日志仍不互相记录对方的身份（L-50）；
-    快照在核对交易所账户 UID 之前追加；每次启动追加一帧，没有压缩。预检、`--owner-reset` 与 `--owner-reset-drill` 仍用不落盘的 sink。
+    快照在核对交易所账户 UID 之前追加；每次启动追加一帧，没有压缩。预检与 `--owner-reset-drill` 仍用不落盘的 sink。
   - 429/418 冻结写在同一份日志里（见“崩溃恢复 / Freeze 子系统”）。
 
 ### 容量 / 生命周期
@@ -1228,7 +1228,7 @@ POSIX flock/Windows 无共享 CreateFileA、每次 append 同步 fsync、本地 
   位置由 `test_rest_freeze_guard` 固定。
 - **未实现**：`FreezeProbeCredit`、公开接口（`/time`、`exchangeInfo`）的冻结。进程内没有操作员解除；写进日志的永久冻结由离线工具解除，见下。
 
-**[已实现：`--scope-run` 与 `--cancel-only`]** `durable_rate_freeze.hpp` 的 `DurableRateFreeze` 把这个冻结写进存储的控制面日志，
+**[已实现：`--scope-run`、`--cancel-only` 与 `--owner-reset`]** `durable_rate_freeze.hpp` 的 `DurableRateFreeze` 把这个冻结写进存储的控制面日志，
 并在下一个进程签名任何请求之前恢复它（§7.3.1）。不变量：
 - **重启后的等待绝不比重启前短**：有新鲜的交易所时钟时，记录的截止时刻取交易所时间的上界加剩余等待，恢复时减去交易所时间的
   下界，两边的误差都只会延长等待。没有时（从未同步、超过有效期、本机时钟跳变）不编造 UTC：帧记为
@@ -1241,8 +1241,8 @@ POSIX flock/Windows 无共享 CreateFileA、每次 append 同步 fsync、本地 
   来源取较严重者，已知截止时刻照抄不清零，带时长的帧把 `wait_generation` 加一（不能再加时按写入失败处理）。
   `ControlPlaneLogSink` 不检查这些约定，由写入方保证（它检查等待证据与 `FreezeClear`，见下）。
 - **读不懂就不启动**：来源未定义、epoch 为 0、时间为负、没有任何等待信息，或日志恢复状态不是正常，都按永久冻结处理并拒绝启动。
-  永久冻结（418 缺头或头不合法、无法表示的等待值）同样写盘，恢复后仍是永久，两个模式都拒绝启动，直到 Owner 签名解除（见下）。
-- **单线程**：两个模式的全部签名 REST 请求与控制面日志都在主线程；预检线束在每个可能收到 429/418 的步骤之后、以及进程
+  永久冻结（418 缺头或头不合法、无法表示的等待值）同样写盘，恢复后仍是永久，这三个模式都拒绝启动，直到 Owner 签名解除（见下）。
+- **单线程**：这三个模式的全部签名 REST 请求与控制面日志都在主线程；预检线束在每个可能收到 429/418 的步骤之后、以及进程
   正常退出之前写入。没有新内容时只是一次 acquire 读取和一次比较；发送路径上没有新增的锁或内存分配。
 - **写入没有得到确认**：内存中的冻结改为永久并报警，进程不立即退出（它持有唯一的副本）；没能记下的等待期过后，
   或到达本次运行的时限时，以退出码 2 结束。
@@ -1250,7 +1250,7 @@ POSIX flock/Windows 无共享 CreateFileA、每次 append 同步 fsync、本地 
   时限则不启动，并提示到交易所网站或应用撤单。
 - **仍有的窗口与缺口**：从响应头到达至冻结帧刷盘之间被杀，这次冻结丢失（`native/tests/test_rate_freeze_restart.cmake` 固定了这一点）；带交易所
   时间截止时刻的冻结没有任何写入方写 `FreezeClear`（规范要求 `ProbeVerified`，探针未实现），所以保持打开，截止时刻已过的只需交易所时钟确认；冻结期间启动时的那次
-  `/time` 与既有的周期对时没有 `FreezeProbeAttempt`，与 §7.3.1 不符；预检、`--owner-reset` 与 `--owner-reset-drill` 既不写也不恢复冻结。
+  `/time` 与既有的周期对时没有 `FreezeProbeAttempt`，与 §7.3.1 不符；预检与 `--owner-reset-drill` 用临时存储，没有控制面日志，既不写也不恢复冻结。
 
 **[已实现：`hy_operator_resolve`]** 离线工具结清订单时用同一个 `DurableRateFreeze`（`operator_resolution_freeze.hpp` 的 `FreezeKeepingExchange`，
 它包在真实的读端口外面，流程没有别的途径到达交易所）。不变量：

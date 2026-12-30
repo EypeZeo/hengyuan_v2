@@ -460,7 +460,7 @@ TEST_F(StoreControlLogWiring, TheHarnessOpensTheStoresLogBeforeAnythingCanBeSign
     const std::size_t opened = position_of_the_only(
         "control_log = open_store_control_log(persistent_options->store.log, *store.keys, persistent_options->store.audit_key_id);"
         "if (!control_log.sink) {");
-    const std::size_t condition = position_of_the_only("if (scope_run || cancel_only) {");
+    const std::size_t condition = position_of_the_only("if (scope_run || cancel_only || production_reset) {");
     const std::size_t credentials = position_of_the_only("loader.load(credentials_file, allowlist)");
     const std::size_t chosen = position_of_the_only(
         "DurableControlPlaneSink& cp_sink = control_log.sink ? static_cast<DurableControlPlaneSink&>(*control_log.sink) : unrecorded_control_plane;");
@@ -514,6 +514,10 @@ TEST_F(StoreControlLogWiring, AFreezeIsWrittenAfterEveryStepThatCanMeetOne) {
     position_of_the_only("pipeline->reconcile_tick(reconcile_now, wall); if (!freeze_keeper.save() && freeze_keeper.may_end_after_failure()) break;");
     position_of_the_only("(void)freeze_keeper.save(); pipeline->supervisor().shutdown();");
     position_of_the_only("*alias, rules, reconcile_wall_now_ms(), {}); const bool freeze_kept = freeze_keeper.save();");
+    // --owner-reset (run_owner_reset; a drill has no log and its keeper does nothing)
+    position_of_the_only("client, kill_switch, freeze_keeper);");
+    position_of_the_only("pipeline.reconcile_tick(reconcile_now, wall); if (!freeze_keeper.save() && freeze_keeper.may_end_after_failure()) break;");
+    position_of_the_only("return freeze_keeper.save() ? exit_code : 2;");
     // --scope-run
     position_of_the_only("(void)freeze_keeper.save(); private_pipeline->reconcile_tick(reconcile_now, wall_now_ms);"
                          "if (!freeze_keeper.save() && freeze_keeper.may_end_after_failure()) {");
