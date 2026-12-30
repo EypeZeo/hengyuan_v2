@@ -1,5 +1,6 @@
 # HTTP 429/418 across a process restart (FI-012, FI-013; L4 7.3.1). One scenario per ctest entry: a first rate_freeze_crash_probe process is answered
-# 429 or 418 by a local exchange and leaves through std::_Exit(73); later processes open the same store, which hy_r6_prepare_drill made. The harness binary
+# 429 or 418 by a local exchange and leaves through std::_Exit(73); later processes open the same store, which hy_r6_prepare_drill made (the owner-reset
+# scenarios rebind it to Production, and every harness run over it stops before a credential file exists). The harness binary
 # and hy_operator_resolve run over that store as well; both stop before any network, because the credentials file does not exist. permanent-418-cleared
 # ends such a freeze with hy_freeze_clear and a throwaway owner key. The operator-tool scenarios resolve the order of a drill store against the local
 # exchange, in a process that is frozen before it starts or by its own first request.
@@ -45,7 +46,11 @@ function(harness mode expected_text)
     if(ARGC GREATER 2)
         set(run_seconds "${ARGV2}")
     endif()
-    set(arguments ${mode} TESTNET "${store}/audit.log" 1 "${store}/operator.kek" "${store}/audit.keys"
+    set(environment TESTNET)
+    if(mode STREQUAL "--owner-reset")
+        set(environment PRODUCTION)  # over a store that `bind-production` rebound; every such run stops before a credential exists
+    endif()
+    set(arguments ${mode} ${environment} "${store}/audit.log" 1 "${store}/operator.kek" "${store}/audit.keys"
         "${scratch}/no-such-credentials" "${scratch}/requests")
     if(mode STREQUAL "--scope-run")
         list(APPEND arguments "${SPEC}" "${scratch}/policy.txt")
@@ -193,6 +198,29 @@ elseif(SCENARIO STREQUAL "harness-serves-the-wait")
     harness(--cancel-only "failed to load .env (FileNotFound)" 30)
     expect_in_output("${served}")
     phase(0 restarted open)
+elseif(SCENARIO STREQUAL "owner-reset-serves-the-wait")
+    # The next stop of a production store without an enrolled reset key: past the freeze, before the credentials.
+    set(no_reset_key "FATAL: production reset key registration is missing or invalid for this store.")
+    phase(0 recorded 2000)
+    phase(0 bind-production)
+    harness(--owner-reset "${served}")
+    expect_in_output("${no_reset_key}")
+    harness(--owner-reset "${no_reset_key}")
+    string(FIND "${last_output}" "FROZEN" at)
+    if(NOT at EQUAL -1)
+        message(FATAL_ERROR "${SCENARIO}: still reported as frozen. Scratch directory retained at ${scratch}.\n${last_output}")
+    endif()
+    file(RENAME "${store}/control.log" "${scratch}/control.log")
+    harness(--owner-reset "control.log: it is missing")
+elseif(SCENARIO STREQUAL "owner-reset-frozen")
+    phase(73 answered 418 - clock recorded)
+    phase(0 bind-production)
+    harness(--owner-reset "FATAL: refusing to start.")
+    expect_in_output("No signed request is sent until an operator clears the freeze with hy_freeze_clear")
+    string(FIND "${last_output}" "production reset key" at)
+    if(NOT at EQUAL -1)
+        message(FATAL_ERROR "${SCENARIO}: went on past a permanent freeze. Scratch directory retained at ${scratch}.\n${last_output}")
+    endif()
 elseif(SCENARIO STREQUAL "operator-tool-serves-the-wait")
     phase(0 recorded 2000)
     operator_tool(61 "${served}" 200 - 1 wait)

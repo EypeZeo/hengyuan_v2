@@ -81,9 +81,10 @@
 // producers have stopped: a new one for a working order, or the same DELETE again for a cancel the exchange has not applied. --enroll-cancel-owner registers its public key locally.
 // --owner-reset-drill exercises a signed reset against a fresh Testnet scratch store.
 //
-// HTTP 429/418 stops every signed request of the process (rest_rate_limit_freeze.hpp). --scope-run and --cancel-only also keep that freeze in the store's
-// control-plane log (durable_rate_freeze.hpp): the main thread, which sends every signed REST request and owns the log, writes it after each step that can
-// meet one, and the next run of those modes serves what is left of it before it signs anything. The other modes have no such log and forget it.
+// HTTP 429/418 stops every signed request of the process (rest_rate_limit_freeze.hpp). --scope-run, --cancel-only and --owner-reset, which run on an existing
+// store, also keep that freeze in its control-plane log (durable_rate_freeze.hpp): the main thread, which sends every signed REST request and owns the log,
+// writes it after each step that can meet one, and the next run of those modes serves what is left of it before it signs anything.
+// The preflight and --owner-reset-drill run on a scratch store: they have no such log and forget it.
 
 #include <hengyuan/binance_clock_sync.hpp>
 #include <hengyuan/binance_klines_rest.hpp>
@@ -243,7 +244,7 @@ SubmitResponse mock_submit_must_never_be_called(const char*, std::uint32_t, Orde
 }
 
 // --- DemoControlPlaneSink -- acknowledges a snapshot and writes nothing. For the modes that keep no control-plane log: the preflight
-// and the reset drill (scratch stores), and --owner-reset (sends no order). --scope-run and --cancel-only journal to the store's own
+// and the reset drill (scratch stores). --scope-run, --cancel-only and --owner-reset journal to the store's own
 // log instead (store_control_log.hpp). append_snapshot() is the only real override this class needs:
 // SymbolRegistry::refresh_from_exchange_info() journals its snapshot there, and a fresh cold-start
 // process reaches no other append. An anonymous-namespace, src/-local type on purpose (this file
@@ -1035,7 +1036,8 @@ bool poll_owner_reset(OwnerResetRequestFiles& files, PrivatePipeline& pipeline, 
 
 int run_owner_reset(const std::filesystem::path& control_dir, std::uint32_t duration_seconds,
                     bool drill, OwnerResetAuthority& authority, boost::asio::io_context& ioc,
-                    PrivatePipeline& pipeline, BinancePrivateRestClient& client, const KillSwitch& kill_switch) {
+                    PrivatePipeline& pipeline, BinancePrivateRestClient& client, const KillSwitch& kill_switch,
+                    RateFreezeKeeper& freeze_keeper) {
     OwnerResetRequestFiles files(authority, control_dir);
     auto io_guard = boost::asio::make_work_guard(ioc);
     std::thread io_thread([&ioc] { ioc.run(); });
@@ -1077,6 +1079,7 @@ int run_owner_reset(const std::filesystem::path& control_dir, std::uint32_t dura
             }
 
             pipeline.reconcile_tick(reconcile_now, wall);
+            if (!freeze_keeper.save() && freeze_keeper.may_end_after_failure()) break;
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
     } catch (const std::exception& e) {
@@ -1088,7 +1091,7 @@ int run_owner_reset(const std::filesystem::path& control_dir, std::uint32_t dura
     io_guard.reset();
     io_thread.join();
     if (drill && exit_code != 0) std::fputs("The scratch store did not accept an operator reset.\n", stderr);
-    return exit_code;
+    return freeze_keeper.save() ? exit_code : 2;
 }
 
 }  // namespace
@@ -1224,7 +1227,7 @@ int main(int argc, char* argv[]) {
             return 1;
         }
     }
-    // The store's control-plane log, for the modes that send orders or cancels. Opened before a credential is read, so a log that cannot
+    // The store's control-plane log, for the modes that run on an existing store. Opened before a credential is read, so a log that cannot
     // be trusted stops the run before anything is sent. Declared after `store`: it signs with the store's keys.
     StoreControlLog control_log;
     // FI-039: held to the symbol_id -> name mapping of that log, so a restart cannot give an id of an earlier order to another symbol.
@@ -1234,7 +1237,7 @@ int main(int argc, char* argv[]) {
     // What an earlier run left of it in that log. Judged here, before a credential is read, as far as it can be without the exchange's time.
     std::optional<DurableRateFreeze> durable_freeze;
     RateFreezeRestore recorded_freeze = RateFreezeRestore::NoFreeze;
-    if (scope_run || cancel_only) {
+    if (scope_run || cancel_only || production_reset) {
         const std::string control_log_path = store_control_log_path(persistent_options->store.log);
         control_log = open_store_control_log(persistent_options->store.log, *store.keys, persistent_options->store.audit_key_id);
         if (!control_log.sink) {
@@ -1669,7 +1672,8 @@ int main(int argc, char* argv[]) {
         if (!kill_store_ready) return 1;
         const auto& directory = reset_drill ? reset_options->control_dir : persistent_options->control_dir;
         const auto seconds = reset_drill ? reset_options->duration_seconds : persistent_options->duration_seconds;
-        return run_owner_reset(directory, seconds, reset_drill, *reset_authority, ioc, *private_pipeline, client, kill_switch);
+        return run_owner_reset(directory, seconds, reset_drill, *reset_authority, ioc, *private_pipeline, client, kill_switch,
+                               freeze_keeper);
     }
 
     // --- Both public feeds, supervised (批次 6b-0f) --------------------------------------------

@@ -16,6 +16,7 @@
 #include <hengyuan/durable_rate_freeze.hpp>
 #include <hengyuan/operator_resolution_real_exchange.hpp>
 #include <hengyuan/spot_owner_key_store.hpp>
+#include <hengyuan/store_binding_writer.hpp>
 #include <hengyuan/store_control_log.hpp>
 
 #include "../binance_private_rest_test_hooks.hpp"
@@ -212,6 +213,17 @@ int recorded(const fs::path& directory, std::int64_t wait_ms) {
     end << local_wall_ms() + wait_ms << '\n';
     end.close();
     REQUIRE(end.good());
+    return 0;
+}
+
+// bind-production <store>: binds the empty drill store to the Production environment instead, which --owner-reset requires. hy_r6_prepare_drill makes
+// Testnet stores only. No credential and no account stands behind it, and `restarted` cannot open the store afterwards.
+int bind_production(const fs::path& directory) {
+    Store store(directory);
+    const std::string binding = store.files.log + ".binding";
+    for (const char* suffix : {"", ".lock", ".tip", ".tip.tmp"}) fs::remove(binding + suffix);
+    REQUIRE(ensure_store_binding(*store.audit.sink, store.files.log, *store.audit.keys, StoreEnvironment::Production, 71, local_wall_ms()) ==
+            EnsureBindingStatus::BoundNew);
     return 0;
 }
 
@@ -417,6 +429,7 @@ int main(int argc, char* argv[]) {
         }
         if (g_phase == "restarted" && argc == 4) return restarted(store, argv[3]);
         if (g_phase == "recorded" && argc == 4) return recorded(store, std::atoll(argv[3]));
+        if (g_phase == "bind-production" && argc == 3) return bind_production(store);
         if (g_phase == "operator-tool" && argc == 8) {
             return operator_tool(store, argv[3], std::atoi(argv[4]), argv[5], static_cast<std::size_t>(std::atoi(argv[6])),
                                  std::string_view(argv[7]) == "stop");
