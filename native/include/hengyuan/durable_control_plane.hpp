@@ -2434,6 +2434,14 @@ public:
         const FreezeClearPayload& clear,
         FrameTimeKind time_kind) noexcept = 0;
 
+    // Fills proof.time_response_mac for a FreezeClear{ProbeVerified} of `freeze_epoch`, with the key the next record will be signed with.
+    // False: this sink cannot, and such a clear cannot be written to it.
+    virtual bool seal_freeze_time_proof(std::uint32_t freeze_epoch, FreezeTimeProbeProof& proof) noexcept {
+        (void)freeze_epoch;
+        (void)proof;
+        return false;
+    }
+
     // SPEC-METHOD: docs/BINANCE_PRIVATE_REST_L4_SPEC.md:4886
     // Round-26/31/32 P0 -- arm a conservative wait. Sink MUST:
     //  - reject if no active freeze for freeze_epoch;

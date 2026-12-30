@@ -24,7 +24,9 @@
 //   * The local wall clock alone never becomes a deadline.
 //
 // WHAT ENDS AN EPISODE. One that holds no exchange-time deadline is closed with FreezeClear{ConservativeWaitCompleted} once its wait is satisfied. One
-// that holds a deadline stays open for good: once the deadline has passed it delays nothing any more, but each start needs the exchange clock to see that.
+// that holds a deadline is closed with FreezeClear{ProbeVerified} by close_expired_deadline(), after the deadline has passed and any wait is satisfied:
+// FreezeProbeAttempt, then GET /api/v3/time, then the clear with its answer. While that does not succeed the episode stays open, delays nothing any more
+// (restore() sees from the exchange clock that the deadline has passed) and is probed again by a later start, at most kMaxFreezeProbeAttempts times.
 // A permanent freeze stays permanent until the operator's offline tool ends it (owner_freeze_clear.hpp, src/hy_freeze_clear.cpp). After a clear the next
 // freeze of that log gets a new epoch.
 //
@@ -37,6 +39,7 @@
 
 #include <hengyuan/binance_clock_sync.hpp>
 #include <hengyuan/durable_control_plane.hpp>
+#include <hengyuan/freeze_clear_rules.hpp>
 #include <hengyuan/rest_rate_limit_freeze.hpp>
 
 #include <algorithm>
@@ -68,6 +71,24 @@ enum class RateFreezeWaitRecord : std::uint8_t {
     Served = 1,    // FreezeWaitSatisfied is written; the exchange-time deadline of the episode stays
     Cleared = 2,   // FreezeWaitSatisfied and FreezeClear are written: the log holds no freeze any more
     Failed = 3,    // the log did not take it. The next start waits again.
+};
+
+// What GET /api/v3/time answered to a probe.
+struct ServerTimeProbe {
+    bool answered{false};      // server_time_ms is from a usable answer
+    bool rate_limited{false};  // the request itself was answered HTTP 429 or 418
+    std::int64_t server_time_ms{0};
+};
+
+enum class RateFreezeClose : std::uint8_t {
+    Nothing = 0,      // no episode with a passed deadline that a probe could end
+    Closed = 1,       // FreezeClear{ProbeVerified} is written
+    NotDue = 2,       // the pause after the last probe is still running
+    Exhausted = 3,    // the episode has had all its probes
+    Unverified = 4,   // no usable answer
+    RateLimited = 5,  // the probe was answered 429/418: the exchange is still refusing, send nothing signed
+    NotOver = 6,      // the exchange's time is before the deadline after all: the freeze holds, send nothing signed
+    Failed = 7,       // the log did not take a record
 };
 
 class DurableRateFreeze {
@@ -129,6 +150,54 @@ public:
         return close_waited_episode();
     }
 
+    // Closes an episode whose exchange-time deadline has passed. To be called after restore() answered Served, before anything signed is sent. `probe` sends
+    // GET /api/v3/time, which synchronizes `clock`, over TLS verified for `host`; it is called at most once, and only after the attempt is in the log.
+    template <class Probe>
+    RateFreezeClose close_expired_deadline(const ClockOffsetPublisher& clock, std::string_view host, Probe&& probe) noexcept {
+        if (!understood_ || !has_episode_ || failed_ || freeze_.frozen() || known_.source == kFreezeSourcePermanent || known_.deadline_utc_ms <= 0 ||
+            (known_.conservative_wait_ms > 0 && !satisfied_) || host.empty() || host.size() >= FreezeTimeProbeProof::kTlsVerifiedHostMax) {
+            return RateFreezeClose::Nothing;
+        }
+        std::int64_t now_ms = 0;
+        if (!exchange_time_lower_bound(clock, now_ms) || now_ms < known_.deadline_utc_ms) return RateFreezeClose::Nothing;
+        if (probe_attempts_ >= kMaxFreezeProbeAttempts) return RateFreezeClose::Exhausted;
+        if (now_ms < probe_not_before_utc_ms_) return RateFreezeClose::NotDue;
+
+        FreezeProbeAttemptPayload attempt{};
+        attempt.freeze_epoch = known_.freeze_epoch;
+        attempt.attempt_ordinal = probe_attempts_ + 1;
+        attempt.purpose = FreezeProbePurpose::DeadlineOrVerify;
+        if (!checked_add_i64(now_ms, kFreezeProbeBackoffMs[probe_attempts_], attempt.not_before_utc_ms)) return RateFreezeClose::Nothing;
+        // Acknowledged before the request goes out (L4 7.3.1): a process that dies in between has used the attempt.
+        if (!log_.append_freeze_probe_attempt(attempt, FrameTimeKind::UnknownBootstrap).acked()) return RateFreezeClose::Failed;
+        probe_attempts_ = attempt.attempt_ordinal;
+        probe_not_before_utc_ms_ = attempt.not_before_utc_ms;
+
+        const ServerTimeProbe answer = probe();
+        if (answer.rate_limited) return RateFreezeClose::RateLimited;
+        if (!answer.answered) return RateFreezeClose::Unverified;
+        if (answer.server_time_ms < known_.deadline_utc_ms) return RateFreezeClose::NotOver;
+
+        FreezeClearPayload clear{};
+        clear.freeze_epoch = known_.freeze_epoch;
+        clear.clear_kind = FreezeClearKind::ProbeVerified;
+        clear.bound_conservative_wait_ms = known_.conservative_wait_ms;
+        clear.bound_wait_generation = known_.wait_generation;
+        FreezeTimeProbeProof& proof = clear.time_proof;
+        proof.server_time_ms = answer.server_time_ms;
+        proof.bound_deadline_utc_ms = known_.deadline_utc_ms;
+        const ClockOffsetSnapshot snapshot = clock.load();
+        proof.clock_snapshot_seq = snapshot.seq;
+        proof.clock_offset_ms = snapshot.offset_ms;
+        proof.request_nonce = static_cast<std::uint64_t>(RestRateLimitFreeze::Clock::now().time_since_epoch().count()) | 1u;  // unique, not secret
+        std::copy(host.begin(), host.end(), proof.tls_verified_host);
+        if (!log_.seal_freeze_time_proof(clear.freeze_epoch, proof) || !log_.append_freeze_clear(clear, FrameTimeKind::UnknownBootstrap).acked()) {
+            return RateFreezeClose::Failed;
+        }
+        forget_episode();
+        return RateFreezeClose::Closed;
+    }
+
     // Writes the freeze if it became longer, or worse in kind, than what the log covers.
     RateFreezePersist persist(const ClockOffsetPublisher& clock) noexcept {
         const RestRateLimitFreeze::Observed seen = freeze_.observe();
@@ -147,6 +216,7 @@ public:
         FrameTimeKind time_kind = FrameTimeKind::UnknownBootstrap;
         describe(seen, forever ? 0 : milliseconds_left(seen.until_ticks - now_ticks), clock, event, time_kind);
         const bool acked = append(event, time_kind);
+        if (event.conservative_wait_ms > 0) satisfied_ = false;  // a new wait generation: nothing of it has been served
         if (has_episode_) {
             fold_rate_limit_freeze(known_, event);
         } else {
@@ -213,6 +283,11 @@ private:
             known_, has_episode_, permanent, epochs, weights, has_weights, usage, has_usage, bridge, has_bridge, next_epoch, has_watermark, attempts,
             attempt_count, clear, has_clear, satisfied, has_satisfied, arm, has_arm);
         next_epoch_ = has_watermark ? next_epoch : 1;
+        for (std::size_t i = 0; has_episode_ && i < attempt_count && i < attempts.size(); ++i) {
+            if (attempts[i].freeze_epoch != known_.freeze_epoch) continue;
+            probe_attempts_ = std::max(probe_attempts_, attempts[i].attempt_ordinal);
+            probe_not_before_utc_ms_ = std::max(probe_not_before_utc_ms_, attempts[i].not_before_utc_ms);
+        }
         satisfied_ = has_episode_ && has_satisfied && satisfied.freeze_epoch == known_.freeze_epoch && satisfied.wait_generation == known_.wait_generation &&
                      satisfied.bound_conservative_wait_ms == known_.conservative_wait_ms;
         understood_ = status == RecoveryScanStatus::Clean || status == RecoveryScanStatus::Recovered;
@@ -246,11 +321,18 @@ private:
         clear.bound_conservative_wait_ms = known_.conservative_wait_ms;
         clear.bound_wait_generation = known_.wait_generation;
         if (!log_.append_freeze_clear(clear, FrameTimeKind::UnknownBootstrap).acked()) return RateFreezeWaitRecord::Failed;
+        forget_episode();
+        return RateFreezeWaitRecord::Cleared;
+    }
+
+    // The log holds a FreezeClear for the episode now.
+    void forget_episode() noexcept {
         known_ = RateLimitFreezePayload{};
         has_episode_ = false;
         satisfied_ = false;
         closed_here_ = true;
-        return RateFreezeWaitRecord::Cleared;
+        probe_attempts_ = 0;
+        probe_not_before_utc_ms_ = 0;
     }
 
     // The frame for this event (L4 7.3.1 item 1): the kind of freeze from the answer, then the time it can be given.
@@ -324,6 +406,8 @@ private:
     bool arm_written_{false};  // this object wrote FreezeWaitArm and has not recorded the wait yet
     bool closed_here_{false};  // this object wrote the FreezeClear of the episode it read
     std::uint64_t arm_sequence_{0};
+    std::uint32_t probe_attempts_{0};  // FreezeProbeAttempt records of the episode
+    std::int64_t probe_not_before_utc_ms_{0};
     std::uint32_t next_epoch_{1};
     std::int64_t covered_until_{RestRateLimitFreeze::kNeverFrozen};     // the freeze up to this instant is in the log
     std::int64_t unrecorded_until_{RestRateLimitFreeze::kNeverFrozen};  // meaningful only when failed_
@@ -356,6 +440,25 @@ inline std::string rate_freeze_end_text(const RateLimitFreezePayload& freeze) {
                 " s of waiting in one run (recorded without exchange time)";
     }
     return text.empty() ? "until its end is known" : text;
+}
+
+// What a program says after close_expired_deadline(). Empty when there was nothing to close.
+inline std::string_view freeze_close_text(RateFreezeClose result) noexcept {
+    switch (result) {
+        case RateFreezeClose::Nothing: break;
+        case RateFreezeClose::Closed: return "Recorded in the control-plane log: the exchange's time is past the end of the freeze, and the freeze is closed.";
+        case RateFreezeClose::NotDue: return "The passed freeze is still open in the control-plane log; the next probe of the exchange's time is not due yet.";
+        case RateFreezeClose::Exhausted:
+            return "ALERT: the passed freeze is still open in the control-plane log, and it has had all its probes of the exchange's time.";
+        case RateFreezeClose::Unverified:
+            return "The passed freeze is still open in the control-plane log: the probe of the exchange's time was not answered. A later start tries again.";
+        case RateFreezeClose::RateLimited:
+            return "ALERT: GET /api/v3/time was answered HTTP 429/418. The exchange is still refusing: no signed request is sent. Wait before the next start.";
+        case RateFreezeClose::NotOver:
+            return "ALERT: the exchange's time is before the end of the recorded freeze: it still holds, and no signed request is sent. Wait before the next start.";
+        case RateFreezeClose::Failed: return "ALERT: the control-plane log did not take the record that the passed freeze is over; it stays open.";
+    }
+    return {};
 }
 
 // What a program says after record_wait_served(). Empty when there was nothing to record.

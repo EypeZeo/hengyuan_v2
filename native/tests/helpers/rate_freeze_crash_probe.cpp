@@ -27,6 +27,7 @@
 #include <openssl/x509.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -94,13 +95,16 @@ struct Store {
     StoreControlLog control;
 };
 
+std::string http_answer(int status, std::string_view retry_after);
+
 class Exchange {
 public:
-    // Every signed request gets `signed_answer`; GET /api/v3/time tells the exchange's time.
-    explicit Exchange(std::string signed_answer)
+    // Every signed request gets `signed_answer`; GET /api/v3/time tells the exchange's time, or `time_status` after refuse_time_from_now().
+    explicit Exchange(std::string signed_answer, int time_status = 200)
         : server_(fixture("test_leaf_cert_testnet_host.pem"), fixture("test_leaf_key_testnet_host.pem"),
-                  [signed_answer = std::move(signed_answer)](const TlsRoutingAcceptor::Request& request) {
+                  [this, time_status, signed_answer = std::move(signed_answer)](const TlsRoutingAcceptor::Request& request) {
                       if (request.target.starts_with("/api/v3/time")) {
+                          if (refusing_time_.load() && time_status != 200) return TlsRoutingAcceptor::Reply::raw(http_answer(time_status, "-"));
                           return TlsRoutingAcceptor::Reply::answer(200, "{\"serverTime\":" + std::to_string(local_wall_ms() + kExchangeAheadMs) + "}");
                       }
                       return TlsRoutingAcceptor::Reply::raw(signed_answer);
@@ -119,6 +123,7 @@ public:
         return client;
     }
 
+    void refuse_time_from_now() { refusing_time_.store(true); }
     std::string port() const { return std::to_string(server_.port()); }
     static std::string certificate() { return fixture("test_leaf_cert_testnet_host.pem"); }
 
@@ -129,6 +134,7 @@ public:
 
 private:
     static std::string fixture(const char* name) { return std::string(HY_TEST_FIXTURE_DIR) + "/" + name; }
+    std::atomic<bool> refusing_time_{false};  // before server_, whose thread reads it
     TlsRoutingAcceptor server_;
     SpotRateLimitTracker limiter_;
 };
@@ -227,6 +233,35 @@ int bind_production(const fs::path& directory) {
     return 0;
 }
 
+// closed <store> <status of /api/v3/time> <result>: a start after the named end of a freeze, as the harness does it. <result> is a RateFreezeClose value.
+int closed(const fs::path& directory, int time_status, int expected) {
+    Store store(directory);
+    RestRateLimitFreeze freeze;
+    DurableRateFreeze durable(freeze, *store.control.sink);
+    Exchange exchange("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}", time_status);
+    RateFreezeRestore state = durable.restore();
+    const auto client = exchange.client(freeze);
+    REQUIRE(state == RateFreezeRestore::NeedsExchangeTime || state == RateFreezeRestore::NoFreeze);
+    // The harness's own synchronization, which the probe's refusal must not be.
+    REQUIRE(client->sync_clock() == PrivateRestError::None);
+    if (state == RateFreezeRestore::NeedsExchangeTime) state = durable.restore(client->clock_publisher());
+    if (state == RateFreezeRestore::Frozen) {
+        wait_until_over(freeze);
+        REQUIRE(client->sync_clock() == PrivateRestError::None);
+    }
+    exchange.refuse_time_from_now();
+    const RateFreezeClose result = durable.close_expired_deadline(client->clock_publisher(), EnvironmentBinding::testnet().base_host(), [&client] {
+        ServerTimeReadDiagnostics diagnostics{};
+        std::int64_t server_ms = 0;
+        const PrivateRestError error = client->read_server_time(server_ms, &diagnostics);
+        return ServerTimeProbe{error == PrivateRestError::None, diagnostics.http_status == 429 || diagnostics.http_status == 418, server_ms};
+    });
+    std::cout << "closed: " << static_cast<int>(result) << " " << freeze_close_text(result) << std::endl;
+    REQUIRE(static_cast<int>(result) == expected);
+    REQUIRE(exchange.signed_requests() == 0);
+    return 0;
+}
+
 // restarted <store> <frozen|permanent|waited|served|open>
 int restarted(const fs::path& directory, std::string_view expected) {
     Store store(directory);
@@ -300,6 +335,7 @@ public:
     }
     RestRateLimitFreeze& freeze() noexcept override { return real_.freeze(); }
     const ClockOffsetPublisher& clock() noexcept override { return real_.clock(); }
+    std::string_view host() const noexcept override { return real_.host(); }
 
 private:
     static PrivateRestConfig config(const Exchange& exchange) {
@@ -428,6 +464,7 @@ int main(int argc, char* argv[]) {
             return answered(store, std::atoi(argv[3]), argv[4], std::string_view(argv[5]) == "clock", std::string_view(argv[6]) == "recorded");
         }
         if (g_phase == "restarted" && argc == 4) return restarted(store, argv[3]);
+        if (g_phase == "closed" && argc == 5) return closed(store, std::atoi(argv[3]), std::atoi(argv[4]));
         if (g_phase == "recorded" && argc == 4) return recorded(store, std::atoll(argv[3]));
         if (g_phase == "bind-production" && argc == 3) return bind_production(store);
         if (g_phase == "operator-tool" && argc == 8) {

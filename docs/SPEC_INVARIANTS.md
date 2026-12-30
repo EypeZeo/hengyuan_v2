@@ -1236,7 +1236,7 @@ POSIX flock/Windows 无共享 CreateFileA、每次 append 同步 fsync、本地 
 - **时长只能在一个进程内从头服满**：`restore()` 开始等待时写 `FreezeWaitArm`，等完后 `record_wait_served()` 写
   `FreezeWaitSatisfied`，此后的启动不再重等。进程在此之前结束，只留下 Arm，它什么也不算，下一个进程重新等满。没有交易所时间
   截止时刻的一段随即写 `FreezeClear{ConservativeWaitCompleted}` 关闭；两条记录之间中断时由下一次启动补写。带截止时刻的一段只记
-  “时长已服满”，截止时刻仍按交易所时钟判断，保持打开。
+  “时长已服满”，截止时刻仍按交易所时钟判断，过了之后由探活关闭（见下）。
 - **写入次序**：新的一段冻结先写 `FreezeEpochWatermark`，得到确认后才写 `RateLimitFreeze`；未解除的一段再次变长、或来了更严重的回答时（更短的 418 晚于更长的 429）沿用原 epoch，
   来源取较严重者，已知截止时刻照抄不清零，带时长的帧把 `wait_generation` 加一（不能再加时按写入失败处理）。
   `ControlPlaneLogSink` 不检查这些约定，由写入方保证（它检查等待证据与 `FreezeClear`，见下）。
@@ -1248,9 +1248,9 @@ POSIX flock/Windows 无共享 CreateFileA、每次 append 同步 fsync、本地 
   或到达本次运行的时限时，以退出码 2 结束。
 - **恢复次序**：先读日志再读凭据；需要交易所时间时只先发一次不签名的 `/time`。等待在进程内进行，`--cancel-only` 剩余时间超过本次
   时限则不启动，并提示到交易所网站或应用撤单。
-- **仍有的窗口与缺口**：从响应头到达至冻结帧刷盘之间被杀，这次冻结丢失（`native/tests/test_rate_freeze_restart.cmake` 固定了这一点）；带交易所
-  时间截止时刻的冻结没有任何写入方写 `FreezeClear`（规范要求 `ProbeVerified`，探针未实现），所以保持打开，截止时刻已过的只需交易所时钟确认；冻结期间启动时的那次
-  `/time` 与既有的周期对时没有 `FreezeProbeAttempt`，与 §7.3.1 不符；预检与 `--owner-reset-drill` 用临时存储，没有控制面日志，既不写也不恢复冻结。
+- **仍有的窗口与缺口**：从响应头到达至冻结帧刷盘之间被杀，这次冻结丢失（`native/tests/test_rate_freeze_restart.cmake` 固定了这一点）；冻结期间启动时的
+  那次 `/time` 与既有的周期对时不记 `FreezeProbeAttempt`，与 §7.3.1 不符（只有关闭一段时的那次探活记）；运行中到期的一段要到下一次启动才关闭；
+  预检与 `--owner-reset-drill` 用临时存储，没有控制面日志，既不写也不恢复冻结。
 
 **[已实现：`hy_operator_resolve`]** 离线工具结清订单时用同一个 `DurableRateFreeze`（`operator_resolution_freeze.hpp` 的 `FreezeKeepingExchange`，
 它包在真实的读端口外面，流程没有别的途径到达交易所）。不变量：
@@ -1271,14 +1271,27 @@ POSIX flock/Windows 无共享 CreateFileA、每次 append 同步 fsync、本地 
   与其他帧相同）。
 - **`ConservativeWaitCompleted` 解除**：非永久、`deadline_utc_ms == 0`、当前代数已有 Satisfied、解除帧的时长与代数等于折叠值。
   缺任何一项都不写一个字节；日志里出现这样的帧时冻结继续有效。
-- **不写 `FreezeProbeAttempt`，不发任何请求**；`--scope-run`、`--cancel-only`（`pass_recorded_freeze`）与 `hy_operator_resolve`
+- **等待证据本身不写 `FreezeProbeAttempt`，不发任何请求**；`--scope-run`、`--cancel-only`（`pass_recorded_freeze`）与 `hy_operator_resolve`
   在等待循环结束后、第一个签名请求之前记录。记录写失败只告警：本次照常继续（时间确实等过了），下一次启动重新等。
+
+**[已实现：截止时刻已过的探活解除]** `DurableRateFreeze::close_expired_deadline()`，判定在 `freeze_clear_rules.hpp` 的 `check_probe_attempt()` 与
+`check_freeze_clear()`（`ProbeVerified`），追加前与恢复时同一套。调用方：`--scope-run`、`--cancel-only`、`--owner-reset` 与 `hy_operator_resolve`，
+在 `restore()` 判定已过之后、第一个签名请求之前。不变量：
+- **只解除有截止时刻、非永久、单个未解除的一段**，且时长大于 0 时当前代数已有 `FreezeWaitSatisfied`。探活只会关闭一段，从不缩短等待。
+- **先记尝试再发请求**：`FreezeProbeAttempt` 序号从 1 连续递增，每段至多 8 个，得到确认后才发 `GET /api/v3/time`；进程中途结束也算用掉一次。
+  `not_before_utc_ms` 为记录时刻加 2 s 至 300 s 的整数退避，重启后从日志读回；未到时间不探活。
+- **解除要有本对象写的尝试**：`FreezeClear{ProbeVerified}` 只在同一个 sink 对象为该 epoch 写过尝试之后接受；证据绑定冻结记录的截止时刻，
+  `server_time_ms` 不早于它，MAC（`"HY-FREEZE-TIME-PROOF-v1"`，签日志帧的密钥）覆盖全部字段。
+- **拿不到结论就保持打开**：探活被答 429/418、或交易所时间早于截止时刻，本次不发签名请求；线束在其他失败时按已过继续（交易所时钟先前已经
+  说明过了），离线工具分不清原因，一律停下（退出码 7）。
+- **弱于规范**：MAC 只说明记录未被改过，不说明时间来自交易所；主机名只检查非空且有结尾；`server_time_ms` 不按时钟偏移复算。探活的 429/418
+  不写成新的冻结帧（与 `/time` 的既有缺口相同）。证据只有单元测试与本地 TLS 服务器，线束里的接线没有端到端用例（线束只连固定主机）。
 
 **[已实现：永久冻结的操作员解除]** `freeze_clear_rules.hpp` 的 `check_freeze_clear()` 判定一条 `FreezeClear` 是否合法，`ControlPlaneLogSink`
 在追加前与恢复时用同一个函数；`owner_freeze_clear.hpp` 与离线工具 `hy_freeze_clear` 是唯一的写入方（§7.3.1，`FreezeClearKind::OperatorAuthorized`）。不变量：
 - **只解除被点名的那一个永久冻结**：来源必须恰好是 2，epoch 与唯一未解除的冻结相同，等待值与等待代数等于折叠值，压实代数为 0（本仓库没有压实），
   `bound_tip_seq` / `bound_tip_mac` 恰好是解除帧的前一帧，`mac` 用签日志帧的同一把密钥验证。`OperatorAuthorized` 的其余情形一律
-  不合法；`ProbeVerified` 在任何冻结上都不合法（规范允许，但其证据这里无法核验，也没有写入方）。
+  不合法；`ProbeVerified` 在永久冻结与没有截止时刻的冻结上不合法（另见下一段）。
 - **不合法的解除不是解除**：追加时返回 `Failed`，不写一个字节，也不围栏；日志里真有这样一帧时冻结继续有效，恢复不报告它，只计数
   （`recovered_refused_clears()`）。残缺的解除帧按撕裂尾部截掉，冻结仍在。
 - **不止一个未解除的 epoch，或冻结记录违反约定（epoch 为 0、时间为负、来源未定义）时，没有任何东西能解除**，保持冻结；`DurableRateFreeze` 不会写出这种日志。

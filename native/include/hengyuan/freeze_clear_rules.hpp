@@ -2,7 +2,7 @@
 // freeze_clear_rules.hpp -- which records end a 429/418 freeze, or a part of its wait (docs/BINANCE_PRIVATE_REST_L4_SPEC.md 7.3.1 and 10,
 // append_freeze_wait_arm, append_freeze_wait_satisfied, append_freeze_clear).
 //
-// ONE RULE, TWO PLACES. ControlPlaneLogSink asks these functions before it writes one of the three records, and again for every one it reads back, each
+// ONE RULE, TWO PLACES. ControlPlaneLogSink asks these functions before it writes one of the four records (FreezeProbeAttempt is the fourth), and again for every one it reads back, each
 // time against the freeze and the log position of that moment. A record that fails is not evidence: it is not written, and in a log it changes nothing.
 //
 // A SERVED WAIT. A freeze recorded without exchange time holds a duration. FreezeWaitArm says its wait has begun, FreezeWaitSatisfied that the whole of it
@@ -10,7 +10,12 @@
 // generation, a new episode starts with no evidence, and two uncleared epochs take none. That the time really passed is NOT in these functions: the sink
 // measures it on the steady clock from its own Arm (a record read back was measured by the process that wrote it).
 //
-// WHICH CLEARS ARE ACCEPTED. ConservativeWaitCompleted: one freeze that is not permanent, holds no exchange-time deadline, and whose wait is satisfied.
+// A PROBED DEADLINE. A freeze recorded with an exchange-time deadline ends when GET /api/v3/time shows that time. FreezeProbeAttempt is written before the
+// request (numbered from 1 per episode, at most kMaxFreezeProbeAttempts, only once any conservative wait is satisfied); FreezeClear{ProbeVerified} carries
+// what the request answered, sealed with the log's key. The seal says the record was not altered, not that the exchange sent that time.
+//
+// WHICH CLEARS ARE ACCEPTED. ProbeVerified: one freeze that is not permanent, holds a deadline, has a recorded attempt and a satisfied wait, and a proof
+// for that very deadline whose server time has reached it. ConservativeWaitCompleted: one freeze that is not permanent, holds no exchange-time deadline, and whose wait is satisfied.
 // OperatorAuthorized: only for one permanent freeze, and only from the place in the log it was made for:
 //   * the freeze named is the one that is active, it is permanent (source exactly 2), and it is the only uncleared one. Two uncleared epochs share one
 //     folded record, so no clear can name both; nothing here ends that state, nor a freeze whose record breaks its contract;
@@ -19,10 +24,12 @@
 //     generation), and `mac` verifies under the key that signs the log record itself.
 //
 // STRICTER THAN THE SPEC, on purpose:
-//   * ProbeVerified is legal in the spec for a freeze that is not permanent, on a probe proof. Nothing here can check that proof and nothing writes the
-//     record, so it is refused for every freeze.
+//   * an attempt is taken only for a freeze with a deadline: without one there is nothing a probe could show.
 //   * the spec does not say that OperatorAuthorized is illegal for a freeze that is not permanent; formal/freeze_episode_recovery.tla only lets it end a
 //     permanent one, and so does this rule. A timed freeze ends by itself.
+//
+// WEAKER THAN THE SPEC. The proof's host is only required to be a terminated, non-empty name (the log does not know the environment), and its server time is
+// not recomputed from the clock offset (the record does not hold the local time). FreezeProbeCredit does not yet cover the process's other /time requests.
 //
 // WHAT IS NOT CHECKED HERE. The Owner's signature: the record has no field for it, owner_freeze_clear.hpp checks it before the record is written, and
 // whoever holds the store's keys can write a record that passes. The store uuid: the control-plane log does not know which store it belongs to (its keys
@@ -41,9 +48,14 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <span>
 
 namespace hy {
+
+// FreezeProbeCredit (7.3.1): probes per episode, and how long to leave the exchange alone after the n-th.
+inline constexpr std::uint32_t kMaxFreezeProbeAttempts = 8;
+inline constexpr std::array<std::int64_t, kMaxFreezeProbeAttempts> kFreezeProbeBackoffMs{2000, 4000, 8000, 16000, 32000, 64000, 128000, 300000};
 
 // The uncleared freeze of a control-plane log, folded over its frames (fold_rate_limit_freeze()). Filled frame by frame, in log order.
 struct ActiveFreeze {
@@ -57,6 +69,9 @@ struct ActiveFreeze {
     std::uint32_t armed_generation{0};      // and the wait generation it armed
     std::uint32_t satisfied_generation{0};  // of the latest legal FreezeWaitSatisfied
     std::int64_t satisfied_wait_ms{0};      // and the wait it was for
+
+    std::uint32_t probe_attempts{0};          // legal FreezeProbeAttempt records of this episode
+    std::int64_t probe_not_before_utc_ms{0};  // the latest of their not_before
 
     // The whole conservative wait of the freeze as it stands now has been served.
     [[nodiscard]] bool wait_satisfied() const noexcept {
@@ -97,7 +112,9 @@ enum class FreezeClearCheck : std::uint8_t {
     OtherTip = 9,         // made for another place in the log
     Incomplete = 10,      // no store uuid, nonce or operator, or an expiry that is not after the time of the clear
     BadMac = 11,
-    NotWaited = 12,       // ConservativeWaitCompleted without a satisfied wait, for this generation
+    NotWaited = 12,       // ConservativeWaitCompleted or ProbeVerified without a satisfied wait, for this generation
+    NotProbed = 13,       // ProbeVerified without a recorded probe attempt
+    NotPassed = 14,       // ProbeVerified whose proof is for another deadline, or shows a time before it
 };
 
 // Can this freeze be ended by an operator at all? The part of the rule that needs no clear.
@@ -129,6 +146,61 @@ constexpr bool check_wait_satisfied(const ActiveFreeze& freeze, const FreezeWait
            wait.elapsed_steady_ms_claimed >= wait.bound_conservative_wait_ms;
 }
 
+// Whether this episode ends at an exchange time, so that a probe of that clock can be recorded for it and can end it.
+constexpr bool has_probeable_deadline(const ActiveFreeze& freeze) noexcept {
+    const auto& folded = freeze.folded;
+    return freeze.active && !freeze.several_epochs && folded.freeze_epoch != 0 && folded.source != kFreezeSourcePermanent &&
+           folded.source <= kFreezeSourceUnnamed429 && folded.deadline_utc_ms > 0 && folded.conservative_wait_ms >= 0;
+}
+
+constexpr bool check_probe_attempt(const ActiveFreeze& freeze, const FreezeProbeAttemptPayload& attempt) noexcept {
+    return has_probeable_deadline(freeze) && (freeze.folded.conservative_wait_ms == 0 || freeze.wait_satisfied()) &&
+           attempt.freeze_epoch == freeze.folded.freeze_epoch && !attempt.cleared && attempt.attempt_ordinal == freeze.probe_attempts + 1 &&
+           attempt.attempt_ordinal <= kMaxFreezeProbeAttempts && attempt.not_before_utc_ms >= freeze.folded.deadline_utc_ms;
+}
+
+// HMAC-SHA256 over the canonical input of 7.3.1: the domain (with its NUL), the episode and every field of the proof but the MAC.
+inline constexpr char kFreezeTimeProofMacDomain[] = "HY-FREEZE-TIME-PROOF-v1";
+
+inline crypto::Sha256Digest freeze_time_proof_mac(std::uint32_t freeze_epoch, const FreezeTimeProbeProof& proof, std::span<const std::byte> key) noexcept {
+    std::array<std::byte, sizeof(kFreezeTimeProofMacDomain) + 4 + 8 + 8 + 8 + 4 + 8 + FreezeTimeProbeProof::kTlsVerifiedHostMax> input{};
+    std::memcpy(input.data(), kFreezeTimeProofMacDomain, sizeof(kFreezeTimeProofMacDomain));
+    std::byte* p = input.data() + sizeof(kFreezeTimeProofMacDomain);
+    detail::write_u32_le(p, freeze_epoch);
+    detail::write_i64_le(p, proof.bound_deadline_utc_ms);
+    detail::write_u64_le(p, proof.request_nonce);
+    detail::write_i64_le(p, proof.server_time_ms);
+    detail::write_u32_le(p, proof.clock_snapshot_seq);
+    detail::write_i64_le(p, proof.clock_offset_ms);
+    detail::write_bytes(p, proof.tls_verified_host, sizeof(proof.tls_verified_host));
+    return crypto::hmac_sha256(key, input);
+}
+
+// The ProbeVerified part of check_freeze_clear(). `key` signs the log record that carries the clear.
+inline FreezeClearCheck check_probe_clear(const ActiveFreeze& freeze, const FreezeClearPayload& clear, std::span<const std::byte> key) noexcept {
+    if (!freeze.active) return FreezeClearCheck::NoFreeze;
+    if (freeze.several_epochs) return FreezeClearCheck::SeveralEpochs;
+    const auto& folded = freeze.folded;
+    // A permanent freeze is the operator's; one without a deadline has nothing for a probe to show.
+    if (folded.source == kFreezeSourcePermanent || folded.deadline_utc_ms == 0) return FreezeClearCheck::KindRefused;
+    if (!has_probeable_deadline(freeze)) return FreezeClearCheck::NotUnderstood;
+    if (clear.freeze_epoch != folded.freeze_epoch) return FreezeClearCheck::OtherEpoch;
+    if (clear.bound_conservative_wait_ms != folded.conservative_wait_ms || clear.bound_wait_generation != folded.wait_generation) {
+        return FreezeClearCheck::OtherWait;
+    }
+    if (clear.bound_generation != 0) return FreezeClearCheck::OtherGeneration;
+    if (folded.conservative_wait_ms > 0 && !freeze.wait_satisfied()) return FreezeClearCheck::NotWaited;
+    if (freeze.probe_attempts == 0) return FreezeClearCheck::NotProbed;
+    const auto& proof = clear.time_proof;
+    if (proof.bound_deadline_utc_ms != folded.deadline_utc_ms || proof.server_time_ms < folded.deadline_utc_ms) return FreezeClearCheck::NotPassed;
+    if (proof.request_nonce == 0 || proof.tls_verified_host[0] == '\0' ||
+        std::memchr(proof.tls_verified_host, '\0', sizeof(proof.tls_verified_host)) == nullptr ||
+        !crypto::constant_time_equal(freeze_time_proof_mac(clear.freeze_epoch, proof, key), std::as_bytes(std::span(proof.time_response_mac)))) {
+        return FreezeClearCheck::BadMac;
+    }
+    return FreezeClearCheck::Legal;
+}
+
 // HMAC-SHA256 over the wire form of the whole payload with `mac` zero, behind a domain string (with its NUL) that no log record starts with. The spec asks
 // for a "KEK MAC" and names no canonical input; as elsewhere in this code base, KEK[kek_key_id] is the key ring's key with that id.
 inline constexpr char kFreezeClearMacDomain[] = "HY-FREEZE-CLEAR-v1";
@@ -145,6 +217,7 @@ inline crypto::Sha256Digest freeze_clear_mac(FreezeClearPayload clear, std::span
 // `before` is the record directly before the clear; `key_id` and `key` sign the log record that carries it.
 inline FreezeClearCheck check_freeze_clear(const ActiveFreeze& freeze, const FreezeClearPayload& clear, const ControlLogTip& before, std::uint32_t key_id,
                                            std::span<const std::byte> key) noexcept {
+    if (clear.clear_kind == FreezeClearKind::ProbeVerified) return check_probe_clear(freeze, clear, key);
     if (clear.clear_kind == FreezeClearKind::ConservativeWaitCompleted) {
         if (!freeze.active) return FreezeClearCheck::NoFreeze;
         if (freeze.several_epochs) return FreezeClearCheck::SeveralEpochs;

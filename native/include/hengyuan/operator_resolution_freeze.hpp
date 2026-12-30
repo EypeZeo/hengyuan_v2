@@ -30,10 +30,11 @@ namespace hy::operator_resolution {
 
 class FreezeKeepingExchange final : public ExchangeReadPort {
 public:
-    // Every argument outlives this object. `freeze` is the one the signed requests of `exchange` obey, `clock` the one its server_time() sets.
-    FreezeKeepingExchange(ExchangeReadPort& exchange, RestRateLimitFreeze& freeze, const ClockOffsetPublisher& clock, DurableControlPlaneSink& log,
-                          SleepPort& sleeper, ConsolePort& err) noexcept
-        : exchange_(exchange), freeze_(freeze), clock_(clock), durable_(freeze, log), sleeper_(sleeper), err_(err) {}
+    // Every argument outlives this object. `freeze` is the one the signed requests of `exchange` obey, `clock` the one its server_time() sets, `host`
+    // the one it connects to (empty: a passed freeze is left open in the log).
+    FreezeKeepingExchange(ExchangeReadPort& exchange, RestRateLimitFreeze& freeze, const ClockOffsetPublisher& clock, std::string_view host,
+                          DurableControlPlaneSink& log, SleepPort& sleeper, ConsolePort& err) noexcept
+        : exchange_(exchange), freeze_(freeze), clock_(clock), host_(host), durable_(freeze, log), sleeper_(sleeper), err_(err) {}
 
     ~FreezeKeepingExchange() override {
         try {
@@ -51,7 +52,7 @@ public:
         if (state == RateFreezeRestore::NoFreeze) return true;
         if (state == RateFreezeRestore::Served) {
             err_.write_line("The recorded HTTP 429/418 freeze is over.");
-            return true;
+            return close_passed_freeze();
         }
         err_.write_line(recorded_freeze_text(state, durable_.outstanding()));
         if (state != RateFreezeRestore::Frozen) {
@@ -67,7 +68,7 @@ public:
         while (freeze_.frozen()) sleeper_.sleep_for(std::chrono::milliseconds(100));
         err_.write_line("The recorded freeze is over.");
         if (const std::string_view recorded = wait_record_text(durable_.record_wait_served()); !recorded.empty()) err_.write_line(recorded);
-        return true;
+        return close_passed_freeze();
     }
 
     // Writes a freeze this run met. False: the log does not have all of it, so the tool may not end as a success.
@@ -89,6 +90,17 @@ public:
     AccountView account() override { return saved(exchange_.account()); }
 
 private:
+    // A freeze whose named end has passed is closed by one recorded probe of the exchange's clock. False: the probe says to send nothing signed. The port
+    // does not tell why a reading failed, and HTTP 429/418 is one of the reasons, so no answer counts as that.
+    bool close_passed_freeze() {
+        const RateFreezeClose closed = durable_.close_expired_deadline(clock_, host_, [this] {
+            const std::optional<ExchangeMs> now = exchange_.server_time();
+            return ServerTimeProbe{now.has_value(), false, now ? now->count() : 0};
+        });
+        if (const std::string_view text = freeze_close_text(closed); !text.empty()) err_.write_line(text);
+        return closed != RateFreezeClose::Unverified && closed != RateFreezeClose::NotOver;
+    }
+
     template <class Answer>
     Answer saved(Answer answer) {
         (void)save();
@@ -98,6 +110,7 @@ private:
     ExchangeReadPort& exchange_;
     RestRateLimitFreeze& freeze_;
     const ClockOffsetPublisher& clock_;
+    std::string_view host_;
     DurableRateFreeze durable_;
     SleepPort& sleeper_;
     ConsolePort& err_;

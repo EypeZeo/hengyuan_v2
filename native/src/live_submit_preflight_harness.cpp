@@ -1382,6 +1382,19 @@ int main(int argc, char* argv[]) {
             if (!pass_recorded_freeze(recorded_freeze, *durable_freeze, rest_freeze, cancel_only, persistent_options->duration_seconds)) return 1;
             if (recorded_freeze == RateFreezeRestore::Frozen && !sync_clock()) return 1;  // the wait may have outlived the first reading
         }
+        if (durable_freeze) {
+            // A freeze whose named end has passed is closed by one recorded probe of the exchange's clock (L4 7.3.1), before anything is signed.
+            const RateFreezeClose closed = durable_freeze->close_expired_deadline(client.clock_publisher(), binding.base_host(), [&client] {
+                ServerTimeReadDiagnostics diagnostics{};
+                std::int64_t server_ms = 0;
+                const PrivateRestError error = client.read_server_time(server_ms, &diagnostics);
+                return ServerTimeProbe{error == PrivateRestError::None, diagnostics.http_status == 429 || diagnostics.http_status == 418, server_ms};
+            });
+            if (const std::string_view text = freeze_close_text(closed); !text.empty()) {
+                std::printf("%.*s\n", static_cast<int>(text.size()), text.data());
+            }
+            if (closed == RateFreezeClose::RateLimited || closed == RateFreezeClose::NotOver) return 1;
+        }
         std::array<std::string_view, 1> symbols{"BTCUSDT"};
         if (client.fetch_exchange_info(parsed, symbols) != PrivateRestError::None) {
             std::fprintf(stderr, "ERROR: fetch_exchange_info() failed.\n");

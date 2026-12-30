@@ -724,6 +724,135 @@ TEST_F(DurableRateFreezeRestart, AnAppendTheDiskRefusesFreezesTheProcessForGood)
 
 // --- messages and cost ---------------------------------------------------------------------------------------------------------------------------------
 
+// --- close_expired_deadline(): the probe of a passed deadline ---------------------------------------------------------------------------------------
+
+class DurableRateFreezeProbe : public DurableRateFreezeRestart {
+protected:
+    static constexpr std::string_view kHost = "testnet.binance.vision";
+    std::int64_t deadline_{wall_now_ms() - 10'000};
+    int probes_{0};
+
+    void record_passed(std::int64_t wait_ms = 0) {
+        const auto p = start();
+        ASSERT_TRUE(p->log.append_freeze_epoch_watermark(2, FrameTimeKind::UnknownBootstrap).acked());
+        const std::uint8_t source = wait_ms == 0 ? kFreezeSourceTimed429 : kFreezeSourceUnnamed429;
+        ASSERT_TRUE(p->log.append_rate_freeze(payload(source, deadline_, wait_ms, 1, wait_ms == 0 ? 0u : 1u), FrameTimeKind::UnknownBootstrap).acked());
+    }
+    RateFreezeClose close(Process& p, ServerTimeProbe answer) {
+        return p.durable.close_expired_deadline(ExchangeClock{}, kHost, [this, answer] {
+            ++probes_;
+            return answer;
+        });
+    }
+    static ServerTimeProbe on_time() { return {true, false, wall_now_ms()}; }
+    static void restore_served(Process& p) {
+        ASSERT_EQ(p.durable.restore(), RateFreezeRestore::NeedsExchangeTime);
+        ASSERT_EQ(p.durable.restore(ExchangeClock{}), RateFreezeRestore::Served);
+    }
+};
+
+TEST_F(DurableRateFreezeProbe, APassedDeadlineIsClosedByOneProbe) {
+    record_passed();
+    {
+        const auto p = start();
+        restore_served(*p);
+        EXPECT_EQ(close(*p, on_time()), RateFreezeClose::Closed);
+        EXPECT_EQ(close(*p, on_time()), RateFreezeClose::Nothing) << "once";
+        EXPECT_EQ(probes_, 1);
+    }
+    const auto p = start();
+    ASSERT_EQ(p->durable.restore(), RateFreezeRestore::NoFreeze);
+    answer(p->freeze, 429, "30");
+    ASSERT_EQ(p->durable.persist(ExchangeClock{}), RateFreezePersist::Recorded);
+    EXPECT_EQ(p->durable.known().freeze_epoch, 2u) << "a new episode, not the closed one again";
+}
+
+TEST_F(DurableRateFreezeProbe, ADeadlineThatThisProcessWaitedOutIsClosedAndNotWrittenAgain) {
+    deadline_ = wall_now_ms() + 300;
+    record_passed();
+    {
+        const auto p = start();
+        ASSERT_EQ(p->durable.restore(), RateFreezeRestore::NeedsExchangeTime);
+        ASSERT_EQ(p->durable.restore(ExchangeClock{}), RateFreezeRestore::Frozen);
+        sit_out(p->freeze);
+        EXPECT_EQ(close(*p, on_time()), RateFreezeClose::Closed);
+        EXPECT_EQ(p->durable.persist(ExchangeClock{}), RateFreezePersist::NothingNew);
+    }
+    EXPECT_EQ(start()->durable.restore(), RateFreezeRestore::NoFreeze);
+}
+
+TEST_F(DurableRateFreezeProbe, NothingIsProbedWhileTheFreezeHoldsOrTheTimeIsUnknown) {
+    deadline_ = wall_now_ms() + 600'000;
+    record_passed();
+    const auto p = start();
+    EXPECT_EQ(close(*p, on_time()), RateFreezeClose::Nothing) << "nothing was read yet";
+    ASSERT_EQ(p->durable.restore(), RateFreezeRestore::NeedsExchangeTime);
+    EXPECT_EQ(p->durable.close_expired_deadline(ClockOffsetPublisher{}, kHost, [] { return on_time(); }), RateFreezeClose::Nothing);
+    ASSERT_EQ(p->durable.restore(ExchangeClock{}), RateFreezeRestore::Frozen);
+    EXPECT_EQ(close(*p, on_time()), RateFreezeClose::Nothing);
+    EXPECT_EQ(probes_, 0);
+}
+
+TEST_F(DurableRateFreezeProbe, AnAnswerThatDoesNotShowTheEndLeavesTheEpisodeAndAPause) {
+    struct Case {
+        ServerTimeProbe answer;
+        RateFreezeClose result;
+    };
+    const Case cases[] = {
+        {{false, false, 0}, RateFreezeClose::Unverified},
+        {{false, true, 0}, RateFreezeClose::RateLimited},
+        {{true, false, deadline_ - 1}, RateFreezeClose::NotOver},
+    };
+    int n = 0;
+    for (const Case& c : cases) {
+        SCOPED_TRACE(++n);
+        path_ = dir_.file("control_" + std::to_string(n) + ".log");
+        record_passed();
+        {
+            const auto p = start();
+            restore_served(*p);
+            EXPECT_EQ(close(*p, c.answer), c.result);
+            EXPECT_EQ(close(*p, on_time()), RateFreezeClose::NotDue);
+        }
+        const auto p = start();
+        restore_served(*p);
+        EXPECT_EQ(close(*p, on_time()), RateFreezeClose::NotDue) << "the pause is read back from the log";
+        EXPECT_EQ(p->log.active_freeze().probe_attempts, 1u);
+        EXPECT_TRUE(p->log.active_freeze().active);
+    }
+    EXPECT_EQ(probes_, 3);
+}
+
+TEST_F(DurableRateFreezeProbe, AfterEightAttemptsNoneIsMadeAndTheFreezeStaysOpen) {
+    record_passed();
+    {
+        const auto p = start();
+        for (std::uint32_t i = 1; i <= kMaxFreezeProbeAttempts; ++i) {
+            FreezeProbeAttemptPayload attempt{};
+            attempt.freeze_epoch = 1;
+            attempt.attempt_ordinal = i;
+            attempt.not_before_utc_ms = deadline_;
+            ASSERT_TRUE(p->log.append_freeze_probe_attempt(attempt, FrameTimeKind::UnknownBootstrap).acked());
+        }
+    }
+    const auto p = start();
+    restore_served(*p);
+    EXPECT_EQ(close(*p, on_time()), RateFreezeClose::Exhausted);
+    EXPECT_EQ(probes_, 0);
+    EXPECT_TRUE(p->log.active_freeze().active);
+}
+
+TEST_F(DurableRateFreezeProbe, TheWaitIsServedBeforeTheDeadlineIsProbed) {
+    record_passed(100);
+    const auto p = start();
+    ASSERT_EQ(p->durable.restore(), RateFreezeRestore::NeedsExchangeTime);
+    ASSERT_EQ(p->durable.restore(ExchangeClock{}), RateFreezeRestore::Frozen);
+    sit_out(p->freeze);
+    EXPECT_EQ(close(*p, on_time()), RateFreezeClose::Nothing) << "the wait is not on record as served";
+    ASSERT_EQ(p->durable.record_wait_served(), RateFreezeWaitRecord::Served);
+    EXPECT_EQ(close(*p, on_time()), RateFreezeClose::Closed);
+}
+
 TEST(DurableRateFreezeText, TheEndIsReadableAndRoundedUp) {
     EXPECT_EQ(exchange_time_text(0), "1970-01-01 00:00:00 UTC");
     EXPECT_EQ(exchange_time_text(1'798'365'605'000), "2026-12-27 10:00:05 UTC");

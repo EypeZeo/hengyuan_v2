@@ -773,7 +773,8 @@ TEST(OperatorResolutionGuard, TheClientsRawReadsAreNamedByTheClientAndTheTranspo
     for (const char* name : {"fetch_order_raw", "fetch_all_orders_raw", "fetch_open_orders_raw", "fetch_account_raw"}) {
         expect_named_only_in(name, {{kClient, 1, "the definition"}, {kTransport, 1, "the port's one call"}});
     }
-    expect_named_only_in("read_server_time", {{kClient, 1, "the definition"}, {kTransport, 1, "the port's one clock reading"}});
+    expect_named_only_in("read_server_time", {{kClient, 1, "the definition"}, {kTransport, 1, "the port's one clock reading"},
+                                              {"src/live_submit_preflight_harness.cpp", 1, "the probe of a passed freeze (L4 7.3.1): unsigned"}});
     expect_named_only_in("signed_get_raw", {{kClient, 5, "the definition and the four reads"}});
 }
 
@@ -1001,7 +1002,7 @@ TEST(OperatorResolutionGuard, TheToolTakesTheExchangeFirstThenTheKeysThenBothLog
     next("ControlPlaneLogSink names(");
     next("read_store_binding(");  // D5 / R5: the store's binding, read once both logs are open and checked
     next("if (!resolve)");  // --list stops here
-    next("FreezeKeepingExchange keeping(*exchange, env.exchange.freeze(), env.exchange.clock(), names, env.sleeper, err);");
+    next("FreezeKeepingExchange keeping(*exchange, env.exchange.freeze(), env.exchange.clock(), env.exchange.host(), names, env.sleeper, err);");
     next("if (!keeping.pass_recorded_freeze()) return exit_code_of(ToolExit::Frozen);");  // a recorded 429/418 freeze: before anything signed
     next("OperatorPorts ports{keeping, env.sleeper, out, evidence};");                    // the flow has no other way to the exchange
     next("begin_operator_session(");  // the fence reference: after the lock
