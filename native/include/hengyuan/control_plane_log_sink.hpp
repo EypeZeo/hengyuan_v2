@@ -10,30 +10,21 @@
 // two safety-critical recovery fold rules, below, and sharing DurableLogStore
 // with DurableAuditSink instead of duplicating its platform code).
 //
-// SCOPE -- MECHANICS ONLY, EXPLICITLY NOT BUSINESS RULES, WITH ONE EXCEPTION
-// (append_freeze_clear, below):
+// SCOPE -- MECHANICS ONLY, EXCEPT THE RECORDS THAT END A FREEZE OR PART OF IT:
 //   Every other append_* method here durably persists whatever valid-shaped
 //   payload it is given (fsync, hash-chained v4 frame, tip-anchor, a real
 //   per-frame KeyRing key lookup) and Acks -- it does NOT implement the
 //   elaborate cross-frame "MUST reject if..." validation documented in each
-//   method's own SPEC-METHOD comment in durable_control_plane.hpp:
-//     - append_freeze_probe_attempt: attempt_ordinal no-gap enforcement,
-//       purpose-vs-clock-state gating, folded-wait-vs-Satisfied cross-check
-//     - append_freeze_wait_satisfied: wait_generation sequencing at APPEND
-//       time (recover_control_plane below DOES gate wait_generation, but only
-//       at recovery, not at append)
-//     - append_compacted_*: compaction-session/baseline verification (moot
-//       here -- see supports_compaction() below, this class never runs them)
-//   This is a deliberate, user-confirmed gap -- not silently done. A future
-//   round implements the append-time causal checks; this round is the
-//   durable-mechanics foundation they will sit on top of.
+//   method's own SPEC-METHOD comment in durable_control_plane.hpp
+//   (append_compacted_*: moot here, see supports_compaction() below).
 //
-//   THE EXCEPTION: append_freeze_clear writes a clear only if
-//   freeze_clear_rules.hpp calls it legal for the freeze and the log position
-//   of that moment; otherwise Failed, nothing written, not fenced. A clear is
-//   the one record here that makes a process send MORE than it would without
-//   it, so a wrong one must not become durable. What the rule does not check
-//   (the Owner's signature, the store uuid, any clock) is listed there.
+//   THE EXCEPTIONS: append_freeze_probe_attempt, append_freeze_wait_arm,
+//   append_freeze_wait_satisfied and append_freeze_clear write only what
+//   freeze_clear_rules.hpp calls legal for the freeze and the log position of
+//   that moment; otherwise Failed, nothing written, not fenced. A clear is the
+//   one record here that makes a process send MORE than it would without it, so
+//   a wrong one must not become durable; the other three are its evidence.
+//   What the rules do not check is listed there.
 //
 // THREE SAFETY-CRITICAL RECOVERY FOLD RULES (the one piece of "business logic"
 // this round DOES implement, because leaving it out was judged a real
@@ -368,21 +359,42 @@ public:
         });
     }
 
+    // Refused -- Failed, nothing written, not fenced -- unless freeze_clear_rules.hpp takes the attempt here and now.
     AuditAppendResult append_freeze_probe_attempt(const FreezeProbeAttemptPayload& attempt,
                                                   FrameTimeKind time_kind) noexcept override {
         const std::int64_t recorded_utc_ms = 0;
-        return append_generic(kFreezeProbeAttemptFrameSize, [&](std::span<std::byte> out, std::uint32_t key_id,
-                                                                 std::uint64_t seq,
-                                                                 std::span<const std::byte, kMacLen> prev,
-                                                                 std::span<const std::byte> key) {
+        const auto result = append_generic(kFreezeProbeAttemptFrameSize, [&](std::span<std::byte> out, std::uint32_t key_id,
+                                                                              std::uint64_t seq,
+                                                                              std::span<const std::byte, kMacLen> prev,
+                                                                              std::span<const std::byte> key) -> std::size_t {
+            if (!check_probe_attempt(live_freeze_, attempt)) return 0;
             return encode_freeze_probe_attempt_frame(out, key_id, seq, time_kind, recorded_utc_ms, attempt, prev,
                                                       key);
         });
+        if (result.acked()) {
+            take_probe_attempt(live_freeze_, attempt);
+            probed_here_epoch_ = attempt.freeze_epoch;
+        }
+        return result;
+    }
+
+    bool seal_freeze_time_proof(std::uint32_t freeze_epoch, FreezeTimeProbeProof& proof) noexcept override {
+        std::array<std::byte, kKeyBlockSize> key_block{};
+        ScopedSecureWipe wipe_key_block(key_block);
+        if (!key_ring_.active_key(active_key_id_, key_block)) return false;
+        const auto mac = freeze_time_proof_mac(freeze_epoch, proof, key_block);
+        static_assert(sizeof(proof.time_response_mac) == sizeof(mac.bytes));
+        std::memcpy(proof.time_response_mac, mac.bytes.data(), mac.bytes.size());
+        return true;
     }
 
     // Refused -- Failed, nothing written, not fenced -- unless freeze_clear_rules.hpp calls the clear legal here and now.
     AuditAppendResult append_freeze_clear(const FreezeClearPayload& clear, FrameTimeKind time_kind) noexcept override {
         const std::int64_t recorded_utc_ms = 0;
+        // ProbeVerified: only after an attempt this object itself wrote for the episode, as an Arm is for a wait.
+        if (clear.clear_kind == FreezeClearKind::ProbeVerified && (probed_here_epoch_ == 0 || probed_here_epoch_ != clear.freeze_epoch)) {
+            return failed_result();
+        }
         const auto result = append_generic(kFreezeClearFrameSize, [&](std::span<std::byte> out, std::uint32_t key_id,
                                                                        std::uint64_t seq,
                                                                        std::span<const std::byte, kMacLen> prev,
@@ -594,6 +606,11 @@ private:
         freeze.armed_generation = arm.wait_generation;
     }
 
+    static void take_probe_attempt(ActiveFreeze& freeze, const FreezeProbeAttemptPayload& attempt) noexcept {
+        freeze.probe_attempts = attempt.attempt_ordinal;
+        if (freeze.probe_not_before_utc_ms < attempt.not_before_utc_ms) freeze.probe_not_before_utc_ms = attempt.not_before_utc_ms;
+    }
+
     static void take_wait_satisfied(ActiveFreeze& freeze, const FreezeWaitSatisfiedPayload& wait) noexcept {
         freeze.satisfied_generation = wait.wait_generation;
         freeze.satisfied_wait_ms = wait.bound_conservative_wait_ms;
@@ -782,7 +799,10 @@ private:
                     if (f.sequence_number != expected_seq || f.prev_mac != running_prev_mac) {
                         return RecoveryScanStatus::Corrupt;
                     }
-                    push_probe_attempt(f.payload);
+                    if (check_probe_attempt(fold_.freeze, f.payload)) {
+                        take_probe_attempt(fold_.freeze, f.payload);
+                        push_probe_attempt(f.payload);
+                    }
                     frame_mac = f.mac;
                     dispatched_ok = true;
                     break;
@@ -1052,6 +1072,7 @@ private:
     bool armed_here_{false};
     std::uint64_t armed_here_sequence_{0};
     std::chrono::steady_clock::time_point armed_here_at_{};
+    std::uint32_t probed_here_epoch_{0};  // the episode this object last wrote a probe attempt for; 0: none
 };
 
 }  // namespace hy

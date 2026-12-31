@@ -97,6 +97,7 @@ public:
             return nullptr;
         }
 
+        host_ = binding->base_host();
         const std::array<std::string_view, 2> allowed{binding->api_key_env_key(), binding->secret_env_key()};
         const EnvAllowlist allowlist{allowed.data(), allowed.size()};
         const EnvLoadResult loaded = loader_.load(options.credentials_file.c_str(), allowlist);
@@ -131,6 +132,7 @@ public:
 
     RestRateLimitFreeze& freeze() noexcept override { return freeze_; }
     const ClockOffsetPublisher& clock() noexcept override { return client_->clock_publisher(); }
+    std::string_view host() const noexcept override { return host_; }
 
     // The client behind the port (null before a successful open()): a test points it at a loopback exchange.
     BinancePrivateRestClient* client() noexcept { return client_.get(); }
@@ -145,6 +147,7 @@ private:
     // Declared in the order they must outlive each other: the loader first, the tracker and the freeze before the client that points at them.
     PrivateRestConfig client_config_;
     TrustStoreCheck trust_store_;
+    std::string_view host_;  // the binding's: text with static storage
     SecureEnvLoader loader_;
     SpotRateLimitTracker tracker_;
     RestRateLimitFreeze freeze_;

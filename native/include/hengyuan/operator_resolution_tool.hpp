@@ -94,6 +94,8 @@ public:
     // server_time() sets.
     virtual RestRateLimitFreeze& freeze() noexcept = 0;
     virtual const ClockOffsetPublisher& clock() noexcept = 0;
+    // The host the port connects to, over verified TLS. Empty: unknown, and a passed freeze is left open in the log.
+    virtual std::string_view host() const noexcept { return {}; }
 };
 
 struct ToolEnvironment {
@@ -359,7 +361,7 @@ inline int run_parsed(const ToolOptions& options, ToolEnvironment& env) {
         return exit_code_of(ToolExit::Ok);
     }
     // 8. the freeze an earlier process recorded; from here on, whatever leaves this function has recorded the one this run met
-    FreezeKeepingExchange keeping(*exchange, env.exchange.freeze(), env.exchange.clock(), names, env.sleeper, err);
+    FreezeKeepingExchange keeping(*exchange, env.exchange.freeze(), env.exchange.clock(), env.exchange.host(), names, env.sleeper, err);
     if (!keeping.pass_recorded_freeze()) return exit_code_of(ToolExit::Frozen);
 
     DirectoryEvidenceStore evidence(options.audit_log + std::string(kEvidenceDirectorySuffix));

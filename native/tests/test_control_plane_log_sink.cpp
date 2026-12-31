@@ -87,6 +87,20 @@ FreezeClearPayload clear_for(const ControlPlaneLogSink& sink, KeyRing& keys, std
     return clear;
 }
 
+// The clear a probe that answered at `server_time_ms` leaves for the freeze as it is now.
+FreezeClearPayload probed_clear_for(ControlPlaneLogSink& sink, KeyRing& keys, std::int64_t server_time_ms = 0, std::uint32_t key_id = 1) {
+    FreezeClearPayload clear = clear_for(sink, keys, key_id);
+    clear.clear_kind = FreezeClearKind::ProbeVerified;
+    FreezeTimeProbeProof& proof = clear.time_proof;
+    proof.bound_deadline_utc_ms = sink.active_freeze().folded.deadline_utc_ms;
+    proof.server_time_ms = server_time_ms != 0 ? server_time_ms : proof.bound_deadline_utc_ms;
+    proof.request_nonce = 0x54;
+    std::memcpy(proof.tls_verified_host, "testnet.binance.vision", 22);
+    EXPECT_TRUE(sink.seal_freeze_time_proof(clear.freeze_epoch, proof));
+    sign_clear(clear, keys, key_id);
+    return clear;
+}
+
 }  // namespace
 
 class ControlPlaneLogSinkTest : public ::testing::Test {
@@ -153,7 +167,8 @@ TEST_F(ControlPlaneLogSinkTest, AppendEachSupportedMethodAcksWithIncrementingSeq
 
     RateLimitFreezePayload freeze{};
     freeze.freeze_epoch = 1;
-    freeze.source = kFreezeSourcePermanent;  // the only kind a clear can end
+    freeze.source = kFreezeSourceTimed429;
+    freeze.deadline_utc_ms = 5'000;
     auto r0 = sink.append_rate_freeze(freeze, FrameTimeKind::ServerCorrectedUtc);
     ASSERT_TRUE(r0.acked());
     EXPECT_EQ(r0.sequence, 0u);
@@ -181,11 +196,12 @@ TEST_F(ControlPlaneLogSinkTest, AppendEachSupportedMethodAcksWithIncrementingSeq
     FreezeProbeAttemptPayload attempt{};
     attempt.freeze_epoch = 1;
     attempt.attempt_ordinal = 1;
+    attempt.not_before_utc_ms = 7'000;
     auto r5 = sink.append_freeze_probe_attempt(attempt, FrameTimeKind::ServerCorrectedUtc);
     ASSERT_TRUE(r5.acked());
     EXPECT_EQ(r5.sequence, 5u);
 
-    auto r6 = sink.append_freeze_clear(clear_for(sink, *key_ring_), FrameTimeKind::UnknownBootstrap);
+    auto r6 = sink.append_freeze_clear(probed_clear_for(sink, *key_ring_), FrameTimeKind::UnknownBootstrap);
     ASSERT_TRUE(r6.acked());
     EXPECT_EQ(r6.sequence, 6u);
 
@@ -773,6 +789,188 @@ TEST_F(ControlPlaneWaitEvidenceTest, RecoveryCreditsNoRecordThatTheSinkWouldHave
     EXPECT_EQ(r.refused_clears, 1u);
 }
 
+// --- FreezeProbeAttempt and the clear of a probed deadline (freeze_clear_rules.hpp) -------------------------------------------------------------
+
+class ControlPlaneProbeTest : public ControlPlaneWaitEvidenceTest {
+protected:
+    static constexpr std::int64_t kDeadlineMs = 5'000'000;
+    static RateLimitFreezePayload timed(std::uint32_t epoch = 1) { return freeze(epoch, kFreezeSourceTimed429, kDeadlineMs, 0, 0); }
+    static FreezeProbeAttemptPayload attempt(std::uint32_t ordinal = 1, std::uint32_t epoch = 1) {
+        FreezeProbeAttemptPayload a{};
+        a.freeze_epoch = epoch;
+        a.attempt_ordinal = ordinal;
+        a.not_before_utc_ms = kDeadlineMs + 2'000;
+        return a;
+    }
+    static bool probe(ControlPlaneLogSink& sink, const FreezeProbeAttemptPayload& a) {
+        return sink.append_freeze_probe_attempt(a, FrameTimeKind::UnknownBootstrap).acked();
+    }
+    static bool take(ControlPlaneLogSink& sink, const FreezeClearPayload& clear) {
+        return sink.append_freeze_clear(clear, FrameTimeKind::UnknownBootstrap).acked();
+    }
+    void put_attempt_into_the_file(const FreezeProbeAttemptPayload& a) {
+        ControlLogTip tip{};
+        {
+            ControlPlaneLogSink sink(base_path_, *key_ring_, 1);
+            ASSERT_TRUE(sink.tip()) << describe_sink(sink);
+            tip = *sink.tip();
+        }
+        const auto pin = key_ring_->pin_key(1);
+        ASSERT_TRUE(pin.handle);
+        std::array<std::byte, kFreezeProbeAttemptFrameSize> frame{};
+        ASSERT_EQ(encode_freeze_probe_attempt_frame(frame, 1, tip.sequence + 1, FrameTimeKind::UnknownBootstrap, 0, a, tip.mac, pin.handle->key_bytes()),
+                  frame.size());
+        std::ofstream out(base_path_, std::ios::binary | std::ios::app);
+        out.write(reinterpret_cast<const char*>(frame.data()), static_cast<std::streamsize>(frame.size()));
+        ASSERT_TRUE(out.good());
+    }
+};
+
+TEST_F(ControlPlaneProbeTest, AProbedDeadlineEndsTheFreeze) {
+    append(timed());
+    {
+        ControlPlaneLogSink sink(base_path_, *key_ring_, 1);
+        ASSERT_TRUE(probe(sink, attempt()));
+        ASSERT_TRUE(take(sink, probed_clear_for(sink, *key_ring_)));
+        EXPECT_FALSE(sink.active_freeze().active);
+    }
+    const Recovered r = recover();
+    EXPECT_FALSE(r.has_freeze);
+    EXPECT_TRUE(r.has_clear);
+    EXPECT_EQ(r.refused_clears, 0u);
+}
+
+TEST_F(ControlPlaneProbeTest, AClearNeedsAnAttemptOfTheProcessThatWritesIt) {
+    append(timed());
+    {
+        ControlPlaneLogSink sink(base_path_, *key_ring_, 1);
+        EXPECT_FALSE(take(sink, probed_clear_for(sink, *key_ring_))) << "nothing was probed";
+        ASSERT_TRUE(probe(sink, attempt(1)));
+    }
+    ControlPlaneLogSink sink(base_path_, *key_ring_, 1);
+    EXPECT_FALSE(take(sink, probed_clear_for(sink, *key_ring_))) << "the attempt of a process that ended measures nothing";
+    ASSERT_TRUE(probe(sink, attempt(2)));
+    EXPECT_TRUE(take(sink, probed_clear_for(sink, *key_ring_)));
+}
+
+TEST_F(ControlPlaneProbeTest, OnlyTheNextAttemptOfAFreezeWithAPassableEndIsTaken) {
+    struct Case {
+        const char* what;
+        RateLimitFreezePayload frozen;
+        FreezeProbeAttemptPayload tried;
+    };
+    FreezeProbeAttemptPayload early = attempt();
+    early.not_before_utc_ms = kDeadlineMs - 1;
+    FreezeProbeAttemptPayload cleared = attempt();
+    cleared.cleared = true;
+    const Case cases[] = {
+        {"a permanent freeze", freeze(1, kFreezeSourcePermanent, 0, 0, 0), attempt()},
+        {"no end to show", freeze(1, kFreezeSourceUnnamed429, 0, kWaitMs, 1), attempt()},
+        {"a wait not yet served", freeze(1, kFreezeSourceUnnamed429, kDeadlineMs, kWaitMs, 1), attempt()},
+        {"an unknown source", freeze(1, 7, kDeadlineMs, 0, 0), attempt()},
+        {"number zero", timed(), attempt(0)},
+        {"a number skipped", timed(), attempt(2)},
+        {"another episode", timed(), attempt(1, 2)},
+        {"allowed before the end", timed(), early},
+        {"already used up", timed(), cleared},
+    };
+    for (const Case& c : cases) {
+        SCOPED_TRACE(c.what);
+        use_fresh_base_path();
+        append(c.frozen);
+        const std::string before = log_bytes();
+        {
+            ControlPlaneLogSink sink(base_path_, *key_ring_, 1);
+            EXPECT_FALSE(probe(sink, c.tried));
+            EXPECT_FALSE(sink.fenced());
+        }
+        EXPECT_EQ(log_bytes(), before);  // read with the sink closed: Windows lets nobody else read an open log
+    }
+}
+
+TEST_F(ControlPlaneProbeTest, AnEpisodeHasEightAttempts) {
+    append(timed());
+    ControlPlaneLogSink sink(base_path_, *key_ring_, 1);
+    for (std::uint32_t i = 1; i <= kMaxFreezeProbeAttempts; ++i) ASSERT_TRUE(probe(sink, attempt(i))) << i;
+    EXPECT_FALSE(probe(sink, attempt(kMaxFreezeProbeAttempts + 1)));
+}
+
+TEST_F(ControlPlaneProbeTest, AProbeWaitsForTheWaitToBeServed) {
+    const auto f = unnamed(1, kDeadlineMs);
+    append(f);
+    ControlPlaneLogSink sink(base_path_, *key_ring_, 1);
+    EXPECT_FALSE(probe(sink, attempt()));
+    ASSERT_TRUE(arm_and_satisfy(sink, f));
+    ASSERT_TRUE(probe(sink, attempt()));
+    EXPECT_TRUE(take(sink, probed_clear_for(sink, *key_ring_)));
+}
+
+struct IllegalProbeClear {
+    const char* what;
+    FreezeClearCheck expected;
+    void (*change)(FreezeClearPayload&);
+    bool seal_again{true};  // the proof's MAC is made again, so only the change itself is wrong
+};
+
+constexpr IllegalProbeClear kIllegalProbeClears[] = {
+    {"a proof for another end", FreezeClearCheck::NotPassed, [](FreezeClearPayload& c) { --c.time_proof.bound_deadline_utc_ms; }},
+    {"a time before the end", FreezeClearCheck::NotPassed, [](FreezeClearPayload& c) { c.time_proof.server_time_ms = c.time_proof.bound_deadline_utc_ms - 1; }},
+    {"no request nonce", FreezeClearCheck::BadMac, [](FreezeClearPayload& c) { c.time_proof.request_nonce = 0; }},
+    {"no host", FreezeClearCheck::BadMac, [](FreezeClearPayload& c) { c.time_proof.tls_verified_host[0] = '\0'; }},
+    {"a host without an end", FreezeClearCheck::BadMac,
+     [](FreezeClearPayload& c) { std::memset(c.time_proof.tls_verified_host, 'a', sizeof(c.time_proof.tls_verified_host)); }},
+    {"an altered time", FreezeClearCheck::BadMac, [](FreezeClearPayload& c) { ++c.time_proof.server_time_ms; }, false},
+    {"an altered offset", FreezeClearCheck::BadMac, [](FreezeClearPayload& c) { ++c.time_proof.clock_offset_ms; }, false},
+    {"another episode", FreezeClearCheck::OtherEpoch, [](FreezeClearPayload& c) { ++c.freeze_epoch; }},
+    {"another wait", FreezeClearCheck::OtherWait, [](FreezeClearPayload& c) { ++c.bound_conservative_wait_ms; }},
+    {"a log generation", FreezeClearCheck::OtherGeneration, [](FreezeClearPayload& c) { c.bound_generation = 1; }},
+};
+
+TEST_F(ControlPlaneProbeTest, AnIllegalProbeClearIsNeitherWrittenNorBelieved) {
+    for (const IllegalProbeClear& illegal : kIllegalProbeClears) {
+        SCOPED_TRACE(illegal.what);
+        use_fresh_base_path();
+        append(timed());
+        FreezeClearPayload clear{};
+        {
+            ControlPlaneLogSink sink(base_path_, *key_ring_, 1);
+            ASSERT_TRUE(probe(sink, attempt()));
+            clear = probed_clear_for(sink, *key_ring_);
+            illegal.change(clear);
+            ASSERT_TRUE(sink.tip().has_value());
+            if (illegal.seal_again) {
+                ASSERT_TRUE(sink.seal_freeze_time_proof(clear.freeze_epoch, clear.time_proof));
+            }
+            const auto pin = key_ring_->pin_key(1);
+            ASSERT_TRUE(pin.handle);
+            EXPECT_EQ(check_freeze_clear(sink.active_freeze(), clear, *sink.tip(), 1, pin.handle->key_bytes()), illegal.expected);
+            EXPECT_FALSE(take(sink, clear));
+            EXPECT_FALSE(sink.fenced());
+        }
+        put_clear_into_the_file(clear);
+        const Recovered r = recover();
+        EXPECT_TRUE(r.has_freeze);
+        EXPECT_FALSE(r.has_clear);
+        EXPECT_EQ(r.refused_clears, 1u);
+    }
+}
+
+TEST_F(ControlPlaneProbeTest, RecoveryCountsNoAttemptTheSinkWouldHaveRefused) {
+    append(timed());
+    put_attempt_into_the_file(attempt(5));  // a number skipped
+    append(timed());                        // re-anchors the log: only one frame may be without an anchor
+    FreezeClearPayload clear{};
+    {
+        ControlPlaneLogSink sink(base_path_, *key_ring_, 1);
+        EXPECT_EQ(sink.active_freeze().probe_attempts, 0u);
+        clear = probed_clear_for(sink, *key_ring_);
+    }
+    put_clear_into_the_file(clear);
+    const Recovered r = recover();
+    EXPECT_TRUE(r.has_freeze);
+    EXPECT_EQ(r.refused_clears, 1u);
+}
+
 // --- which FreezeClear the sink takes (freeze_clear_rules.hpp) ----------------------------------------------------------------------------------
 
 struct IllegalClear {
@@ -936,12 +1134,22 @@ TEST_F(ControlPlaneFreezeFoldTest, AfterAKeyRotationAClearIsSignedWithTheNewKey)
 
 TEST_F(ControlPlaneLogSinkTest, EightSlotProbeRingKeepsOnlyLastEightOldestFirst) {
     {
+        // Two episodes, five attempts each: a sink takes at most eight of one.
         ControlPlaneLogSink sink(base_path_, *key_ring_, 1);
-        for (std::uint32_t i = 1; i <= 10; ++i) {
-            FreezeProbeAttemptPayload attempt{};
-            attempt.freeze_epoch = 1;
-            attempt.attempt_ordinal = i;
-            ASSERT_TRUE(sink.append_freeze_probe_attempt(attempt, FrameTimeKind::ServerCorrectedUtc).acked());
+        for (std::uint32_t epoch = 1; epoch <= 2; ++epoch) {
+            RateLimitFreezePayload freeze{};
+            freeze.freeze_epoch = epoch;
+            freeze.source = kFreezeSourceTimed429;
+            freeze.deadline_utc_ms = 5'000;
+            ASSERT_TRUE(sink.append_rate_freeze(freeze, FrameTimeKind::ServerCorrectedUtc).acked());
+            for (std::uint32_t i = 1; i <= 5; ++i) {
+                FreezeProbeAttemptPayload attempt{};
+                attempt.freeze_epoch = epoch;
+                attempt.attempt_ordinal = i;
+                attempt.not_before_utc_ms = 5'000 + i;
+                ASSERT_TRUE(sink.append_freeze_probe_attempt(attempt, FrameTimeKind::ServerCorrectedUtc).acked());
+            }
+            ASSERT_TRUE(sink.append_freeze_clear(probed_clear_for(sink, *key_ring_), FrameTimeKind::UnknownBootstrap).acked());
         }
     }
     {
@@ -972,9 +1180,10 @@ TEST_F(ControlPlaneLogSinkTest, EightSlotProbeRingKeepsOnlyLastEightOldestFirst)
                                     out_has_clear, out_wait_sat, out_has_wait_sat, out_wait_arm, out_has_wait_arm);
 
         ASSERT_EQ(out_attempt_count, 8u);
-        // Oldest-first: attempts 3..10 survive (1 and 2 evicted).
+        // Oldest-first: attempts 3..5 of the first episode and 1..5 of the second (the two oldest evicted).
         for (std::size_t i = 0; i < 8; ++i) {
-            EXPECT_EQ(out_attempts[i].attempt_ordinal, static_cast<std::uint32_t>(i + 3));
+            EXPECT_EQ(out_attempts[i].freeze_epoch, i < 3 ? 1u : 2u);
+            EXPECT_EQ(out_attempts[i].attempt_ordinal, static_cast<std::uint32_t>(i < 3 ? i + 3 : i - 2));
         }
     }
 }

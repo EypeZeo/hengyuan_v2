@@ -222,9 +222,11 @@ public:
     ToolOptions last_options;
     std::optional<RestRateLimitFreeze> process_freeze{std::in_place};  // emplace() is a new process
     ClockOffsetPublisher exchange_clock;                               // never synchronized, unless a test does it
+    std::string_view host_name;                                        // empty: a passed freeze is not probed
 
     RestRateLimitFreeze& freeze() noexcept override { return *process_freeze; }
     const ClockOffsetPublisher& clock() noexcept override { return exchange_clock; }
+    std::string_view host() const noexcept override { return host_name; }
 
     ExchangeReadPort* open(const ToolOptions& options, SleepPort&, ConsolePort& err) override {
         ++opens;
@@ -1465,6 +1467,26 @@ TEST_F(ToolFreezeTest, AFreezeThatHasPassedDelaysNothing) {
     EXPECT_EQ(run(resolve_args(kA.coid), &freeze_sleeper_), 0) << transcript();
     EXPECT_TRUE(err_says("The recorded HTTP 429/418 freeze is over.")) << transcript();
     EXPECT_EQ(freeze_sleeper_.freeze_steps, 0);
+}
+
+TEST_F(ToolFreezeTest, APassedDeadlineIsProbedAndTheFreezeClosed) {
+    record_freeze(kFreezeSourceTimed418, kT0 - 60'000, 0);  // past by the wall clock and by the exchange's
+    provider_.host_name = "testnet.binance.vision";
+    EXPECT_EQ(run(resolve_args(kA.coid), &freeze_sleeper_), 0) << transcript();
+    EXPECT_TRUE(err_says("Recorded in the control-plane log: the exchange's time is past the end of the freeze, and the freeze is closed.")) << transcript();
+    EXPECT_EQ(recorded(), RateFreezeRestore::NoFreeze);
+}
+
+TEST_F(ToolFreezeTest, AProbeThatIsNotAnsweredEndsTheRunBeforeAnythingIsSigned) {
+    record_freeze(kFreezeSourceTimed418, kT0 - 60'000, 0);  // past by the wall clock and by the exchange's
+    provider_.host_name = "testnet.binance.vision";
+    exchange_.fail_time_from_read = 1;  // the first reading is what says the freeze is over; the probe is the second
+    EXPECT_EQ(run(resolve_args(kA.coid), &freeze_sleeper_), exit_code_of(ToolExit::Frozen)) << transcript();
+    EXPECT_TRUE(err_says("the probe of the exchange's time was not answered")) << transcript();
+    EXPECT_EQ(limited_.signed_requests, 0);
+    EXPECT_EQ(file_bytes(audit_path_), audit_before_);
+    EXPECT_EQ(file_bytes(cp_path_).size(), cp_before_.size() + kFreezeProbeAttemptFrameSize) << "the attempt is used up";
+    EXPECT_EQ(recorded(), RateFreezeRestore::NeedsExchangeTime) << "and the episode is still open";
 }
 
 TEST_F(ToolFreezeTest, AFreezeTheRunMeetsIsRecordedBeforeTheNextRequestWhicheverRequestMetIt) {

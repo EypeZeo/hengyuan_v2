@@ -230,6 +230,25 @@ elseif(SCENARIO STREQUAL "waited-out")
     phase(0 restarted waited)
     phase(73 answered 418 3600 clock recorded)
     phase(0 restarted frozen)
+elseif(SCENARIO STREQUAL "deadline-probed")
+    # The named end has passed: one probe closes the episode, and the next freeze of this log is a new one (a 429, not the 418 before it).
+    phase(73 answered 418 2 clock recorded)
+    phase(0 closed 200 1)    # Closed
+    phase(0 restarted open)
+    phase(0 closed 200 0)    # Nothing: there is no episode any more
+    expect_the_operator_tool_reads_the_log()
+    phase(73 answered 429 3600 clock recorded)
+    phase(0 restarted frozen)
+    harness(--cancel-only "failed to load .env (FileNotFound)")
+    expect_in_output("(epoch 2)")
+elseif(SCENARIO STREQUAL "deadline-probe-refused")
+    # The probe itself is answered 418: nothing is closed, and the pause after it is on record.
+    phase(73 answered 429 2 clock recorded)
+    phase(0 closed 418 5)    # RateLimited
+    phase(0 closed 200 2)    # NotDue
+    run(0 "" "${CMAKE_COMMAND}" -E sleep 3)
+    phase(0 closed 200 1)    # Closed by the second attempt
+    phase(0 restarted open)
 elseif(SCENARIO STREQUAL "crash-before-the-record")
     # The window that is left: an answer whose record was never written is forgotten. Also the control for the other scenarios: a request that is not held
     # back does arrive at the local exchange.
