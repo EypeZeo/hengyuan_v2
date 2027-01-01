@@ -77,6 +77,8 @@ CANDIDATES: tuple[Candidate, ...] = (
 @dataclass(frozen=True, slots=True)
 class Replay:
     daily_nav: tuple[DailyNav, ...]
+    # Unit NAV at every bar close, for drawdowns inside a date range.
+    close_nav: tuple[DailyNav, ...]
     fills: tuple[Fill, ...]
     mean_base_exposure: Decimal
     max_drawdown: Decimal
@@ -144,6 +146,7 @@ def _replay(
     owner = AllInCnyAccount()
     fills: list[Fill] = []
     daily_nav: list[DailyNav] = []
+    close_nav: list[DailyNav] = []
     max_drawdown = trade_fees = conversion_fees = exposure_sum = terminal_value = _ZERO
     allocated_quote = previous_target = _ZERO
     buy_due = exit_pending = False
@@ -223,8 +226,10 @@ def _replay(
         max_drawdown = max(max_drawdown, performance.drawdown() or _ZERO)
         next_open = bar.open_time_utc + _INTERVAL
         nav = performance.nav()
-        if next_open.time() == time.min and nav is not None:
-            daily_nav.append(DailyNav(next_open, nav))
+        if nav is not None:
+            close_nav.append(DailyNav(next_open, nav))
+            if next_open.time() == time.min:
+                daily_nav.append(DailyNav(next_open, nav))
 
     owner.mark_total_value_cny(terminal_value)
     summary = owner.summary()
@@ -233,6 +238,7 @@ def _replay(
         raise ValueError("the CNY account has no terminal valuation")
     return Replay(
         daily_nav=tuple(daily_nav),
+        close_nav=tuple(close_nav),
         fills=tuple(fills),
         mean_base_exposure=exposure_sum / len(bars),
         max_drawdown=max_drawdown,

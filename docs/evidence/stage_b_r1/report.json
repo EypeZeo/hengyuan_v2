@@ -1,0 +1,1260 @@
+{
+  "family_id": "STAGE-B-R1",
+  "n_trials": 56,
+  "results": {
+    "C1": {
+      "BTCUSDT": {
+        "gates": {
+          "G1": true,
+          "G2": false,
+          "G3": true,
+          "G4": false,
+          "G5": true,
+          "G6": false,
+          "G7": true,
+          "G8": true,
+          "G9": true
+        },
+        "control_allocation": 0.06,
+        "base": {
+          "terminal_cny": 2271.6482458557466,
+          "all_in_pnl_cny": 1271.6482458557468,
+          "max_drawdown": 0.3082062773967188,
+          "mean_exposure": 0.22665063325676293,
+          "fills": 607,
+          "rejected_orders": 0,
+          "trade_fees_cny": 513.7635687710665
+        },
+        "control": {
+          "terminal_cny": 1623.2424964614015,
+          "all_in_pnl_cny": 623.2424964614015,
+          "max_drawdown": 0.3424606807562143,
+          "mean_exposure": 0.21472939083134643,
+          "fills": 1,
+          "rejected_orders": 0,
+          "trade_fees_cny": 0.05965476874119556
+        },
+        "stress": {
+          "terminal_cny": 1237.4806666551153,
+          "all_in_pnl_cny": 237.4806666551154,
+          "max_drawdown": 0.4567127916770075,
+          "mean_exposure": 0.2264948461396097,
+          "fills": 607,
+          "rejected_orders": 0,
+          "trade_fees_cny": 746.5173477970044
+        },
+        "daily_observations": 2327,
+        "mean_daily_difference": 0.0001760114598000309,
+        "lower_bound": -0.0003002499900766254,
+        "stress_mean_daily_difference": -8.351302487444988e-05,
+        "stress_lower_bound": -0.0005768228127949691,
+        "other_block_lower_bounds": {
+          "10": -0.0003185285347274296,
+          "40": -0.0002968980863994876
+        },
+        "psr": 0.7874951236453074,
+        "dsr": 0.06404878075170184,
+        "n_trials": 56,
+        "neighbours": [
+          {
+            "parameter": "trend_bars",
+            "value": 63,
+            "control_allocation": 0.08,
+            "mean_daily_difference": 0.00037267122933804414,
+            "fills": 730
+          },
+          {
+            "parameter": "trend_bars",
+            "value": 105,
+            "control_allocation": 0.06,
+            "mean_daily_difference": 0.0002776802132664808,
+            "fills": 610
+          },
+          {
+            "parameter": "max_hold_bars",
+            "value": 95,
+            "control_allocation": 0.06,
+            "mean_daily_difference": 0.00011066540463218062,
+            "fills": 607
+          },
+          {
+            "parameter": "max_hold_bars",
+            "value": 158,
+            "control_allocation": 0.07,
+            "mean_daily_difference": 0.0003896321231765649,
+            "fills": 607
+          }
+        ],
+        "neighbours_positive": 4,
+        "permutation_95th": 0.00027171215374992297,
+        "permutation_share_below": 0.87,
+        "segments": [
+          {
+            "start": "2018-01-01",
+            "end": "2019-01-01",
+            "candidate": 0.23977369471102603,
+            "control": 0.15750633151863513
+          },
+          {
+            "start": "2020-03-01",
+            "end": "2020-05-01",
+            "candidate": 0.06501912998970595,
+            "control": 0.05851341769735973
+          },
+          {
+            "start": "2021-05-01",
+            "end": "2021-08-01",
+            "candidate": 0.13185038030237367,
+            "control": 0.23172996410072685
+          },
+          {
+            "start": "2022-01-01",
+            "end": "2023-01-01",
+            "candidate": 0.2148297511093189,
+            "control": 0.2217112333749524
+          }
+        ],
+        "deposits": [
+          {
+            "monthly_cny": 0,
+            "candidate_all_in_pnl_cny": 1271.6482458557468,
+            "control_all_in_pnl_cny": 623.2424964614015,
+            "difference_cny": 648.4057493943453
+          },
+          {
+            "monthly_cny": 200,
+            "candidate_all_in_pnl_cny": 7829.417202276057,
+            "control_all_in_pnl_cny": 3758.163790709561,
+            "difference_cny": 4071.2534115664957
+          },
+          {
+            "monthly_cny": 500,
+            "candidate_all_in_pnl_cny": 17662.897689713584,
+            "control_all_in_pnl_cny": 9172.98540038253,
+            "difference_cny": 8489.912289331052
+          }
+        ]
+      },
+      "ETHUSDT": {
+        "gates": {
+          "G1": true,
+          "G2": false,
+          "G3": true,
+          "G4": false,
+          "G5": true,
+          "G6": true,
+          "G7": false,
+          "G8": true,
+          "G9": true
+        },
+        "control_allocation": 0.09,
+        "base": {
+          "terminal_cny": 3716.2210987986386,
+          "all_in_pnl_cny": 2716.2210987986386,
+          "max_drawdown": 0.4238723378398498,
+          "mean_exposure": 0.23971526169188162,
+          "fills": 641,
+          "rejected_orders": 0,
+          "trade_fees_cny": 748.889383582962
+        },
+        "control": {
+          "terminal_cny": 1684.782297901721,
+          "all_in_pnl_cny": 684.7822979017211,
+          "max_drawdown": 0.47379140040338535,
+          "mean_exposure": 0.23933429730223496,
+          "fills": 1,
+          "rejected_orders": 0,
+          "trade_fees_cny": 0.08975633647865072
+        },
+        "stress": {
+          "terminal_cny": 1955.957125519479,
+          "all_in_pnl_cny": 955.9571255194791,
+          "max_drawdown": 0.47472542060850226,
+          "mean_exposure": 0.23953293140506066,
+          "fills": 641,
+          "rejected_orders": 0,
+          "trade_fees_cny": 1003.6617380523192
+        },
+        "daily_observations": 2327,
+        "mean_daily_difference": 0.00039606523708260845,
+        "lower_bound": -0.00038042351168663324,
+        "stress_mean_daily_difference": 0.00012270735610384268,
+        "stress_lower_bound": -0.0006644570858434259,
+        "other_block_lower_bounds": {
+          "10": -0.00034064062546180563,
+          "40": -0.0003379727632615439
+        },
+        "psr": 0.8934094517969712,
+        "dsr": 0.14129008410164035,
+        "n_trials": 56,
+        "neighbours": [
+          {
+            "parameter": "trend_bars",
+            "value": 63,
+            "control_allocation": 0.11,
+            "mean_daily_difference": 0.0005917929330871828,
+            "fills": 723
+          },
+          {
+            "parameter": "trend_bars",
+            "value": 105,
+            "control_allocation": 0.07,
+            "mean_daily_difference": 0.0004343841756963273,
+            "fills": 547
+          },
+          {
+            "parameter": "max_hold_bars",
+            "value": 95,
+            "control_allocation": 0.08,
+            "mean_daily_difference": 0.0004506543881320385,
+            "fills": 641
+          },
+          {
+            "parameter": "max_hold_bars",
+            "value": 158,
+            "control_allocation": 0.1,
+            "mean_daily_difference": 0.00036364421283539665,
+            "fills": 641
+          }
+        ],
+        "neighbours_positive": 4,
+        "permutation_95th": 0.0003421567035743458,
+        "permutation_share_below": 0.965,
+        "segments": [
+          {
+            "start": "2018-01-01",
+            "end": "2019-01-01",
+            "candidate": 0.4238515485126809,
+            "control": 0.25311867600910376
+          },
+          {
+            "start": "2020-03-01",
+            "end": "2020-05-01",
+            "candidate": 0.07193577884640788,
+            "control": 0.04231430272961959
+          },
+          {
+            "start": "2021-05-01",
+            "end": "2021-08-01",
+            "candidate": 0.1809415147939437,
+            "control": 0.3470885530821578
+          },
+          {
+            "start": "2022-01-01",
+            "end": "2023-01-01",
+            "candidate": 0.18368309319518444,
+            "control": 0.3943740353652205
+          }
+        ],
+        "deposits": [
+          {
+            "monthly_cny": 0,
+            "candidate_all_in_pnl_cny": 2716.2210987986386,
+            "control_all_in_pnl_cny": 684.7822979017211,
+            "difference_cny": 2031.4388008969177
+          },
+          {
+            "monthly_cny": 200,
+            "candidate_all_in_pnl_cny": 21212.914274881772,
+            "control_all_in_pnl_cny": 8253.747986114606,
+            "difference_cny": 12959.166288767166
+          },
+          {
+            "monthly_cny": 500,
+            "candidate_all_in_pnl_cny": 48957.104214541,
+            "control_all_in_pnl_cny": 19186.477086446434,
+            "difference_cny": 29770.627128094566
+          }
+        ]
+      }
+    },
+    "C2": {
+      "BTCUSDT": {
+        "gates": {
+          "G1": true,
+          "G2": false,
+          "G3": false,
+          "G4": false,
+          "G5": true,
+          "G6": false,
+          "G7": false,
+          "G8": true,
+          "G9": true
+        },
+        "control_allocation": 0.04,
+        "base": {
+          "terminal_cny": 1857.8035946244668,
+          "all_in_pnl_cny": 857.8035946244667,
+          "max_drawdown": 0.37343198262454724,
+          "mean_exposure": 0.16151537114393202,
+          "fills": 384,
+          "rejected_orders": 0,
+          "trade_fees_cny": 212.39000647328953
+        },
+        "control": {
+          "terminal_cny": 1434.3484197512896,
+          "all_in_pnl_cny": 434.3484197512895,
+          "max_drawdown": 0.2609105820211576,
+          "mean_exposure": 0.1558688445596535,
+          "fills": 1,
+          "rejected_orders": 0,
+          "trade_fees_cny": 0.03967470265562767
+        },
+        "stress": {
+          "terminal_cny": 1266.681063546132,
+          "all_in_pnl_cny": 266.68106354613207,
+          "max_drawdown": 0.43165532313419325,
+          "mean_exposure": 0.16139743206818574,
+          "fills": 384,
+          "rejected_orders": 0,
+          "trade_fees_cny": 344.5342324847871
+        },
+        "daily_observations": 2327,
+        "mean_daily_difference": 0.00013821126519165876,
+        "lower_bound": -0.00032277457260064654,
+        "stress_mean_daily_difference": -2.579306413175302e-05,
+        "stress_lower_bound": -0.0005027982470998322,
+        "other_block_lower_bounds": {
+          "10": -0.00032116316096121925,
+          "40": -0.0002971664700697126
+        },
+        "psr": 0.7650941019356226,
+        "dsr": 0.05517502853027584,
+        "n_trials": 56,
+        "neighbours": [
+          {
+            "parameter": "trend_bars",
+            "value": 126,
+            "control_allocation": 0.05,
+            "mean_daily_difference": 0.0003610725725175443,
+            "fills": 466
+          },
+          {
+            "parameter": "trend_bars",
+            "value": 210,
+            "control_allocation": 0.04,
+            "mean_daily_difference": 8.927568429857516e-05,
+            "fills": 338
+          },
+          {
+            "parameter": "max_hold_bars",
+            "value": 95,
+            "control_allocation": 0.04,
+            "mean_daily_difference": 0.0001479418248653905,
+            "fills": 384
+          },
+          {
+            "parameter": "max_hold_bars",
+            "value": 158,
+            "control_allocation": 0.05,
+            "mean_daily_difference": 0.00017202638420900577,
+            "fills": 384
+          }
+        ],
+        "neighbours_positive": 4,
+        "permutation_95th": 0.0003143849849812948,
+        "permutation_share_below": 0.787,
+        "segments": [
+          {
+            "start": "2018-01-01",
+            "end": "2019-01-01",
+            "candidate": 0.30616382785014623,
+            "control": 0.11982894004179806
+          },
+          {
+            "start": "2020-03-01",
+            "end": "2020-05-01",
+            "candidate": 0.04764668970670844,
+            "control": 0.04122188348892498
+          },
+          {
+            "start": "2021-05-01",
+            "end": "2021-08-01",
+            "candidate": 0.05132433946179465,
+            "control": 0.17941893838763603
+          },
+          {
+            "start": "2022-01-01",
+            "end": "2023-01-01",
+            "candidate": 0.14238062133552154,
+            "control": 0.156820680814309
+          }
+        ],
+        "deposits": [
+          {
+            "monthly_cny": 0,
+            "candidate_all_in_pnl_cny": 857.8035946244667,
+            "control_all_in_pnl_cny": 434.3484197512895,
+            "difference_cny": 423.45517487317716
+          },
+          {
+            "monthly_cny": 200,
+            "candidate_all_in_pnl_cny": 11865.242298761023,
+            "control_all_in_pnl_cny": 2685.2900868460233,
+            "difference_cny": 9179.952211914999
+          },
+          {
+            "monthly_cny": 500,
+            "candidate_all_in_pnl_cny": 28373.478932698265,
+            "control_all_in_pnl_cny": 6761.7726023622545,
+            "difference_cny": 21611.70633033601
+          }
+        ]
+      },
+      "ETHUSDT": {
+        "gates": {
+          "G1": true,
+          "G2": false,
+          "G3": true,
+          "G4": false,
+          "G5": true,
+          "G6": true,
+          "G7": true,
+          "G8": true,
+          "G9": true
+        },
+        "control_allocation": 0.06,
+        "base": {
+          "terminal_cny": 4969.21223754874,
+          "all_in_pnl_cny": 3969.2122375487397,
+          "max_drawdown": 0.2540170501315744,
+          "mean_exposure": 0.17286451221098198,
+          "fills": 390,
+          "rejected_orders": 0,
+          "trade_fees_cny": 595.9621880450766
+        },
+        "control": {
+          "terminal_cny": 1475.3373357234825,
+          "all_in_pnl_cny": 475.3373357234825,
+          "max_drawdown": 0.38195853370238864,
+          "mean_exposure": 0.17739889722966273,
+          "fills": 1,
+          "rejected_orders": 0,
+          "trade_fees_cny": 0.05970309123074295
+        },
+        "stress": {
+          "terminal_cny": 3356.69830296566,
+          "all_in_pnl_cny": 2356.69830296566,
+          "max_drawdown": 0.3119893292659676,
+          "mean_exposure": 0.17270528876386906,
+          "fills": 390,
+          "rejected_orders": 0,
+          "trade_fees_cny": 931.421679375922
+        },
+        "daily_observations": 2327,
+        "mean_daily_difference": 0.0005692661298319033,
+        "lower_bound": -8.839513055211785e-05,
+        "stress_mean_daily_difference": 0.0004015699815907448,
+        "stress_lower_bound": -0.0002692954479143022,
+        "other_block_lower_bounds": {
+          "10": -0.00011294965194761416,
+          "40": -8.733933455753627e-05
+        },
+        "psr": 0.9782809839107536,
+        "dsr": 0.38211392303922626,
+        "n_trials": 56,
+        "neighbours": [
+          {
+            "parameter": "trend_bars",
+            "value": 126,
+            "control_allocation": 0.07,
+            "mean_daily_difference": 0.00037640499165648614,
+            "fills": 536
+          },
+          {
+            "parameter": "trend_bars",
+            "value": 210,
+            "control_allocation": 0.05,
+            "mean_daily_difference": 0.0003379333041644313,
+            "fills": 350
+          },
+          {
+            "parameter": "max_hold_bars",
+            "value": 95,
+            "control_allocation": 0.05,
+            "mean_daily_difference": 0.000423226512948403,
+            "fills": 390
+          },
+          {
+            "parameter": "max_hold_bars",
+            "value": 158,
+            "control_allocation": 0.07,
+            "mean_daily_difference": 0.0005933597231250552,
+            "fills": 390
+          }
+        ],
+        "neighbours_positive": 4,
+        "permutation_95th": 0.00043701427289176496,
+        "permutation_share_below": 0.987,
+        "segments": [
+          {
+            "start": "2018-01-01",
+            "end": "2019-01-01",
+            "candidate": 0.1968895514140669,
+            "control": 0.19307731515741702
+          },
+          {
+            "start": "2020-03-01",
+            "end": "2020-05-01",
+            "candidate": 0.0662076752343038,
+            "control": 0.029527113017000905
+          },
+          {
+            "start": "2021-05-01",
+            "end": "2021-08-01",
+            "candidate": 0.1850623852334108,
+            "control": 0.28182500228945595
+          },
+          {
+            "start": "2022-01-01",
+            "end": "2023-01-01",
+            "candidate": 0.23407679024066252,
+            "control": 0.306333787006866
+          }
+        ],
+        "deposits": [
+          {
+            "monthly_cny": 0,
+            "candidate_all_in_pnl_cny": 3969.2122375487397,
+            "control_all_in_pnl_cny": 475.3373357234825,
+            "difference_cny": 3493.8749018252574
+          },
+          {
+            "monthly_cny": 200,
+            "candidate_all_in_pnl_cny": 26840.899156357726,
+            "control_all_in_pnl_cny": 5422.058680997683,
+            "difference_cny": 21418.840475360044
+          },
+          {
+            "monthly_cny": 500,
+            "candidate_all_in_pnl_cny": 61146.15083433295,
+            "control_all_in_pnl_cny": 13692.698306234912,
+            "difference_cny": 47453.45252809804
+          }
+        ]
+      }
+    },
+    "C3": {
+      "BTCUSDT": {
+        "gates": {
+          "G1": true,
+          "G2": false,
+          "G3": true,
+          "G4": false,
+          "G5": true,
+          "G6": false,
+          "G7": true,
+          "G8": true,
+          "G9": true
+        },
+        "control_allocation": 0.04,
+        "base": {
+          "terminal_cny": 1767.5739925295388,
+          "all_in_pnl_cny": 767.5739925295388,
+          "max_drawdown": 0.2507533171778991,
+          "mean_exposure": 0.0993614218746362,
+          "fills": 160,
+          "rejected_orders": 0,
+          "trade_fees_cny": 63.72077032764468
+        },
+        "control": {
+          "terminal_cny": 1434.3484197512896,
+          "all_in_pnl_cny": 434.3484197512895,
+          "max_drawdown": 0.2609105820211576,
+          "mean_exposure": 0.1558688445596535,
+          "fills": 1,
+          "rejected_orders": 0,
+          "trade_fees_cny": 0.03967470265562767
+        },
+        "stress": {
+          "terminal_cny": 1586.6637620460835,
+          "all_in_pnl_cny": 586.6637620460835,
+          "max_drawdown": 0.2651190316607726,
+          "mean_exposure": 0.09940365324739742,
+          "fills": 160,
+          "rejected_orders": 0,
+          "trade_fees_cny": 120.02827763888087
+        },
+        "daily_observations": 2327,
+        "mean_daily_difference": 8.662697700220094e-05,
+        "lower_bound": -0.0002744394983195833,
+        "stress_mean_daily_difference": 4.0468794806597456e-05,
+        "stress_lower_bound": -0.0003226306836001453,
+        "other_block_lower_bounds": {
+          "10": -0.00025805507573588597,
+          "40": -0.00026953297461033797
+        },
+        "psr": 0.721292845211331,
+        "dsr": 0.04157267384046659,
+        "n_trials": 56,
+        "neighbours": [
+          {
+            "parameter": "trend_bars",
+            "value": 126,
+            "control_allocation": 0.04,
+            "mean_daily_difference": 0.00010272843630883853,
+            "fills": 204
+          },
+          {
+            "parameter": "trend_bars",
+            "value": 210,
+            "control_allocation": 0.04,
+            "mean_daily_difference": -7.382924068223327e-05,
+            "fills": 137
+          },
+          {
+            "parameter": "max_hold_bars",
+            "value": 95,
+            "control_allocation": 0.04,
+            "mean_daily_difference": 6.329058384292004e-05,
+            "fills": 159
+          },
+          {
+            "parameter": "max_hold_bars",
+            "value": 158,
+            "control_allocation": 0.04,
+            "mean_daily_difference": 0.00014066610932686292,
+            "fills": 161
+          },
+          {
+            "parameter": "buffer",
+            "value": 0.01,
+            "control_allocation": 0.04,
+            "mean_daily_difference": 7.405832115161001e-05,
+            "fills": 228
+          },
+          {
+            "parameter": "buffer",
+            "value": 0.03,
+            "control_allocation": 0.04,
+            "mean_daily_difference": 0.00010786258251454579,
+            "fills": 133
+          },
+          {
+            "parameter": "vol_target",
+            "value": 0.2,
+            "control_allocation": 0.04,
+            "mean_daily_difference": 6.602167673416423e-05,
+            "fills": 158
+          },
+          {
+            "parameter": "vol_target",
+            "value": 0.3,
+            "control_allocation": 0.04,
+            "mean_daily_difference": 0.0001193204039879045,
+            "fills": 158
+          }
+        ],
+        "neighbours_positive": 7,
+        "permutation_95th": 0.00021818360075922573,
+        "permutation_share_below": 0.77,
+        "segments": [
+          {
+            "start": "2018-01-01",
+            "end": "2019-01-01",
+            "candidate": 0.20994619700574035,
+            "control": 0.11982894004179806
+          },
+          {
+            "start": "2020-03-01",
+            "end": "2020-05-01",
+            "candidate": 0.022539393038766193,
+            "control": 0.04122188348892498
+          },
+          {
+            "start": "2021-05-01",
+            "end": "2021-08-01",
+            "candidate": 0.031024506676894468,
+            "control": 0.17941893838763603
+          },
+          {
+            "start": "2022-01-01",
+            "end": "2023-01-01",
+            "candidate": 0.1394938850196521,
+            "control": 0.156820680814309
+          }
+        ],
+        "deposits": [
+          {
+            "monthly_cny": 0,
+            "candidate_all_in_pnl_cny": 767.5739925295388,
+            "control_all_in_pnl_cny": 434.3484197512895,
+            "difference_cny": 333.22557277824933
+          },
+          {
+            "monthly_cny": 200,
+            "candidate_all_in_pnl_cny": 8560.154583638328,
+            "control_all_in_pnl_cny": 2685.2900868460233,
+            "difference_cny": 5874.8644967923055
+          },
+          {
+            "monthly_cny": 500,
+            "candidate_all_in_pnl_cny": 20225.120147658054,
+            "control_all_in_pnl_cny": 6761.7726023622545,
+            "difference_cny": 13463.347545295797
+          }
+        ]
+      },
+      "ETHUSDT": {
+        "gates": {
+          "G1": true,
+          "G2": false,
+          "G3": true,
+          "G4": false,
+          "G5": true,
+          "G6": false,
+          "G7": true,
+          "G8": true,
+          "G9": true
+        },
+        "control_allocation": 0.04,
+        "base": {
+          "terminal_cny": 2373.516783828108,
+          "all_in_pnl_cny": 1373.5167838281081,
+          "max_drawdown": 0.20274042205825288,
+          "mean_exposure": 0.09733256867338713,
+          "fills": 211,
+          "rejected_orders": 0,
+          "trade_fees_cny": 102.09143863363056
+        },
+        "control": {
+          "terminal_cny": 1336.1759179003577,
+          "all_in_pnl_cny": 336.1759179003576,
+          "max_drawdown": 0.292135782324737,
+          "mean_exposure": 0.12840503610400933,
+          "fills": 1,
+          "rejected_orders": 0,
+          "trade_fees_cny": 0.03973482760964987
+        },
+        "stress": {
+          "terminal_cny": 2096.5632092382284,
+          "all_in_pnl_cny": 1096.5632092382286,
+          "max_drawdown": 0.21331626861439487,
+          "mean_exposure": 0.09727233487252189,
+          "fills": 211,
+          "rejected_orders": 0,
+          "trade_fees_cny": 189.79843855324046
+        },
+        "daily_observations": 2327,
+        "mean_daily_difference": 0.00024472102842634303,
+        "lower_bound": -0.00015765047133641988,
+        "stress_mean_daily_difference": 0.0001915613289956922,
+        "stress_lower_bound": -0.00020970684470627432,
+        "other_block_lower_bounds": {
+          "10": -0.00016014925836685878,
+          "40": -0.0001478683883624551
+        },
+        "psr": 0.9181752410836429,
+        "dsr": 0.17709171876290025,
+        "n_trials": 56,
+        "neighbours": [
+          {
+            "parameter": "trend_bars",
+            "value": 126,
+            "control_allocation": 0.04,
+            "mean_daily_difference": 0.0002694349643893754,
+            "fills": 256
+          },
+          {
+            "parameter": "trend_bars",
+            "value": 210,
+            "control_allocation": 0.04,
+            "mean_daily_difference": 0.0002782165295837094,
+            "fills": 163
+          },
+          {
+            "parameter": "max_hold_bars",
+            "value": 95,
+            "control_allocation": 0.04,
+            "mean_daily_difference": 0.0001501086946512929,
+            "fills": 208
+          },
+          {
+            "parameter": "max_hold_bars",
+            "value": 158,
+            "control_allocation": 0.04,
+            "mean_daily_difference": 0.0002615898222650982,
+            "fills": 214
+          },
+          {
+            "parameter": "buffer",
+            "value": 0.01,
+            "control_allocation": 0.04,
+            "mean_daily_difference": 0.00030405862222087135,
+            "fills": 270
+          },
+          {
+            "parameter": "buffer",
+            "value": 0.03,
+            "control_allocation": 0.04,
+            "mean_daily_difference": 0.00021832457004795534,
+            "fills": 168
+          },
+          {
+            "parameter": "vol_target",
+            "value": 0.2,
+            "control_allocation": 0.04,
+            "mean_daily_difference": 0.00017338401623181985,
+            "fills": 208
+          },
+          {
+            "parameter": "vol_target",
+            "value": 0.3,
+            "control_allocation": 0.04,
+            "mean_daily_difference": 0.0003061531737088496,
+            "fills": 211
+          }
+        ],
+        "neighbours_positive": 8,
+        "permutation_95th": 0.00030359389444437827,
+        "permutation_share_below": 0.899,
+        "segments": [
+          {
+            "start": "2018-01-01",
+            "end": "2019-01-01",
+            "candidate": 0.08396518322842128,
+            "control": 0.1470782962353377
+          },
+          {
+            "start": "2020-03-01",
+            "end": "2020-05-01",
+            "candidate": 0.02327239796672399,
+            "control": 0.02112998512175286
+          },
+          {
+            "start": "2021-05-01",
+            "end": "2021-08-01",
+            "candidate": 0.04582618766767347,
+            "control": 0.21950131365619505
+          },
+          {
+            "start": "2022-01-01",
+            "end": "2023-01-01",
+            "candidate": 0.19635248036600914,
+            "control": 0.2247940827728718
+          }
+        ],
+        "deposits": [
+          {
+            "monthly_cny": 0,
+            "candidate_all_in_pnl_cny": 1373.5167838281081,
+            "control_all_in_pnl_cny": 336.1759179003576,
+            "difference_cny": 1037.3408659277504
+          },
+          {
+            "monthly_cny": 200,
+            "candidate_all_in_pnl_cny": 11370.031321711891,
+            "control_all_in_pnl_cny": 3951.5793462599663,
+            "difference_cny": 7418.451975451925
+          },
+          {
+            "monthly_cny": 500,
+            "candidate_all_in_pnl_cny": 26313.53795836487,
+            "control_all_in_pnl_cny": 9775.56196120684,
+            "difference_cny": 16537.975997158028
+          }
+        ]
+      }
+    },
+    "C4": {
+      "BTCUSDT": {
+        "gates": {
+          "G1": true,
+          "G2": false,
+          "G3": false,
+          "G4": false,
+          "G5": false,
+          "G6": false,
+          "G7": true,
+          "G8": true,
+          "G9": true
+        },
+        "control_allocation": 0.0,
+        "base": {
+          "terminal_cny": 1142.6428525403278,
+          "all_in_pnl_cny": 142.64285254032782,
+          "max_drawdown": 0.21168544819737437,
+          "mean_exposure": 0.027306009595108295,
+          "fills": 242,
+          "rejected_orders": 0,
+          "trade_fees_cny": 119.63835265251616
+        },
+        "control": {
+          "terminal_cny": 1059.25875314121,
+          "all_in_pnl_cny": 59.25875314121003,
+          "max_drawdown": 0.12068849526150864,
+          "mean_exposure": 0.0,
+          "fills": 0,
+          "rejected_orders": 0,
+          "trade_fees_cny": 0.0
+        },
+        "stress": {
+          "terminal_cny": 898.278973699925,
+          "all_in_pnl_cny": -101.721026300075,
+          "max_drawdown": 0.2838613951243933,
+          "mean_exposure": 0.027334989498157967,
+          "fills": 242,
+          "rejected_orders": 0,
+          "trade_fees_cny": 211.2764782861934
+        },
+        "daily_observations": 2327,
+        "mean_daily_difference": 4.255852810661758e-05,
+        "lower_bound": -0.00020747607556967698,
+        "stress_mean_daily_difference": -6.079196295887338e-05,
+        "stress_lower_bound": -0.00030130103453368024,
+        "other_block_lower_bounds": {
+          "10": -0.00019402599738347167,
+          "40": -0.00021563540252552142
+        },
+        "psr": 0.676970992543889,
+        "dsr": 0.031431325826318635,
+        "n_trials": 56,
+        "neighbours": [
+          {
+            "parameter": "trend_bars",
+            "value": 63,
+            "control_allocation": 0.0,
+            "mean_daily_difference": 1.7153478452106893e-05,
+            "fills": 214
+          },
+          {
+            "parameter": "trend_bars",
+            "value": 105,
+            "control_allocation": 0.0,
+            "mean_daily_difference": 1.9277760095188293e-05,
+            "fills": 236
+          },
+          {
+            "parameter": "zscore_bars",
+            "value": 32,
+            "control_allocation": 0.0,
+            "mean_daily_difference": -6.550925605723862e-05,
+            "fills": 302
+          },
+          {
+            "parameter": "zscore_bars",
+            "value": 53,
+            "control_allocation": 0.0,
+            "mean_daily_difference": -2.7513934686154645e-05,
+            "fills": 192
+          },
+          {
+            "parameter": "max_hold_bars",
+            "value": 14,
+            "control_allocation": 0.0,
+            "mean_daily_difference": 5.798128169283463e-05,
+            "fills": 246
+          },
+          {
+            "parameter": "max_hold_bars",
+            "value": 23,
+            "control_allocation": 0.0,
+            "mean_daily_difference": 5.857418591511514e-05,
+            "fills": 238
+          },
+          {
+            "parameter": "entry_z",
+            "value": -1.25,
+            "control_allocation": 0.0,
+            "mean_daily_difference": -7.577152699156316e-05,
+            "fills": 292
+          },
+          {
+            "parameter": "entry_z",
+            "value": -1.75,
+            "control_allocation": 0.0,
+            "mean_daily_difference": 1.959592437674735e-05,
+            "fills": 196
+          }
+        ],
+        "neighbours_positive": 5,
+        "permutation_95th": 0.0001104558427836692,
+        "permutation_share_below": 0.807,
+        "segments": [
+          {
+            "start": "2018-01-01",
+            "end": "2019-01-01",
+            "candidate": 0.12585308976531875,
+            "control": 0.038483106825714715
+          },
+          {
+            "start": "2020-03-01",
+            "end": "2020-05-01",
+            "candidate": 0.02208108881515425,
+            "control": 0.008772870493240575
+          },
+          {
+            "start": "2021-05-01",
+            "end": "2021-08-01",
+            "candidate": 0.08437938458393575,
+            "control": 0.02016906341334097
+          },
+          {
+            "start": "2022-01-01",
+            "end": "2023-01-01",
+            "candidate": 0.09231126259197825,
+            "control": 0.05765275668352363
+          }
+        ],
+        "deposits": [
+          {
+            "monthly_cny": 0,
+            "candidate_all_in_pnl_cny": 142.64285254032782,
+            "control_all_in_pnl_cny": 59.25875314121003,
+            "difference_cny": 83.38409939911779
+          },
+          {
+            "monthly_cny": 200,
+            "candidate_all_in_pnl_cny": 2699.6919496563487,
+            "control_all_in_pnl_cny": 811.5405352670086,
+            "difference_cny": 1888.15141438934
+          },
+          {
+            "monthly_cny": 500,
+            "candidate_all_in_pnl_cny": 6535.69621896714,
+            "control_all_in_pnl_cny": 1939.9632084557065,
+            "difference_cny": 4595.733010511434
+          }
+        ]
+      },
+      "ETHUSDT": {
+        "gates": {
+          "G1": true,
+          "G2": false,
+          "G3": false,
+          "G4": false,
+          "G5": false,
+          "G6": false,
+          "G7": false,
+          "G8": true,
+          "G9": false
+        },
+        "control_allocation": 0.0,
+        "base": {
+          "terminal_cny": 901.6082529361813,
+          "all_in_pnl_cny": -98.39174706381873,
+          "max_drawdown": 0.34499889326802546,
+          "mean_exposure": 0.02911230248121917,
+          "fills": 248,
+          "rejected_orders": 0,
+          "trade_fees_cny": 107.11816507322541
+        },
+        "control": {
+          "terminal_cny": 1059.25875314121,
+          "all_in_pnl_cny": 59.25875314121003,
+          "max_drawdown": 0.12068849526150864,
+          "mean_exposure": 0.0,
+          "fills": 0,
+          "rejected_orders": 0,
+          "trade_fees_cny": 0.0
+        },
+        "stress": {
+          "terminal_cny": 704.4579848168316,
+          "all_in_pnl_cny": -295.5420151831684,
+          "max_drawdown": 0.39060270136605224,
+          "mean_exposure": 0.02912740931230792,
+          "fills": 248,
+          "rejected_orders": 0,
+          "trade_fees_cny": 189.54169628555556
+        },
+        "daily_observations": 2327,
+        "mean_daily_difference": -4.787588209712022e-05,
+        "lower_bound": -0.00036233923576694773,
+        "stress_mean_daily_difference": -0.0001536346485149364,
+        "stress_lower_bound": -0.00046482144516865706,
+        "other_block_lower_bounds": {
+          "10": -0.0003483921538242325,
+          "40": -0.00034920699160766844
+        },
+        "psr": 0.3579769846046401,
+        "dsr": 0.003645212412950294,
+        "n_trials": 56,
+        "neighbours": [
+          {
+            "parameter": "trend_bars",
+            "value": 63,
+            "control_allocation": 0.0,
+            "mean_daily_difference": -6.639308392608449e-05,
+            "fills": 270
+          },
+          {
+            "parameter": "trend_bars",
+            "value": 105,
+            "control_allocation": 0.0,
+            "mean_daily_difference": -5.0349150695558186e-05,
+            "fills": 236
+          },
+          {
+            "parameter": "zscore_bars",
+            "value": 32,
+            "control_allocation": 0.0,
+            "mean_daily_difference": -0.0001100685621808267,
+            "fills": 324
+          },
+          {
+            "parameter": "zscore_bars",
+            "value": 53,
+            "control_allocation": 0.0,
+            "mean_daily_difference": -7.047901988755294e-05,
+            "fills": 206
+          },
+          {
+            "parameter": "max_hold_bars",
+            "value": 14,
+            "control_allocation": 0.0,
+            "mean_daily_difference": -0.00010375968472242846,
+            "fills": 252
+          },
+          {
+            "parameter": "max_hold_bars",
+            "value": 23,
+            "control_allocation": 0.0,
+            "mean_daily_difference": -1.4250856385493467e-05,
+            "fills": 246
+          },
+          {
+            "parameter": "entry_z",
+            "value": -1.25,
+            "control_allocation": 0.0,
+            "mean_daily_difference": -5.693475930242582e-05,
+            "fills": 318
+          },
+          {
+            "parameter": "entry_z",
+            "value": -1.75,
+            "control_allocation": 0.0,
+            "mean_daily_difference": -8.504336231309036e-05,
+            "fills": 202
+          }
+        ],
+        "neighbours_positive": 0,
+        "permutation_95th": 0.0001671971912924148,
+        "permutation_share_below": 0.422,
+        "segments": [
+          {
+            "start": "2018-01-01",
+            "end": "2019-01-01",
+            "candidate": 0.21898084931833153,
+            "control": 0.038483106825714715
+          },
+          {
+            "start": "2020-03-01",
+            "end": "2020-05-01",
+            "candidate": 0.024321612490223788,
+            "control": 0.008772870493240575
+          },
+          {
+            "start": "2021-05-01",
+            "end": "2021-08-01",
+            "candidate": 0.09025497076871884,
+            "control": 0.02016906341334097
+          },
+          {
+            "start": "2022-01-01",
+            "end": "2023-01-01",
+            "candidate": 0.1132415310809202,
+            "control": 0.05765275668352363
+          }
+        ],
+        "deposits": [
+          {
+            "monthly_cny": 0,
+            "candidate_all_in_pnl_cny": -98.39174706381873,
+            "control_all_in_pnl_cny": 59.25875314121003,
+            "difference_cny": -157.65050020502875
+          },
+          {
+            "monthly_cny": 200,
+            "candidate_all_in_pnl_cny": 555.2741438977197,
+            "control_all_in_pnl_cny": 811.5405352670086,
+            "difference_cny": -256.26639136928895
+          },
+          {
+            "monthly_cny": 500,
+            "candidate_all_in_pnl_cny": 1532.6959576352133,
+            "control_all_in_pnl_cny": 1939.9632084557065,
+            "difference_cny": -407.26725082049336
+          }
+        ]
+      }
+    }
+  },
+  "references": {
+    "BTCUSDT": {
+      "hold_cny_terminal": 1000.0,
+      "hold_usdt": {
+        "terminal_cny": 1059.25875314121,
+        "all_in_pnl_cny": 59.25875314121003,
+        "max_drawdown": 0.12068849526150864,
+        "mean_exposure": 0.0,
+        "fills": 0,
+        "rejected_orders": 0,
+        "trade_fees_cny": 0.0
+      },
+      "buy_and_hold_half": {
+        "terminal_cny": 5776.21369727372,
+        "all_in_pnl_cny": 4776.21369727372,
+        "max_drawdown": 0.6947553346674821,
+        "mean_exposure": 0.7534676432427769,
+        "fills": 1,
+        "rejected_orders": 0,
+        "trade_fees_cny": 0.49893079310818106
+      }
+    },
+    "ETHUSDT": {
+      "hold_cny_terminal": 1000.0,
+      "hold_usdt": {
+        "terminal_cny": 1059.25875314121,
+        "all_in_pnl_cny": 59.25875314121003,
+        "max_drawdown": 0.12068849526150864,
+        "mean_exposure": 0.0,
+        "fills": 0,
+        "rejected_orders": 0,
+        "trade_fees_cny": 0.0
+      },
+      "buy_and_hold_half": {
+        "terminal_cny": 4535.482856945128,
+        "all_in_pnl_cny": 3535.482856945129,
+        "max_drawdown": 0.7572963298943107,
+        "mean_exposure": 0.6596359813727625,
+        "fills": 1,
+        "rejected_orders": 0,
+        "trade_fees_cny": 0.4988031912622545
+      }
+    }
+  },
+  "outcome": "stop",
+  "candidate": null,
+  "near_miss": [],
+  "failed_gates": {
+    "C1": [
+      "G2",
+      "G4",
+      "G6",
+      "G7"
+    ],
+    "C2": [
+      "G2",
+      "G3",
+      "G4",
+      "G6",
+      "G7"
+    ],
+    "C3": [
+      "G2",
+      "G4",
+      "G6"
+    ],
+    "C4": [
+      "G2",
+      "G3",
+      "G4",
+      "G5",
+      "G6",
+      "G7",
+      "G9"
+    ]
+  },
+  "code_version": "d6682e3f83c3f5fb1fdf1c9b223cf6075fec782d",
+  "observed_at_utc": "2027-01-01T14:38:20.754283+00:00"
+}
