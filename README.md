@@ -54,7 +54,7 @@ without v1's task-packet/ADR process. See `CLAUDE.md` for why and for the engine
 
 ## Current development plan
 
-The roadmap is v2.12.0; current status is in [docs/STATUS.md](docs/STATUS.md). [Research and execution planning](docs/RESEARCH_EXECUTION_PLAN.md)
+The roadmap is v2.12.1; current status is in [docs/STATUS.md](docs/STATUS.md). [Research and execution planning](docs/RESEARCH_EXECUTION_PLAN.md)
 defines CNY accounting, initial spot strategies, statistical validation and phased rollout.
 Research proceeds in parallel with reliable execution. Hardware scope approval belongs to
 task 1A.9; remote write management remains deferred. Business behavior is unchanged.
