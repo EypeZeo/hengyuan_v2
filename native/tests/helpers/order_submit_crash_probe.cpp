@@ -12,7 +12,8 @@
 // reconcile side; they still talk through the rings only.
 //
 // Crash points are reached through the two dependency-injection ports, with no hook in production code. std::_Exit ends the process without
-// destructors or atexit handlers. It is not a forced kill from outside and says nothing about power loss: written data stays in the OS cache.
+// destructors or atexit handlers. The forced-kill actions (test_order_submit_forced_kill.cmake) add the other kind: a process that submits in a
+// loop and is killed from outside, at a moment nothing in it chose. Neither says anything about power loss: written data stays in the OS cache.
 #include <hengyuan/live_submit_orchestrator.hpp>
 #include <hengyuan/startup_recovery.hpp>
 #include <hengyuan/sweep_pump.hpp>
@@ -33,6 +34,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 
 using namespace hy;
 namespace fs = std::filesystem;
@@ -73,6 +75,7 @@ struct Files {
     fs::path log() const { return directory / "audit.log"; }
     fs::path posts() const { return directory / "posts.txt"; }
     fs::path queries() const { return directory / "queries.txt"; }
+    fs::path done() const { return directory / "done.txt"; }  // one line per orchestrate_submit() that returned
 };
 
 void append_line(const fs::path& path, std::string_view line) {
@@ -431,6 +434,88 @@ int submit_and_crash(const Files& files, std::string_view point, std::string_vie
     fail("orchestrate_submit returned (gate " + std::to_string(static_cast<int>(r.gate)) + ") instead of leaving the process");
 }
 
+// --- killed from outside -------------------------------------------------------------------------------------------------------
+
+std::string coid_of(std::uint32_t sequence) { return std::string(make_client_order_id(kIntentNowMs, sequence, kSymbol).view()); }
+
+// A store with nothing in it, made by a process that ends normally: the kill is about orders, not about creating the files.
+int init_store(const Files& files) {
+    REQUIRE(fs::is_empty(files.directory));
+    const auto life = std::make_unique<Life>(files);
+    life->start();
+    return 0;
+}
+
+// Orders one after another, each filled by its reply, until the parent kills the process. It never returns.
+int submit_until_killed(const Files& files) {
+    const auto life = std::make_unique<Life>(files);
+    life->start();
+    life->run(2);
+    REQUIRE(life->may_submit());
+    // The fixture's limits are sized for one order; here they must not be what stops the loop.
+    life->rate_limiter.configure(1'000'000'000, 0, 1'000'000'000, 0, 1'000'000'000, 0);
+    life->ctx.exposure_limits.single_order_notional_cap = 1'000'000'000'000;
+    life->ctx.exposure_limits.total_exposure_notional_cap = 1'000'000'000'000;
+    life->submitter.reply = parse_reply("filled");
+    for (std::uint32_t sequence = 1; sequence <= 5'000; ++sequence) {
+        life->ctx.sequence = sequence;
+        const OrchestratorResult r = orchestrate_submit(life->ctx);
+        if (r.gate != OrchestratorGate::SubmitFilled) fail("order " + std::to_string(sequence) + " stopped at gate " + std::to_string(static_cast<int>(r.gate)));
+        append_line(files.done(), coid_of(sequence));
+    }
+    for (;;) std::this_thread::sleep_for(std::chrono::seconds(1));
+}
+
+// Whatever instant the kill hit, the log must account for every order the port saw, and the next process must carry on from it without sending
+// anything again.
+int verify_after_kill(const Files& files) {
+    const auto posts = static_cast<std::uint32_t>(count_lines(files.posts()));
+    const auto done = static_cast<std::uint32_t>(count_lines(files.done()));
+    REQUIRE(done <= posts && posts <= done + 1u);
+
+    const auto life = std::make_unique<Life>(files);
+    const RecoveryScanStatus status = life->sink->recovery_status();
+    REQUIRE(!life->sink->fenced());
+    REQUIRE(status == RecoveryScanStatus::Clean || status == RecoveryScanStatus::Recovered);
+
+    // Three frames per finished order (Intent, Prepared, outcome), then what the order in progress had written: nothing, the Intent, the
+    // Prepared as well, or -- posted and answered, but not yet noted in done.txt -- all three.
+    const std::uint64_t frames = life->sink->frame_count();
+    REQUIRE(frames >= 3ull * done);
+    const std::uint64_t extra = frames - 3ull * done;
+    const bool posted = posts == done + 1u;
+    REQUIRE(extra <= 3u);
+    REQUIRE(posted ? extra >= 2u : extra <= 2u);  // write-ahead: nothing is sent before its Prepared frame is durable
+
+    const auto checkpoints = life->sink->recovered_checkpoints();
+    const bool open_order = extra == 2u;
+    REQUIRE(checkpoints.size() == (open_order ? 1u : 0u));
+    REQUIRE(life->sink->recovered_intent_orphans() == (extra == 1u ? 1u : 0u));
+    if (open_order) {
+        REQUIRE(status == RecoveryScanStatus::Recovered);
+        REQUIRE(checkpoints[0].client_order_id.view() == coid_of(done + 1u));
+        REQUIRE(checkpoints[0].resulting_state == OrderState::Ambiguous);
+    }
+
+    life->start();
+    if (open_order) {
+        REQUIRE(life->in_flight.is_in_flight(coid_of(done + 1u)));
+        REQUIRE(!life->may_submit());
+        life->exchange.answering = true;  // it answers only for an id that is in posts.txt
+        life->exchange.state = OrderState::Filled;
+        life->exchange.filled = kQty;
+        life->run(12);
+        REQUIRE(count_lines(files.queries(), coid_of(done + 1u)) > 0u);
+        REQUIRE(life->in_flight.is_in_flight(coid_of(done + 1u)) == !posted);  // an order the exchange never got stays unknown
+    } else {
+        life->run(8);
+        REQUIRE(life->may_submit());
+    }
+    REQUIRE(count_lines(files.posts()) == posts);
+    std::cout << "orders=" << posts << " extra=" << extra << " posted=" << posted << std::endl;
+    return 0;
+}
+
 // --- the user-data stream --------------------------------------------------------------------------------------------------------
 
 // One execution report about the order, as the session would put it in the ring. Quantities are ticks at the rules' qty_scale of 8.
@@ -704,6 +789,9 @@ Expected unresolved(const char* posts, const char* frames) {
 //   submit-then-stream <point> <status> <filled>    first life, exits 73
 //   crash-in-stream <posts> <frames> <point> <status> <filled>    exits 73
 //   closed <posts>
+//   init-store
+//   submit-until-killed                             never returns
+//   verify-after-kill                               prints orders=<n>
 int main(int argc, char** argv) {
     if (argc < 3) {
         std::cerr << "usage: order_submit_crash_probe <action> <fixture-dir> [arguments]\n";
@@ -754,6 +842,18 @@ int main(int argc, char** argv) {
         arguments(5);
         return crash_in_stream(files, unresolved(argv[3], argv[4]), parse_point(argv[5]), parse_state(argv[6]),
                                static_cast<std::int64_t>(parse_number(argv[7])));
+    }
+    if (action == "init-store") {
+        arguments(0);
+        return init_store(files);
+    }
+    if (action == "submit-until-killed") {
+        arguments(0);
+        return submit_until_killed(files);
+    }
+    if (action == "verify-after-kill") {
+        arguments(0);
+        return verify_after_kill(files);
     }
     if (action == "closed") {
         arguments(1);

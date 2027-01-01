@@ -956,6 +956,11 @@ if(HY_BUILD_TESTS)
     hengyuan_order_submit_crash_test(OrderStreamCrashBeforePartialFrame stream-before-partial)
     hengyuan_order_submit_crash_test(OrderStreamCrashAfterPartialFrame stream-after-partial)
     hengyuan_order_submit_crash_test(OrderStreamCrashBetweenFrames stream-between-frames)
+    add_test(NAME OrderSubmitForcedKill
+        COMMAND ${CMAKE_COMMAND}
+            "-DPROBE=$<TARGET_FILE:order_submit_crash_probe>"
+            "-DSCRATCH_ROOT=${CMAKE_CURRENT_BINARY_DIR}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_order_submit_forced_kill.cmake")
 
     add_executable(s7_process_recovery_probe tests/helpers/s7_process_recovery_probe.cpp)
     target_link_libraries(s7_process_recovery_probe PRIVATE hengyuan_core)
