@@ -2171,6 +2171,21 @@ if(HY_BUILD_TESTS)
         hengyuan_allow_third_party_tsan_fences(test_rest_rate_limit_freeze_wire)
         gtest_discover_tests(test_rest_rate_limit_freeze_wire)
 
+        # FI-006 / FI-007: an order POST that gets no usable answer (5xx, -1007, timeout, reset, cut body) over a local TLS exchange -- sent once, held as
+        # unknown, and settled only by querying its own client order id.
+        add_executable(test_submit_fault_replies_wire tests/test_submit_fault_replies_wire.cpp)
+        target_link_libraries(test_submit_fault_replies_wire PRIVATE
+            hengyuan_dataplane Boost::system OpenSSL::SSL OpenSSL::Crypto ${HY_OPENSSL_WIN32_LIBS}
+            Threads::Threads GTest::gtest_main)
+        target_include_directories(test_submit_fault_replies_wire SYSTEM PRIVATE
+            ${Boost_INCLUDE_DIRS} ${OPENSSL_INCLUDE_DIR})
+        target_include_directories(test_submit_fault_replies_wire PRIVATE tests)
+        target_compile_definitions(test_submit_fault_replies_wire PRIVATE
+            HY_TEST_FIXTURE_DIR="${HY_TEST_FIXTURE_DIR}")
+        hengyuan_set_warnings(test_submit_fault_replies_wire)
+        hengyuan_allow_third_party_tsan_fences(test_submit_fault_replies_wire)
+        gtest_discover_tests(test_submit_fault_replies_wire)
+
         # And across a restart: a process that is answered 429/418 and leaves through std::_Exit, and new processes over the same store, which must not sign
         # anything until the wait is over. A real client, a local TLS exchange, a store made by hy_r6_prepare_drill; the harness binary and
         # hy_operator_resolve run over the same store, up to the point where they would need credentials; hy_freeze_clear ends a permanent freeze of it.
