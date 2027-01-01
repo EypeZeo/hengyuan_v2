@@ -1,10 +1,13 @@
 // Subprocess helper for the order-submit process-crash recovery tests (FI-001, FI-002, FI-003, FI-031, FI-058), driven by
 // test_order_submit_crash_recovery.cmake: one process submits an order through the real orchestrate_submit() over a real DurableAuditSink and
-// leaves through std::_Exit at a chosen point; further processes open the same store and recover it.
+// leaves through std::_Exit at a chosen point; further processes open the same store and recover it. Some lives also feed a user-data stream
+// report into the order through drain_hot_inputs() and leave around the frames its durable-first publisher writes (FI-031).
 //
 // Real: orchestrate_submit(), DurableAuditSink (files, MAC chain, tip anchor, lock), its recovery scan, apply_recovery(), StartupRecovery,
-// SubmitReadiness with its ReconnectBarrier, the sweep transport (SweepPump/SweepJob), poll_once() and the durable-first reconcile publisher.
-// Scripted: the submit port and the query port (local functions; each call is one line appended to a file, no network), the private-stream feed
+// SubmitReadiness with its ReconnectBarrier, the sweep transport (SweepPump/SweepJob), poll_once(), the durable-first reconcile publisher,
+// drain_user_data_events() and UserDataDurablePublisher.
+// Scripted: the submit port and the query port (local functions; each call is one line appended to a file, no network), the user-data stream
+// reports (events built here and pushed into the ring a WebSocket session would fill), the private-stream feed
 // and the account refresh of the readiness probe, and the clocks of the barrier and the reconcile loop. One thread plays both the hot and the
 // reconcile side; they still talk through the rings only.
 //
@@ -19,6 +22,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -98,6 +102,9 @@ enum class CrashPoint : std::uint8_t {
     AfterOutcome,   // the outcome frame is durable; memory has not moved yet
     BeforeFinal,    // reconcile: the exchange gave a final state; the final frame is not written
     AfterFinal,     // reconcile: the final frame is durable; it has not been published to memory
+    BeforeStream,         // stream: a report was taken from the ring; its frame is not written
+    AfterStream,          // stream: the report's frame is durable; memory has not moved yet
+    BetweenStreamFrames,  // stream, recovered order: the Ambiguous frame in front of the report is durable; the report's frame is not written
 };
 
 // The durable port handed to the orchestrator and the reconcile publisher: the real sink's adapters, with a place to leave the process
@@ -105,6 +112,10 @@ enum class CrashPoint : std::uint8_t {
 struct CrashingAudit {
     DurableAuditSink* sink{nullptr};
     CrashPoint point{CrashPoint::None};
+    const PositionTruth* truth{nullptr};
+
+    // At a stream crash point nothing of the report may be in memory yet: the order had no fill before it.
+    void require_nothing_folded() const { REQUIRE(truth->net_qty_ticks(kSymbol) == 0); }
 
     static bool is_outcome(AuditEventType type) noexcept {
         return type != AuditEventType::OrderIntentCreated && type != AuditEventType::OrderSubmitPrepared;
@@ -114,12 +125,25 @@ struct CrashingAudit {
         auto& a = *static_cast<CrashingAudit*>(self);
         if (a.point == CrashPoint::BeforeOutcome && is_outcome(record.event_type)) crash("before the outcome frame");
         if (a.point == CrashPoint::BeforeFinal && is_exchange_final(record.resulting_state)) crash("before the final frame");
+        const bool from_stream = record.event_type == AuditEventType::UserDataStreamEventObserved;
+        if (a.point == CrashPoint::BeforeStream && from_stream) {
+            a.require_nothing_folded();
+            crash("before the stream report's frame");
+        }
         const AuditAppendResult r = durable_audit_sink_append_adapter(a.sink, record, now_ms);
         if (!r.acked()) return r;
         if (a.point == CrashPoint::AfterIntent && record.event_type == AuditEventType::OrderIntentCreated) crash("after the Intent ACK");
         if (a.point == CrashPoint::AfterPrepared && record.event_type == AuditEventType::OrderSubmitPrepared) crash("after the Prepared ACK");
         if (a.point == CrashPoint::AfterOutcome && is_outcome(record.event_type)) crash("after the outcome ACK");
         if (a.point == CrashPoint::AfterFinal && is_exchange_final(record.resulting_state)) crash("after the final ACK");
+        if (a.point == CrashPoint::AfterStream && from_stream) {
+            a.require_nothing_folded();
+            crash("after the stream report's ACK");
+        }
+        if (a.point == CrashPoint::BetweenStreamFrames && record.event_type == AuditEventType::OrderAmbiguous) {
+            a.require_nothing_folded();
+            crash("between the Ambiguous frame and the stream report's frame");
+        }
         return r;
     }
     static bool fenced(void* self) noexcept { return durable_audit_sink_fenced_adapter(static_cast<CrashingAudit*>(self)->sink); }
@@ -215,6 +239,8 @@ struct Life {
     std::unique_ptr<SubmitReadiness> readiness;
     std::unique_ptr<SweepPump> pump;
     ReconcileDurablePublisher publisher;
+    UserDataWsEventRing user_events;
+    UserDataDurablePublisher user_publisher;
 
     Submitter submitter{};
     Exchange exchange{};
@@ -235,6 +261,7 @@ struct Life {
         REQUIRE(sink->is_open());
         REQUIRE(!sink->fenced());
         audit_port.sink = sink.get();
+        audit_port.truth = &truth;
 
         AccountSnapshotBuilder builder;
         builder.set_can_trade(true);
@@ -253,6 +280,7 @@ struct Life {
                                                       ReadinessProbe{&read_feed, &read_recovery, &read_clock, this});
         pump = std::make_unique<SweepPump>(*readiness, sweep_requests, SweepAccountProbe{&account_refreshed, nullptr});
         REQUIRE(publisher.set_port(audit_port.port()));
+        REQUIRE(user_publisher.set_port(audit_port.port()));
 
         submitter.files = &files;
         exchange.files = &files;
@@ -271,6 +299,8 @@ struct Life {
         ctx.to_reconcile = &to_reconcile;
         ctx.reconcile_events = &reconcile_events;
         ctx.reconcile_durable = &publisher;
+        ctx.user_data_events = &user_events;
+        ctx.user_data_durable = &user_publisher;
         ctx.durable_audit = audit_port.port();
         ctx.symbol_rules = &rules;
         ctx.account = &account;
@@ -359,6 +389,9 @@ CrashPoint parse_point(std::string_view name) {
     if (name == "after-outcome") return CrashPoint::AfterOutcome;
     if (name == "before-final") return CrashPoint::BeforeFinal;
     if (name == "after-final") return CrashPoint::AfterFinal;
+    if (name == "before-stream") return CrashPoint::BeforeStream;
+    if (name == "after-stream") return CrashPoint::AfterStream;
+    if (name == "between-stream-frames") return CrashPoint::BetweenStreamFrames;
     fail("unknown crash point");
 }
 
@@ -396,6 +429,40 @@ int submit_and_crash(const Files& files, std::string_view point, std::string_vie
     life->submitter.reply = parse_reply(reply);
     const OrchestratorResult r = orchestrate_submit(life->ctx);
     fail("orchestrate_submit returned (gate " + std::to_string(static_cast<int>(r.gate)) + ") instead of leaving the process");
+}
+
+// --- the user-data stream --------------------------------------------------------------------------------------------------------
+
+// One execution report about the order, as the session would put it in the ring. Quantities are ticks at the rules' qty_scale of 8.
+void push_report(Life& life, OrderState status, std::int64_t filled) {
+    UserDataWsEvent ev{};
+    ev.kind = UserDataEventKind::ExecutionReport;
+    ev.generation = 1;  // the generation read_feed() reports
+    std::snprintf(ev.coid.id, sizeof(ev.coid.id), "%s", intent_coid().c_str());
+    ev.exchange_order_id = kExchangeOrderId;
+    ev.order_status = status;
+    ev.order_status_known = true;
+    ev.side = OrderSide::Buy;
+    ev.side_known = true;
+    std::snprintf(ev.cumulative_filled_qty_raw, sizeof(ev.cumulative_filled_qty_raw), "0.%08lld", static_cast<long long>(filled));
+    std::snprintf(ev.cumulative_quote_qty_raw, sizeof(ev.cumulative_quote_qty_raw), "0");
+    REQUIRE(life.user_events.try_push(ev));
+}
+
+// The order is accepted and its outcome frame is durable; then the stream reports on it, and the process leaves around the report's frame.
+int submit_then_stream(const Files& files, CrashPoint point, OrderState status, std::int64_t filled) {
+    REQUIRE(fs::is_empty(files.directory));
+    const auto life = std::make_unique<Life>(files);
+    life->start();
+    life->run(2);
+    REQUIRE(life->may_submit());
+    life->submitter.reply = parse_reply("accepted");
+    REQUIRE(orchestrate_submit(life->ctx).gate == OrchestratorGate::SubmitAccepted);
+    REQUIRE(life->sink->frame_count() == 3u);
+    life->audit_port.point = point;
+    push_report(*life, status, filled);
+    drain_hot_inputs(life->ctx);
+    fail("the report never reached the durable port at the crash point");
 }
 
 // --- later lives -----------------------------------------------------------------------------------------------------------------
@@ -575,6 +642,16 @@ int crash_in_reconcile(const Files& files, const Expected& want, CrashPoint poin
     fail("the final state never reached the durable port");
 }
 
+// A recovered order whose fate is unknown hears from the stream before any query answers.
+int crash_in_stream(const Files& files, const Expected& want, CrashPoint point, OrderState status, std::int64_t filled) {
+    const auto life = std::make_unique<Life>(files);
+    require_recovered_order(*life, want);
+    life->audit_port.point = point;
+    push_report(*life, status, filled);
+    drain_hot_inputs(life->ctx);
+    fail("the report never reached the durable port at the crash point");
+}
+
 // The log says the order is finished: nothing is recovered, asked or sent.
 int closed(const Files& files, std::size_t posts) {
     const auto life = std::make_unique<Life>(files);
@@ -603,6 +680,7 @@ OrderState parse_state(std::string_view name) {
     if (name == "partial") return OrderState::PartialFill;
     if (name == "filled") return OrderState::Filled;
     if (name == "expired") return OrderState::Expired;
+    if (name == "canceled") return OrderState::Cancelled;
     fail("unknown state");
 }
 
@@ -623,6 +701,8 @@ Expected unresolved(const char* posts, const char* frames) {
 //   escalated-restart <posts>
 //   converge <posts> <frames> <from> <from-filled> <from-exchange-id> <to> <to-filled>
 //   crash-in-reconcile <posts> <frames> <point>     exits 73
+//   submit-then-stream <point> <status> <filled>    first life, exits 73
+//   crash-in-stream <posts> <frames> <point> <status> <filled>    exits 73
 //   closed <posts>
 int main(int argc, char** argv) {
     if (argc < 3) {
@@ -665,6 +745,15 @@ int main(int argc, char** argv) {
     if (action == "crash-in-reconcile") {
         arguments(3);
         return crash_in_reconcile(files, unresolved(argv[3], argv[4]), parse_point(argv[5]));
+    }
+    if (action == "submit-then-stream") {
+        arguments(3);
+        return submit_then_stream(files, parse_point(argv[3]), parse_state(argv[4]), static_cast<std::int64_t>(parse_number(argv[5])));
+    }
+    if (action == "crash-in-stream") {
+        arguments(5);
+        return crash_in_stream(files, unresolved(argv[3], argv[4]), parse_point(argv[5]), parse_state(argv[6]),
+                               static_cast<std::int64_t>(parse_number(argv[7])));
     }
     if (action == "closed") {
         arguments(1);
