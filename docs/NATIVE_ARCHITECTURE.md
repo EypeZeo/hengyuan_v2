@@ -27,7 +27,7 @@ Single living reference for `native/`, replacing v1's scattered P2-CORE-*/P2-EXE
 | Synthetic env parsing | L1 | Implemented, tested |
 | Real `.env` credential load | L3 | Implemented, tested — never independently reviewed |
 | Signed read-only request (`GET /api/v3/account`) | L4 | **Adapter implemented and unit-tested** (spec rev 72, `binance_private_rest.hpp`) — wired only into the testnet-only cold-start harnesses (owner-supplied `.env`; per `CLAUDE.md` no AI session loads or uses a real credential) |
-| Signed order submission (`POST /api/v3/order`) | L5 | **Adapter implemented and unit-tested** (spec rev 73, `binance_private_rest.hpp`, `binance_submit_adapter.hpp`) — `SubmitPort`/`QueryPort` are mock DI seams in every harness that reaches `orchestrate_submit()`; the cold-start harnesses assemble the real `SubmitPort` but never call it |
+| Signed order submission (`POST /api/v3/order`) | L5 | **Adapter implemented and unit-tested** (spec rev 73, `binance_private_rest.hpp`, `binance_submit_adapter.hpp`) — `live_submit_preflight_harness --scope-run` calls the real `SubmitPort` inside an Owner-signed scope and has submitted Testnet orders; every other harness mode uses a mock `SubmitPort` |
 
 ## Scope decisions
 
@@ -52,14 +52,8 @@ value is not an option — that enum is closed/spec-transcribed and CI-enforced 
 
 ## Live-readiness status
 
-Execution status reviewed through PR #324 (2026-11-29). Testnet verification covered
-authenticated reads, the private stream, reconciliation, the R6 synthetic-Prepared
-resolution drill, and a separate LIMIT_MAKER submission by the Python visibility sampler.
-The native preflight harness uses a mock submit port for its submit checks.
-The native code includes durable cancellation, a persistent kill switch, signed trade
-scopes, and account-period limits. Target-host recovery and production operation remain
-unverified. See [the exit safety runbook](NATIVE_EXIT_SAFETY_RUNBOOK.md) and [the audit ledger](AUDIT_CLOSURE_LEDGER.md)
-for the scope of each completed check and what remains open.
+Current execution status, with the evidence for each item, is in [STATUS.md](STATUS.md).
+See also [the exit safety runbook](NATIVE_EXIT_SAFETY_RUNBOOK.md) and [the audit ledger](AUDIT_CLOSURE_LEDGER.md).
 
 The configured R6 read allowance remains 120 seconds; archived-order responses remain
 unmeasured. The first production order and the decision to use real money remain the owner's.

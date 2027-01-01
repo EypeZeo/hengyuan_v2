@@ -75,7 +75,7 @@ HTML 的数据区保存原文的 Base64 编码副本；校验器解码后直接�
 
 任何一次主干合并或站点状态变更后：
 
-1. 先改 Markdown（权威副本），并同步 `卷 1` 站点图、站点明细、所属章节与 `附录 B` 变更日志；
+1. 先改 Markdown（权威副本），并同步 `卷 1` 站点图、站点明细、所属任务；能力或缺口变化时同时改 `docs/STATUS.md`；
 2. 运行 `build_site.py` 重新生成 HTML；
 3. 依次运行 `verify_site.py`、`verify_gates.py`、`verify_interaction.mjs`、`verify_nojs.mjs`，
    必须全项通过后再提交；
