@@ -12,7 +12,9 @@ Exit code: 0 = no FAIL, 1 = at least one FAIL, 2 = the lake could not be read.
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +22,7 @@ from ..envelope import EnvelopeError, Record, decode_record
 from ..fsutil import sha256_file
 from ..ledger import Ledger
 from ..manifest import Manifest
+from . import checkpoint as ckpt
 from .acks import ACK_FILE, apply_acks, load_acks
 from .reader import SegmentReader
 from .streams import (
@@ -89,6 +92,11 @@ class Report:
             "segments: %d sealed (%d bytes)"
             % (self.segments.get("sealed", 0), self.segments.get("bytes", 0)),
         ]
+        if "from_checkpoint" in self.segments:
+            lines.append(
+                "  hashed: all; records replayed: %d segments, taken from the checkpoint: %d"
+                % (self.segments["replayed"], self.segments["from_checkpoint"])
+            )
         for name, s in sorted(self.streams.items()):
             extra = ""
             if "verified_seconds" in s:
@@ -126,11 +134,13 @@ class _DepthDriver:
         self.v = verifier
         self._snaps = snapshots
         self._ptr = 0
+        self.last_order: tuple[int, int] | None = None
 
     def feed(self, rec: Record) -> None:
         while self._ptr < len(self._snaps) and self._snaps[self._ptr].order < rec.order:
             self.v.feed_snapshot(self._snaps[self._ptr])
             self._ptr += 1
+        self.last_order = rec.order
         self.v.feed(rec)
 
     def finish(self) -> None:
@@ -192,7 +202,207 @@ def _subtract(hole: tuple[int, int], ranges: list[tuple[int, int]]) -> list[tupl
     return pieces
 
 
-def verify_lake(root: Path, *, check_hashes: bool = True, acks_path: Path | None = None) -> Report:
+class _LateSegment(Exception):
+    """A segment belongs before something already consumed: the saved pass cannot be continued."""
+
+
+def _pack_bits(b: bytearray) -> tuple[int, list[tuple[int, int]]]:
+    """A byte per sequence number, as its length and its holes (a billion records, a few thousand holes)."""
+    n = b.rfind(1) + 1
+    return n, _zero_runs(b, 0, n - 1)
+
+
+def _unpack_bits(packed: tuple[int, list[tuple[int, int]]]) -> bytearray:
+    n, holes = packed
+    b = bytearray(b"\x01") * n
+    for lo, hi in holes:
+        b[lo : hi + 1] = bytes(hi - lo + 1)
+    return b
+
+
+class _RecordPass:
+    """The record pass over sealed segments, in as many steps as the caller likes. Feeding the same segments
+    in one step or in several (each step covering later days than the one before) gives the same result."""
+
+    def __init__(self) -> None:
+        self.segments: dict[str, str] = {}  # consumed: name -> sha256 in the manifest
+        self.issues: list[Issue] = []
+        self.snapshots: dict[tuple[str, str], list[Record]] = {}
+        self.drivers: dict[str, _DepthDriver] = {}
+        self.verifiers: dict[str, _Base] = {}
+        self.bits: dict[int, bytearray] = {}
+        self.run_info: dict[int, dict[str, Any]] = {}
+        self.boundaries: list[tuple[str, int, int, int]] = []
+        self._last_gen: dict[str, tuple[int, int]] = {}
+        self._prev_order: dict[tuple[str, str], tuple[int, int]] = {}
+        self._last_name: dict[tuple[str, str], str] = {}
+
+    def __getstate__(self) -> dict[str, Any]:
+        # snapshots every depth stream has passed are never looked at again, and they are the bulk of it
+        for snaps in self.snapshots.values():
+            users = [d for d in self.drivers.values() if d._snaps is snaps]
+            done = min((d._ptr for d in users), default=0)
+            del snaps[:done]
+            for d in users:
+                d._ptr -= done
+        return {**self.__dict__, "bits": {run: _pack_bits(b) for run, b in self.bits.items()}}
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        self.bits = {run: _unpack_bits(p) for run, p in state["bits"].items()}
+
+    def consume(self, root: Path, live: dict[str, dict[str, Any]], names: list[str]) -> None:
+        """Snapshot class first so depth verifiers can interleave snapshots."""
+        by_class: dict[tuple[str, str], list[str]] = {}
+        for name in names:
+            ev = live[name]
+            by_class.setdefault((str(ev.get("venue")), str(ev.get("cls"))), []).append(name)
+        for key in sorted(by_class, key=lambda k: (k[1] != "snapshot", k)):
+            for name in sorted(by_class[key]):
+                if name < self._last_name.get(key, ""):
+                    raise _LateSegment(name)
+                self._last_name[key] = name
+                self.segments[name] = str(live[name].get("sha256"))
+                if (root / name).exists():
+                    self._segment(root / name, name, live[name], key)
+
+    def _segment(self, path: Path, name: str, ev: dict[str, Any], key: tuple[str, str]) -> None:
+        venue, cls = key
+        issues, bits, run_info = self.issues, self.bits, self.run_info
+        verifiers, drivers, last_gen = self.verifiers, self.drivers, self._last_gen
+        prev_order = self._prev_order.get(key)
+        reader = SegmentReader(path)
+        count = 0
+        first_q = last_q = None
+        for line in reader.lines():
+            try:
+                rec = decode_record(line)
+            except EnvelopeError as exc:
+                issues.append(Issue("BAD_LINE", FAIL, name, detail={"error": str(exc)}))
+                continue
+            count += 1
+            if prev_order is not None and rec.order <= prev_order:
+                issues.append(
+                    Issue(
+                        "ORDER_VIOLATION",
+                        FAIL,
+                        rec.stream,
+                        rec.run,
+                        rec.seq,
+                        rec.gen,
+                        {"prev": list(prev_order), "segment": name},
+                    )
+                )
+            prev_order = rec.order
+            first_q = rec.seq if first_q is None else first_q
+            last_q = rec.seq
+            _mark(bits, rec.run, rec.seq)
+            info = run_info.setdefault(
+                rec.run,
+                {"min_q": rec.seq, "max_q": rec.seq, "last_t": rec.wall_us, "tail": deque(maxlen=50_000)},
+            )
+            info["min_q"] = min(info["min_q"], rec.seq)
+            info["max_q"] = max(info["max_q"], rec.seq)
+            info["last_t"] = max(info["last_t"], rec.wall_us)
+            info["tail"].append((rec.seq, rec.wall_us))
+            if rec.fallback_reason:
+                issues.append(
+                    Issue(
+                        "FALLBACK_RECORD",
+                        INFO,
+                        rec.stream,
+                        rec.run,
+                        rec.seq,
+                        rec.gen,
+                        {"reason": rec.fallback_reason},
+                    )
+                )
+            gk = (rec.run, rec.gen)
+            if cls not in ("snapshot", "ref") and last_gen.get(rec.stream) != gk:  # REST-derived: no WS_OPEN
+                self.boundaries.append((rec.stream, rec.run, rec.gen, rec.seq))
+                last_gen[rec.stream] = gk
+            if cls == "snapshot":
+                snaps = self.snapshots.setdefault((venue, rec.stream.rsplit(":", 1)[-1].lower()), [])
+                for d in drivers.values():
+                    if d._snaps is snaps and d.last_order is not None and rec.order < d.last_order:
+                        raise _LateSegment(name)  # the depth events after it were already judged
+                snaps.append(rec)
+                stat = verifiers.setdefault(rec.stream, _SnapshotStats(rec.stream))
+                stat.feed(rec)
+                continue
+            v = verifiers.get(rec.stream)
+            if v is None:
+                v = _make_verifier(rec.stream)
+                if v is None:
+                    v = _GenericStats(rec.stream)
+                verifiers[rec.stream] = v
+                if isinstance(v, DepthVerifier):
+                    sym = rec.stream.partition(":")[2].split("@", 1)[0].lower()
+                    drivers[rec.stream] = _DepthDriver(v, self.snapshots.setdefault((venue, sym), []))
+            drv = drivers.get(rec.stream)
+            (drv.feed if drv is not None else v.feed)(rec)
+        if prev_order is not None:
+            self._prev_order[key] = prev_order
+        _check_segment(issues, name, ev, reader, count, first_q, last_q)
+
+    def finish(self) -> None:
+        for drv in self.drivers.values():
+            drv.finish()
+        for v in self.verifiers.values():
+            if v.stream not in self.drivers:
+                v.finish()
+
+
+def _resumed_pass(
+    root: Path,
+    live: dict[str, dict[str, Any]],
+    damaged: set[str],
+    path: Path,
+    log: Callable[[str], None],
+) -> tuple[_RecordPass, int]:
+    """The pass over the whole lake, continued from ``path`` when that is possible; ``path`` is moved forward
+    over the days that settled since. Returns the pass and how many segments did not have to be replayed."""
+    rp = ckpt.load(path)
+    if rp is not None and any(live.get(n, {}).get("sha256") != sha for n, sha in rp.segments.items()):
+        rp = None
+    if rp is None:
+        log("no usable checkpoint: replaying the whole lake")
+    for start in ([rp] if rp is not None else []) + [_RecordPass()]:
+        rp, reused = start, len(start.segments)
+        todo = sorted(n for n in live if n not in rp.segments)
+        try:
+            cut = ckpt.settled_before(list(live), damaged)
+            settled = [(d, n) for n in todo if (d := ckpt.segment_day(n)) is not None and cut and d < cut]
+            while settled:
+                end = min(d for d, _ in settled) + timedelta(days=ckpt.STEP_DAYS)
+                rp.consume(root, live, [n for d, n in settled if d < end])
+                settled = [(d, n) for d, n in settled if d >= end]
+                ckpt.save(path, rp)
+                log("checkpoint: %d of %d segments" % (len(rp.segments), len(live)))
+            rp.consume(root, live, [n for n in todo if n not in rp.segments])
+            return rp, reused
+        except _LateSegment as exc:
+            log("segment %s belongs before something already replayed: starting over" % exc)
+    # Even day by day from scratch something came late (a host clock that stepped back over midnight): only
+    # one step over everything judges this lake, as it always did, and there is nothing to continue from.
+    path.unlink(missing_ok=True)
+    rp = _RecordPass()
+    rp.consume(root, live, list(live))
+    return rp, 0
+
+
+def verify_lake(
+    root: Path,
+    *,
+    check_hashes: bool = True,
+    acks_path: Path | None = None,
+    checkpoint: Path | None = None,
+    log: Callable[[str], None] = lambda m: None,
+) -> Report:
+    """With ``checkpoint`` the record pass continues from that file (see ``checkpoint.py``) and the verdict is
+    the one a full pass would give. It needs the hashes: they say the settled bytes are unchanged."""
+    if checkpoint is not None and not check_hashes:
+        raise ValueError("a checkpoint can only be used when the hashes are checked")
     root = Path(root)
     report = Report(root=str(root))
     issues = report.issues
@@ -211,10 +421,12 @@ def verify_lake(root: Path, *, check_hashes: bool = True, acks_path: Path | None
 
     # 1. segment integrity (against the manifest)
     total_bytes = 0
+    damaged: set[str] = set()
     for name, ev in sorted(live.items()):
         path = root / name
         if not path.exists():
             issues.append(Issue("MANIFEST_DANGLING", FAIL, name))
+            damaged.add(name)
             continue
         size = path.stat().st_size
         total_bytes += size
@@ -222,8 +434,10 @@ def verify_lake(root: Path, *, check_hashes: bool = True, acks_path: Path | None
             issues.append(
                 Issue("SIZE_MISMATCH", FAIL, name, detail={"manifest": ev.get("bytes"), "disk": size})
             )
+            damaged.add(name)
         elif check_hashes and sha256_file(path) != ev.get("sha256"):
             issues.append(Issue("SHA_MISMATCH", FAIL, name))
+            damaged.add(name)
     raw = root / "raw"
     if raw.exists():
         for fp in sorted(raw.rglob("*.jsonl.zst")):
@@ -234,100 +448,18 @@ def verify_lake(root: Path, *, check_hashes: bool = True, acks_path: Path | None
             issues.append(Issue("OPEN_PART_FILE", INFO, fp.relative_to(root).as_posix()))
     report.segments = {"sealed": len(live), "bytes": total_bytes, "pruned": len(pruned)}
 
-    # 2. record pass, snapshot class first so depth verifiers can interleave snapshots
-    by_class: dict[tuple[str, str], list[str]] = {}
-    for name, ev in live.items():
-        by_class.setdefault((str(ev.get("venue")), str(ev.get("cls"))), []).append(name)
-    snapshots: dict[tuple[str, str], list[Record]] = {}
-    drivers: dict[str, _DepthDriver] = {}
-    verifiers: dict[str, _Base] = {}
-    bits: dict[int, bytearray] = {}
-    run_info: dict[int, dict[str, Any]] = {}
-    last_gen: dict[str, tuple[int, int]] = {}
-    boundaries: list[tuple[str, int, int, int]] = []
-
-    for key in sorted(by_class, key=lambda k: (k[1] != "snapshot", k)):
-        venue, cls = key
-        prev_order: tuple[int, int] | None = None
-        for name in sorted(by_class[key]):
-            path = root / name
-            if not path.exists():
-                continue
-            ev = live[name]
-            reader = SegmentReader(path)
-            count = 0
-            first_q = last_q = None
-            for line in reader.lines():
-                try:
-                    rec = decode_record(line)
-                except EnvelopeError as exc:
-                    issues.append(Issue("BAD_LINE", FAIL, name, detail={"error": str(exc)}))
-                    continue
-                count += 1
-                if prev_order is not None and rec.order <= prev_order:
-                    issues.append(
-                        Issue(
-                            "ORDER_VIOLATION",
-                            FAIL,
-                            rec.stream,
-                            rec.run,
-                            rec.seq,
-                            rec.gen,
-                            {"prev": list(prev_order), "segment": name},
-                        )
-                    )
-                prev_order = rec.order
-                first_q = rec.seq if first_q is None else first_q
-                last_q = rec.seq
-                _mark(bits, rec.run, rec.seq)
-                info = run_info.setdefault(
-                    rec.run,
-                    {"min_q": rec.seq, "max_q": rec.seq, "last_t": rec.wall_us, "tail": deque(maxlen=50_000)},
-                )
-                info["min_q"] = min(info["min_q"], rec.seq)
-                info["max_q"] = max(info["max_q"], rec.seq)
-                info["last_t"] = max(info["last_t"], rec.wall_us)
-                info["tail"].append((rec.seq, rec.wall_us))
-                if rec.fallback_reason:
-                    issues.append(
-                        Issue(
-                            "FALLBACK_RECORD",
-                            INFO,
-                            rec.stream,
-                            rec.run,
-                            rec.seq,
-                            rec.gen,
-                            {"reason": rec.fallback_reason},
-                        )
-                    )
-                gk = (rec.run, rec.gen)
-                if (
-                    cls not in ("snapshot", "ref") and last_gen.get(rec.stream) != gk
-                ):  # REST-derived: no WS_OPEN
-                    boundaries.append((rec.stream, rec.run, rec.gen, rec.seq))
-                    last_gen[rec.stream] = gk
-                if cls == "snapshot":
-                    snapshots.setdefault((venue, rec.stream.rsplit(":", 1)[-1].lower()), []).append(rec)
-                    stat = verifiers.setdefault(rec.stream, _SnapshotStats(rec.stream))
-                    stat.feed(rec)
-                    continue
-                v = verifiers.get(rec.stream)
-                if v is None:
-                    v = _make_verifier(rec.stream)
-                    if v is None:
-                        v = _GenericStats(rec.stream)
-                    verifiers[rec.stream] = v
-                    if isinstance(v, DepthVerifier):
-                        sym = rec.stream.partition(":")[2].split("@", 1)[0].lower()
-                        drivers[rec.stream] = _DepthDriver(v, snapshots.get((venue, sym), []))
-                drv = drivers.get(rec.stream)
-                (drv.feed if drv is not None else v.feed)(rec)
-            _check_segment(issues, name, ev, reader, count, first_q, last_q)
-    for drv in drivers.values():
-        drv.finish()
-    for v in verifiers.values():
-        if v.stream not in drivers:
-            v.finish()
+    # 2. record pass
+    if checkpoint is None:
+        rp = _RecordPass()
+        rp.consume(root, live, list(live))
+    else:
+        log("hashes checked: %d segments" % len(live))
+        rp, reused = _resumed_pass(root, live, damaged, Path(checkpoint), log)
+        report.segments.update(from_checkpoint=reused, replayed=len(live) - reused)
+    rp.finish()
+    bits, run_info, boundaries = rp.bits, rp.run_info, rp.boundaries
+    issues.extend(rp.issues)
+    for v in rp.verifiers.values():
         issues.extend(v.issues)
         report.streams[v.stream] = v.summary()
 

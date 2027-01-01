@@ -19,8 +19,15 @@ def _cmd_run(args: argparse.Namespace) -> int:
 def _cmd_verify(args: argparse.Namespace) -> int:
     from .verify import verify_lake
 
+    if args.checkpoint and args.no_hash:
+        print("--checkpoint needs the hashes: drop --no-hash", file=sys.stderr)
+        return 2
     report = verify_lake(
-        Path(args.root), check_hashes=not args.no_hash, acks_path=Path(args.acks) if args.acks else None
+        Path(args.root),
+        check_hashes=not args.no_hash,
+        acks_path=Path(args.acks) if args.acks else None,
+        checkpoint=Path(args.checkpoint) if args.checkpoint else None,
+        log=lambda m: print(m, file=sys.stderr, flush=True),
     )
     print(json.dumps(report.to_dict(), indent=1, sort_keys=True) if args.json else report.render_text())
     return report.exit_code
@@ -29,7 +36,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
 def _cmd_report(args: argparse.Namespace) -> int:
     from .report import build_report, render_text
 
-    report = build_report(Path(args.root), sample_every=args.sample_every)
+    report = build_report(Path(args.root), sample_every=args.sample_every, stream_days=args.stream_days)
     print(json.dumps(report, indent=1, sort_keys=True) if args.json else render_text(report))
     return 0
 
@@ -105,12 +112,16 @@ def build_parser() -> argparse.ArgumentParser:
     v.add_argument("--json", action="store_true")
     v.add_argument("--no-hash", action="store_true", help="skip SHA-256 of segments (size still checked)")
     v.add_argument("--acks", help="acknowledgement file of known gaps (default: <root>/acks.jsonl)")
+    v.add_argument("--checkpoint", help="continue from (and move forward) this file instead of replaying all")
     v.set_defaults(fn=_cmd_verify)
     rp = sub.add_parser("report", help="operations report: rates, storage, bridge time, gaps, clock offset")
     rp.add_argument("--root", required=True)
     rp.add_argument("--json", action="store_true")
     rp.add_argument(
         "--sample-every", type=int, default=20, help="decode every Nth record for clock statistics"
+    )
+    rp.add_argument(
+        "--stream-days", type=float, help="per-stream rates over the last N days only (default: all)"
     )
     rp.set_defaults(fn=_cmd_report)
     s = sub.add_parser("status", help="print the recorder's status.json")

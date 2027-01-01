@@ -5,9 +5,11 @@ Runs on the operator's machine, never on the recorder host. Each run:
 1. ``pull``: mirror, verify and acknowledge the sealed segments (the durable copy of the data lives here);
 2. a read-only probe (``hostprobe.py``) is piped to the host over ssh: service, disk, retention, ledger,
    clock, memory, journal and co-tenant health;
-3. local checks (free space under the lake); once a week the whole lake is verified and a report is saved;
-4. the findings are written to ``latest.txt`` and ``status.json`` under ``logs/``; the exit code is 0 (ok or
-   info only), 1 (WARN) or 2 (CRIT), which Task Scheduler shows as the task's last result.
+3. local checks (free space under the lake); once a week the whole lake is verified (every segment hashed,
+   the records of the settled days taken from a checkpoint, ``verify/checkpoint.py``) and a report is saved;
+4. the findings are written to ``latest.txt`` and ``status.json`` under ``logs/``, once BEFORE a verify starts
+   and again at the end; the exit code is 0 (ok or info only), 1 (WARN) or 2 (CRIT), which Task Scheduler
+   shows as the task's last result.
 
 Nothing here deletes data: the only files it ever removes are its own logs older than ``log_keep_days``.
 """
@@ -20,6 +22,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field, fields
@@ -36,6 +39,8 @@ GB, MB = 1 << 30, 1 << 20
 _SSH_CONNECTION_FAILED = 255
 _IPV4 = re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}\b")
 LOCK_STALE_S = 3 * 3600.0
+LOCK_TOUCH_S = 600.0  # a live run keeps its lock fresh, however long its verify takes
+CHECKPOINT_FILE = "verify-checkpoint.bin"
 _GC_PATTERNS = ("maint-*.log", "verify-*.txt", "report-*.txt")
 
 # Every ledger kind the host probe counts over the last 24 h (``hostprobe.INTEREST``) either raises a
@@ -97,6 +102,7 @@ class MaintConfig:
     ssh: str = "ssh"
     min_interval_h: float = 6.0  # a catch-up trigger right after a successful run does nothing
     verify_every_days: float = 7.0
+    report_stream_days: float = 2.0  # the report decodes the records of this many days, not of the whole lake
     thresholds: Thresholds = field(default_factory=Thresholds)
 
 
@@ -315,6 +321,12 @@ def evaluate(
             add(INFO, "VERIFY_OK", verify["result"])
         else:
             add(CRIT, "VERIFY_FAIL", verify["result"])
+    if state.get("verify_started_utc"):
+        add(
+            WARN,
+            "VERIFY_INTERRUPTED",
+            "the verify started %s never finished (time limit, shutdown?)" % state["verify_started_utc"],
+        )
     if local_free_bytes is not None:
         free_gb = local_free_bytes / GB
         if free_gb < th.local_free_crit_gb:
@@ -382,7 +394,7 @@ def do_probe(
 def do_verify(cfg: MaintConfig) -> dict[str, Any]:
     from .verify import verify_lake
 
-    rep = verify_lake(cfg.lake, check_hashes=True)
+    rep = verify_lake(cfg.lake, check_hashes=True, checkpoint=cfg.logs / CHECKPOINT_FILE)
     text = rep.render_text()
     return {"ok": rep.exit_code == 0, "result": text.strip().splitlines()[-1], "text": text}
 
@@ -390,7 +402,7 @@ def do_verify(cfg: MaintConfig) -> dict[str, Any]:
 def do_report(cfg: MaintConfig) -> str:
     from .report import build_report, render_text
 
-    return render_text(build_report(cfg.lake))
+    return render_text(build_report(cfg.lake, stream_days=cfg.report_stream_days))
 
 
 # -- one run --------------------------------------------------------------------------------------------
@@ -410,6 +422,14 @@ def _acquire_lock(path: Path, now_s: float) -> bool:
     with os.fdopen(fd, "w") as fh:
         fh.write("%d\n" % os.getpid())
     return True
+
+
+def _keep_lock_fresh(path: Path, stop: threading.Event) -> None:
+    while not stop.wait(LOCK_TOUCH_S):
+        try:
+            os.utime(path)
+        except OSError:
+            return
 
 
 def _render(level: str, now: datetime, facts: list[str], findings: list[Finding]) -> str:
@@ -506,6 +526,8 @@ def run_maintenance(
         log("skipped: another maintenance run holds %s" % (logs / "maint.lock"))
         return 0
     stamp = now.strftime("%Y%m%d-%H%M%S")
+    done = threading.Event()
+    threading.Thread(target=_keep_lock_fresh, args=(logs / "maint.lock", done), daemon=True).start()
     try:
         detail: list[str] = []
         pull_res, pull_error = None, None
@@ -518,9 +540,82 @@ def run_maintenance(
             probe = probe_fn(cfg)
         except Exception as exc:  # noqa: BLE001
             probe_error = redact("%s: %s" % (type(exc).__name__, str(exc)))[:200]
+
+        def publish(
+            verify: dict[str, Any] | None, free: int | None, note: str | None = None
+        ) -> tuple[str, str]:
+            """Judge what is known so far and write ``latest.txt`` and ``status.json``."""
+            findings = evaluate(
+                pull=pull_res,
+                pull_error=pull_error,
+                probe=probe,
+                probe_error=probe_error,
+                verify=verify,
+                local_free_bytes=free,
+                state=state,
+                cfg=cfg,
+                now=now,
+            )
+            level = overall(findings)
+            facts = _facts(pull_res, probe, verify, free) + ([note] if note else [])
+            text = _render(level, now, facts, findings)
+            (logs / "latest.txt").write_text(text, encoding="utf-8")
+            status = {
+                "level": level,
+                "generated_utc": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "findings": [{"level": f.level, "code": f.code, "msg": f.msg} for f in findings],
+                "pull": pull_res,
+                "verify": None if verify is None else {"ok": verify["ok"], "result": verify["result"]},
+                "verify_running": note is not None,
+                "local_free_bytes": free,
+            }
+            (logs / "status.json").write_text(json.dumps(status, indent=1, sort_keys=True), encoding="utf-8")
+            return level, text
+
+        def next_state() -> dict[str, Any]:
+            out = dict(state)
+            out.update(
+                last_run_utc=now.isoformat(),
+                consecutive_pull_failures=0
+                if pull_error is None
+                else int(state.get("consecutive_pull_failures", 0)) + 1,
+                consecutive_probe_failures=0
+                if probe_error is None
+                else int(state.get("consecutive_probe_failures", 0)) + 1,
+            )
+            if probe is not None:
+                svc = probe.get("service") or {}
+                out.update(boot_id=probe.get("boot_id"), nrestarts=svc.get("NRestarts"))
+            return out
+
+        def free_bytes() -> int | None:
+            try:
+                return free_fn(cfg.lake)
+            except OSError:
+                return None
+
         last_verify = _parse_utc(state.get("last_verify_utc"))
         verify = None
         if last_verify is None or now - last_verify >= timedelta(days=cfg.verify_every_days):
+            # Everything known so far goes to disk BEFORE the long part. From 2026-12-04 to 2026-12-31 every
+            # run was killed by the scheduler in or after its verify, so latest.txt stayed 27 days old and
+            # said nothing about it. A failed verify keeps its CRIT until a later one passes.
+            failed = state.get("last_verify_failed")
+            carried = (
+                {"ok": False, "result": "%s (last finished verify, %s)" % (failed["result"], failed["utc"])}
+                if failed
+                else None
+            )
+            publish(carried, free_bytes(), "verify: started, no result yet")
+            try:
+                state_path.write_text(
+                    json.dumps(
+                        {**next_state(), "verify_started_utc": now.isoformat()}, indent=1, sort_keys=True
+                    ),
+                    encoding="utf-8",
+                )
+            except OSError:
+                pass  # best effort, like the early write of a passed verify below
             try:
                 verify = verify_fn(cfg)
                 (logs / ("verify-%s.txt" % stamp)).write_text(verify["text"], encoding="utf-8")
@@ -532,10 +627,14 @@ def run_maintenance(
                     # is killed again. From 2026-10-28 to 2026-11-01 four verifies finished, none was
                     # recorded, and state.json stayed at 10-27.
                     state["last_verify_utc"] = now.isoformat()
-                    try:
-                        state_path.write_text(json.dumps(state, indent=1, sort_keys=True), encoding="utf-8")
-                    except OSError:
-                        pass  # best effort: the state write at the end says it again, as it always did
+                    state.pop("last_verify_failed", None)
+                else:
+                    state["last_verify_failed"] = {"result": verify["result"], "utc": now.isoformat()}
+                try:
+                    early = {k: v for k, v in next_state().items() if k != "verify_started_utc"}
+                    state_path.write_text(json.dumps(early, indent=1, sort_keys=True), encoding="utf-8")
+                except OSError:
+                    pass  # best effort: the state write at the end says it again, as it always did
                 (logs / ("report-%s.txt" % stamp)).write_text(report_fn(cfg), encoding="utf-8")
             except Exception as exc:  # noqa: BLE001
                 verify = {
@@ -543,24 +642,7 @@ def run_maintenance(
                     "result": "verify could not run: %s: %s" % (type(exc).__name__, str(exc)[:120]),
                     "text": "",
                 }
-        try:
-            free = free_fn(cfg.lake)
-        except OSError:
-            free = None
-        findings = evaluate(
-            pull=pull_res,
-            pull_error=pull_error,
-            probe=probe,
-            probe_error=probe_error,
-            verify=verify,
-            local_free_bytes=free,
-            state=state,
-            cfg=cfg,
-            now=now,
-        )
-        level = overall(findings)
-        text = _render(level, now, _facts(pull_res, probe, verify, free), findings)
-        (logs / "latest.txt").write_text(text, encoding="utf-8")
+        level, text = publish(verify, free_bytes())
         (logs / ("maint-%s.log" % stamp)).write_text(
             text
             + "\n"
@@ -570,38 +652,17 @@ def run_maintenance(
             + "\n",
             encoding="utf-8",
         )
-        status = {
-            "level": level,
-            "generated_utc": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "findings": [{"level": f.level, "code": f.code, "msg": f.msg} for f in findings],
-            "pull": pull_res,
-            "verify": None if verify is None else {"ok": verify["ok"], "result": verify["result"]},
-            "local_free_bytes": free,
-        }
-        (logs / "status.json").write_text(json.dumps(status, indent=1, sort_keys=True), encoding="utf-8")
-        ok_run = pull_error is None and probe_error is None and level != CRIT
-        svc = (probe or {}).get("service") or {}
-        new_state = dict(state)
-        new_state.update(
-            last_run_utc=now.isoformat(),
-            consecutive_pull_failures=0
-            if pull_error is None
-            else int(state.get("consecutive_pull_failures", 0)) + 1,
-            consecutive_probe_failures=0
-            if probe_error is None
-            else int(state.get("consecutive_probe_failures", 0)) + 1,
-        )
-        if probe is not None:
-            new_state.update(boot_id=probe.get("boot_id"), nrestarts=svc.get("NRestarts"))
-        if ok_run:
+        new_state = next_state()
+        if pull_error is None and probe_error is None and level != CRIT:
             new_state["last_success_utc"] = now.isoformat()
-        if verify is not None and verify["ok"]:
-            new_state["last_verify_utc"] = now.isoformat()
+        if verify is not None:
+            new_state.pop("verify_started_utc", None)
         state_path.write_text(json.dumps(new_state, indent=1, sort_keys=True), encoding="utf-8")
         _collect_garbage(logs, now, cfg.thresholds.log_keep_days)
         log(text.rstrip())
         return _RANK[level]
     finally:
+        done.set()
         try:
             (logs / "maint.lock").unlink()
         except OSError:
