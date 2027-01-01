@@ -36,6 +36,21 @@
 #include <string_view>
 #include <thread>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <csignal>
+#include <spawn.h>
+#include <sys/wait.h>
+extern char** environ;
+#endif
+
 using namespace hy;
 namespace fs = std::filesystem;
 
@@ -252,9 +267,7 @@ struct Life {
     bool recovery_applied{false};
     std::int64_t clock_ms{1'000};  // the barrier's and the reconcile loop's monotonic clock
 
-    // lock_wait: only for the start after a forced kill. TerminateProcess returns before the dead process's handles are closed (a flush in
-    // flight finishes first), and until then the store cannot be opened: the product refuses to start on it, which is right.
-    explicit Life(const Files& f, std::chrono::milliseconds lock_wait = std::chrono::milliseconds{0}) : files(f) {
+    explicit Life(const Files& f) : files(f) {
         for (std::size_t i = 0; i < kek.size(); ++i) kek[i] = static_cast<std::byte>(0x31u + i);
         keys = std::make_unique<KeyRing>(std::span<const std::byte, kKekSize>(kek.data(), kek.size()));
         std::array<std::byte, 32> plaintext{};
@@ -262,13 +275,7 @@ struct Life {
         WrappedKeyRecord wrapped{};
         REQUIRE(keys->add_key(kKeyId, std::span<const std::byte>(plaintext), wrapped) == KeyRingAddStatus::Ok);
 
-        const auto open_deadline = std::chrono::steady_clock::now() + lock_wait;
         sink = std::make_unique<DurableAuditSink>(files.log().string(), *keys, kKeyId);
-        while (!sink->is_open() && std::chrono::steady_clock::now() < open_deadline) {
-            sink.reset();
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
-            sink = std::make_unique<DurableAuditSink>(files.log().string(), *keys, kKeyId);
-        }
         REQUIRE(sink->is_open());
         REQUIRE(!sink->fenced());
         audit_port.sink = sink.get();
@@ -454,7 +461,7 @@ int init_store(const Files& files) {
     return 0;
 }
 
-// Orders one after another, each filled by its reply, until the parent kills the process. It never returns.
+// Orders one after another, each filled by its reply, until submit-and-kill ends the process. It never returns.
 int submit_until_killed(const Files& files) {
     const auto life = std::make_unique<Life>(files);
     life->start();
@@ -481,6 +488,36 @@ int submit_until_killed(const Files& files) {
     for (;;) std::this_thread::sleep_for(std::chrono::seconds(1));
 }
 
+// Starts submit-until-killed on the same store as a child process and ends it from outside after `after`: SIGKILL on POSIX, TerminateProcess on
+// Windows. It returns only once the child is gone, so its handles on the store are closed. The parent does the killing itself:
+// execute_process(TIMEOUT) in a newer CMake reported the timeout and left the child running.
+int submit_and_kill(std::string self, const Files& files, std::chrono::milliseconds after) {
+    std::string directory = files.directory.string();
+#ifdef _WIN32
+    std::string command = "\"" + self + "\" submit-until-killed \"" + directory + "\"";
+    STARTUPINFOA startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION child{};
+    REQUIRE(CreateProcessA(self.c_str(), command.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &startup, &child) != 0);
+    REQUIRE(WaitForSingleObject(child.hProcess, static_cast<DWORD>(after.count())) == WAIT_TIMEOUT);  // still running
+    REQUIRE(TerminateProcess(child.hProcess, 9) != 0);
+    REQUIRE(WaitForSingleObject(child.hProcess, 30'000) == WAIT_OBJECT_0);
+    CloseHandle(child.hThread);
+    CloseHandle(child.hProcess);
+#else
+    std::string action = "submit-until-killed";
+    char* arguments[] = {self.data(), action.data(), directory.data(), nullptr};
+    pid_t child = 0;
+    REQUIRE(posix_spawn(&child, self.c_str(), nullptr, nullptr, arguments, environ) == 0);
+    std::this_thread::sleep_for(after);
+    REQUIRE(kill(child, SIGKILL) == 0);
+    int status = 0;
+    REQUIRE(waitpid(child, &status, 0) == child);
+    REQUIRE(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);  // anything else: it had ended by itself
+#endif
+    return 0;
+}
+
 // Whatever instant the kill hit, the log must account for every order the port saw, and the next process must carry on from it without sending
 // anything again.
 int verify_after_kill(const Files& files) {
@@ -488,7 +525,7 @@ int verify_after_kill(const Files& files) {
     const auto done = static_cast<std::uint32_t>(count_lines(files.done()));
     REQUIRE(done <= posts && posts <= done + 1u);
 
-    const auto life = std::make_unique<Life>(files, std::chrono::seconds(30));
+    const auto life = std::make_unique<Life>(files);
     const RecoveryScanStatus status = life->sink->recovery_status();
     REQUIRE(!life->sink->fenced());
     REQUIRE(status == RecoveryScanStatus::Clean || status == RecoveryScanStatus::Recovered);
@@ -806,6 +843,7 @@ Expected unresolved(const char* posts, const char* frames) {
 //   closed <posts>
 //   init-store
 //   submit-until-killed                             never returns
+//   submit-and-kill <milliseconds>                  runs submit-until-killed in a child and kills it
 //   verify-after-kill                               prints orders=<n>
 int main(int argc, char** argv) {
     if (argc < 3) {
@@ -865,6 +903,10 @@ int main(int argc, char** argv) {
     if (action == "submit-until-killed") {
         arguments(0);
         return submit_until_killed(files);
+    }
+    if (action == "submit-and-kill") {
+        arguments(1);
+        return submit_and_kill(argv[0], files, std::chrono::milliseconds(std::stoll(argv[3])));
     }
     if (action == "verify-after-kill") {
         arguments(0);
