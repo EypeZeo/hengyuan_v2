@@ -38,6 +38,7 @@ python tools/closure_ledger_check.py --self-test
 - 2026-12-27（永久 418 冻结的操作员解除）：离线工具 `hy_freeze_clear` 凭 Owner 对明文请求的签名写入一条 `FreezeClear{OperatorAuthorized}`；控制面日志在追加与恢复时都拒绝不合法的解除。FI-013 仍为 `PARTIAL`，`result`、`gate_result` 不变，补证据并改写仍缺的部分；FI-012 不变（带等待的冻结不能由操作员解除）。只有临时密钥、本地存储与本地 TLS 服务器的证据，没有经历过真实封禁。
 - 2026-12-28（离线工具的 429/418 冻结）：`hy_operator_resolve` 结清订单前恢复控制面日志里的冻结，并把自己收到的写回同一份日志；6 个 `RateFreezeOperatorTool*` ctest 场景用工具的真实流程、真实客户端、本地 TLS 服务器与进程退出验证。FI-012、FI-013 仍为 `PARTIAL`，`result`、`gate_result` 不变，补证据并改写仍缺的部分。没有对真实端点验证。
 - 2026-12-29（标的编号的跨重启核对）：`--scope-run` 与 `--cancel-only` 的首次刷新按控制面日志记录的 `symbol_id` → 名字核对，改名、缺号或日志自相矛盾即拒绝启动。FI-039 仍为 `PARTIAL`，`result`、`gate_result` 不变，补证据并改写仍缺的部分。
+- 2026-12-31（下单得不到可用回复的端到端测试）：11 个 `SubmitFaultRepliesWire` 用例在本地 TLS 交易所上覆盖 5xx、`-1007`、读超时与连接中断。FI-006、FI-007 仍为 `PARTIAL`，`result`、`gate_result` 不变，补证据。没有对真实端点验证。
 - 2026-12-31（用户数据流回报路径的崩溃注入）：5 个 `OrderStreamCrash*` ctest 场景在回报帧前后以 `std::_Exit` 退出进程，再由新进程恢复。FI-031 仍为 `PARTIAL`，`result`、`gate_result` 不变，补证据。回报事件是本地构造的，没有对真实端点验证。
 - 2026-12-29（等待时长的记录与解除）：没有交易所时间的冻结在一个进程内等满后写入 `FreezeWaitSatisfied`，没有截止时刻的随即写 `FreezeClear{ConservativeWaitCompleted}`；控制面日志在追加与恢复时都拒绝不合法的证据，时间由写入进程的单调时钟量。FI-012、FI-013 仍为 `PARTIAL`，`result`、`gate_result` 不变；FI-012 补证据并改写说明。没有对真实端点验证。
 
@@ -868,8 +869,8 @@ result: NOT_RUN
 gate_result: BLOCKED
 baseline: 6cb56bd
 open: absent:native/include/hengyuan/binance_private_rest.hpp#-1007
-refs: test:native/tests/test_live_submit_orchestrator.cpp#SubmitTimeoutAmbiguous test:native/tests/test_live_submit_orchestrator.cpp#TimeoutPushesToReconcileRing test:native/tests/test_binance_private_rest.cpp#MalformedJsonIsNetworkError code:native/include/hengyuan/binance_private_rest.hpp#"Any non-2xx HTTP status is NetworkError"
-note: 任何非 2xx 与解析失败都折叠为 NetworkError，进入 Ambiguous 并推入对账环，不会重发——偏保守；唯一的例外是 HTTP 400 加 SUBMITPORT 规格 §4.4.1 白名单里的码（PR #382），那是确定的 Rejected，5xx 与 -1007 不在其内；代码里没有对 5xx 与 -1007 的显式区分，也没有“定向查询调度”的端到端测试。
+refs: test:native/tests/test_live_submit_orchestrator.cpp#SubmitTimeoutAmbiguous test:native/tests/test_live_submit_orchestrator.cpp#TimeoutPushesToReconcileRing test:native/tests/test_binance_private_rest.cpp#MalformedJsonIsNetworkError code:native/include/hengyuan/binance_private_rest.hpp#"Any non-2xx HTTP status is NetworkError" test:native/tests/test_submit_fault_replies_wire.cpp#Http503TimeoutCodeIsSettledByQuery test:native/tests/test_submit_fault_replies_wire.cpp#Http400TimeoutCodeIsNotARejection test:native/tests/test_submit_fault_replies_wire.cpp#NoAnswerBeforeTheReadTimeoutIsSettledByQuery
+note: 任何非 2xx 与解析失败都折叠为 NetworkError，进入 Ambiguous 并推入对账环，不会重发——偏保守；唯一的例外是 HTTP 400 加 SUBMITPORT 规格 §4.4.1 白名单里的码（PR #382），那是确定的 Rejected，5xx 与 -1007 不在其内；代码里没有对 5xx 与 -1007 的显式区分。2026-12-31 增加定向查询的端到端测试（真实 orchestrate_submit、组合 SubmitPort 与私有 REST 客户端、本地 TLS 交易所、poll_once 与持久优先对账发布器；持久端口是测试替身，对账时钟是虚拟的）：POST 得到 500、502、503、504、带 -1007 的 400、非 JSON 的 200 或读超时后，订单记为未知并占槽，同一意图被 DuplicateInFlight 拒绝；先后两次无用的查询回复（-2013、503）不写帧、不放槽；查询给出结果后只落定一次、成交计一次，POST 始终一次。
 ```
 
 ```ledger
@@ -884,8 +885,8 @@ result: NOT_RUN
 gate_result: BLOCKED
 baseline: 6cb56bd
 open: absent:native/include/hengyuan/kill_switch.hpp#disconnect
-refs: test:native/tests/test_live_submit_orchestrator.cpp#SubmitNetworkErrorAmbiguous test:native/tests/test_live_submit_orchestrator.cpp#NetworkErrorPushesToReconcileRing
-note: 网络错误被标记为可能已发送并推入对账环有单测；“进入断网熔断状态”不存在（熔断开关里没有断网相关的状态）。
+refs: test:native/tests/test_live_submit_orchestrator.cpp#SubmitNetworkErrorAmbiguous test:native/tests/test_live_submit_orchestrator.cpp#NetworkErrorPushesToReconcileRing test:native/tests/test_submit_fault_replies_wire.cpp#ADroppedConnectionIsSettledByQuery test:native/tests/test_submit_fault_replies_wire.cpp#ACutBodyIsSettledByQuery test:native/tests/test_submit_fault_replies_wire.cpp#BytesThatAreNotHttpAreSettledByQuery
+note: 网络错误被标记为可能已发送并推入对账环有单测；“进入断网熔断状态”不存在（熔断开关里没有断网相关的状态）。2026-12-31 增加端到端测试（test_submit_fault_replies_wire）：本地 TLS 交易所收下 POST 后直接断开、只发一半正文或发出非 HTTP 字节，订单都记为未知、不重发、按同一 clientOrderId 查询落定。断网熔断状态仍不存在。
 ```
 
 ```ledger
