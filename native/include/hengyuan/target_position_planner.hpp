@@ -128,6 +128,16 @@ class TargetPositionPlanner {
 public:
     explicit TargetPositionPlanner(const PlannerConfig& cfg) noexcept : cfg_(cfg) {}
 
+    // For a rule whose target depends on the price (constant_value_target.hpp). The cooldown is kept.
+    void set_target_qty_ticks(std::int64_t target_qty_ticks) noexcept { cfg_.target_qty_ticks = target_qty_ticks; }
+
+    // The strategy's own holding: the account total less what the operator declared is not ours. Never negative (spot cannot
+    // be short). A negative reserve is an invalid configuration and gives 0.
+    std::int64_t strategy_holding_ticks(std::int64_t base_total_ticks) const noexcept {
+        if (cfg_.base_reserve_ticks < 0 || base_total_ticks <= cfg_.base_reserve_ticks) return 0;
+        return base_total_ticks - cfg_.base_reserve_ticks;
+    }
+
     // The caller reports that a proposal derived at `bar_index` was NOT executed (operator
     // rejected it, it expired, or the order attempt failed). Re-planning is suppressed until
     // `cooldown_bars` further bars have closed, so a rejected prompt is not re-issued on every tick.
@@ -156,10 +166,7 @@ public:
             desired = static_cast<std::int64_t>(std::floor(static_cast<double>(cfg_.target_qty_ticks) * s));
         }
 
-        // The strategy's own holding: the account total less what the operator declared is not
-        // ours. Never negative (spot cannot be short).
-        std::int64_t actual = in.base_total_ticks - cfg_.base_reserve_ticks;
-        if (actual < 0) actual = 0;
+        const std::int64_t actual = strategy_holding_ticks(in.base_total_ticks);
 
         if (desired == actual) return PlannedIntent{PlannedSide::None, 0, PlanReason::AtTarget};
 

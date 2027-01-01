@@ -1124,6 +1124,12 @@ if(HY_BUILD_TESTS)
     hengyuan_set_warnings(test_target_position_planner)
     gtest_discover_tests(test_target_position_planner)
 
+    # hy_trader "strategy -> target position": constant-value rebalancing target, pure integer logic.
+    add_executable(test_constant_value_target tests/test_constant_value_target.cpp)
+    target_link_libraries(test_constant_value_target PRIVATE hengyuan_core GTest::gtest_main)
+    hengyuan_set_warnings(test_constant_value_target)
+    gtest_discover_tests(test_constant_value_target)
+
     # 批次 6 6b-0a: feed validity gate -- pure logic (header needs only <cstdint>), no Boost.
     add_executable(test_feed_validity_gate tests/test_feed_validity_gate.cpp)
     target_link_libraries(test_feed_validity_gate PRIVATE hengyuan_core GTest::gtest_main)
