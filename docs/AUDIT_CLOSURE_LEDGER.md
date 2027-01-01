@@ -791,7 +791,7 @@ gate_result: BLOCKED
 baseline: 9ed492c
 open: open:native/src/live_submit_preflight_harness.cpp#"scratch_store_cleanup.emplace(durable_audit_path);"
 refs: test:native/tests/test_live_submit_orchestrator.cpp#AuditWriteNotAckedAtIntentGate test:native/tests/test_live_submit_orchestrator.cpp#HappyPathDurableAuditSequence test:native/tests/test_live_submit_orchestrator.cpp#DurableAuditPortNotWiredFailsClosedAtIntentGate test:native/tests/test_durable_audit_sink.cpp#TornTailAfterAnIntentOnlyOrderLeavesAnOrphanNotACheckpoint test:native/tests/test_startup_recovery.cpp#AnIntentOnlyOrderIsNeitherRegisteredNorReconciledAndStartupReachesReady test:native/tests/test_live_submit_orchestrator.cpp#NothingIsSentWhenThePreparedAckFails pr:172@6a3cd87 test:native/CMakeLists.txt#OrderSubmitCrashAfterIntent test:native/CMakeLists.txt#OrderSubmitCrashAfterPrepared test:native/CMakeLists.txt#OrderSubmitForcedKill
-note: 发送前的意图落盘、写不进就不发单已有单测。2026-12-26 增加进程退出类崩溃测试（真实 orchestrate_submit、真实 DurableAuditSink 与其恢复扫描、apply_recovery、启动恢复与重连屏障；提交与查询端口是本地伪端口；退出方式是 std::_Exit，在依赖注入的端口里触发，不改生产代码）：Intent 落盘后退出，新进程回放为 Clean、只有一个 Intent 孤儿、零发送、零查询、启动恢复到 Ready，再重启一次结果相同。Prepared 落盘后、进入提交端口之前退出也属于“发送前”，但此时日志并不干净：进程分不清它和“已发送”，按设计恢复为 Ambiguous、零发送，查询得不到结果就一直未知，超过硬上限后持久升级人工，再重启仍不发单。2026-12-31 增加外部强杀测试 OrderSubmitForcedKill：子进程在持久日志上连续下单（本地伪端口，回复即成交），由 ctest 驱动按超时从外部强杀（POSIX 为 SIGKILL，Windows 为 TerminateProcess），杀的时刻不由子进程选；新进程核对每笔进过提交端口的订单都有已落盘的 Prepared、日志状态只会是 Clean 或 Recovered、至多一笔未结订单且经查询落定或保持未知、不重发。强杀不是断电：已写数据仍在操作系统缓存里；没有任何常驻进程在持久存储上运行启动恢复；还没有 CI 运行记录。
+note: 发送前的意图落盘、写不进就不发单已有单测。2026-12-26 增加进程退出类崩溃测试（真实 orchestrate_submit、真实 DurableAuditSink 与其恢复扫描、apply_recovery、启动恢复与重连屏障；提交与查询端口是本地伪端口；退出方式是 std::_Exit，在依赖注入的端口里触发，不改生产代码）：Intent 落盘后退出，新进程回放为 Clean、只有一个 Intent 孤儿、零发送、零查询、启动恢复到 Ready，再重启一次结果相同。Prepared 落盘后、进入提交端口之前退出也属于“发送前”，但此时日志并不干净：进程分不清它和“已发送”，按设计恢复为 Ambiguous、零发送，查询得不到结果就一直未知，超过硬上限后持久升级人工，再重启仍不发单。2026-12-31 增加外部强杀测试 OrderSubmitForcedKill：子进程在持久日志上连续下单（本地伪端口，回复即成交），由父进程到时从外部强杀并等它退出（POSIX 为 SIGKILL，Windows 为 TerminateProcess），杀的时刻不由子进程选；新进程核对每笔进过提交端口的订单都有已落盘的 Prepared、日志状态只会是 Clean 或 Recovered、至多一笔未结订单且经查询落定或保持未知、不重发。强杀不是断电：已写数据仍在操作系统缓存里；没有任何常驻进程在持久存储上运行启动恢复；还没有 CI 运行记录。
 ```
 
 ```ledger
@@ -807,7 +807,7 @@ gate_result: BLOCKED
 baseline: 9ed492c
 open: open:native/src/live_submit_preflight_harness.cpp#"scratch_store_cleanup.emplace(durable_audit_path);"
 refs: test:native/CMakeLists.txt#OrderSubmitCrashAfterSend test:native/CMakeLists.txt#OrderSubmitCrashAfterPrepared test:native/CMakeLists.txt#OrderSubmitForcedKill
-note: 2026-12-26 增加进程退出类崩溃测试：伪提交端口记下这次发送后以 std::_Exit 退出（没有任何回复到达调用方），新进程在同一存储上回放为 Recovered、订单 Ambiguous、占住在途槽位；对账屏障未对账前新订单与同一意图都被拒（NotReady），绕过屏障时同一意图仍被恢复出的槽位拒绝；按同一 clientOrderId 查询，查询无结果的两次重启都保持未知且日志一帧不增；只有查询给出 Filled 后才持久落定、释放槽位、成交计一次；提交端口自始至终只进入一次。交易所、查询与私网流都是脚本化的本地伪实现，没有对真实交易所验证；2026-12-31 增加外部强杀测试 OrderSubmitForcedKill：子进程在持久日志上连续下单（本地伪端口，回复即成交），由 ctest 驱动按超时从外部强杀（POSIX 为 SIGKILL，Windows 为 TerminateProcess），杀的时刻不由子进程选；新进程核对每笔进过提交端口的订单都有已落盘的 Prepared、日志状态只会是 Clean 或 Recovered、至多一笔未结订单且经查询落定或保持未知、不重发。强杀不是断电：已写数据仍在操作系统缓存里；没有常驻进程在持久存储上运行启动恢复（撤单专用模式之外）；还没有 CI 运行记录。
+note: 2026-12-26 增加进程退出类崩溃测试：伪提交端口记下这次发送后以 std::_Exit 退出（没有任何回复到达调用方），新进程在同一存储上回放为 Recovered、订单 Ambiguous、占住在途槽位；对账屏障未对账前新订单与同一意图都被拒（NotReady），绕过屏障时同一意图仍被恢复出的槽位拒绝；按同一 clientOrderId 查询，查询无结果的两次重启都保持未知且日志一帧不增；只有查询给出 Filled 后才持久落定、释放槽位、成交计一次；提交端口自始至终只进入一次。交易所、查询与私网流都是脚本化的本地伪实现，没有对真实交易所验证；2026-12-31 增加外部强杀测试 OrderSubmitForcedKill：子进程在持久日志上连续下单（本地伪端口，回复即成交），由父进程到时从外部强杀并等它退出（POSIX 为 SIGKILL，Windows 为 TerminateProcess），杀的时刻不由子进程选；新进程核对每笔进过提交端口的订单都有已落盘的 Prepared、日志状态只会是 Clean 或 Recovered、至多一笔未结订单且经查询落定或保持未知、不重发。强杀不是断电：已写数据仍在操作系统缓存里；没有常驻进程在持久存储上运行启动恢复（撤单专用模式之外）；还没有 CI 运行记录。
 ```
 
 ```ledger
@@ -823,7 +823,7 @@ gate_result: BLOCKED
 baseline: 9ed492c
 open: open:native/src/live_submit_preflight_harness.cpp#"scratch_store_cleanup.emplace(durable_audit_path);"
 refs: test:native/CMakeLists.txt#OrderSubmitCrashAfterPartialFillReply test:native/CMakeLists.txt#OrderSubmitCrashAfterFilledReply test:native/CMakeLists.txt#OrderSubmitForcedKill
-note: 2026-12-26 增加进程退出类崩溃测试：回复（部分成交 4/10，或全部成交）已到达、结果帧写入之前以 std::_Exit 退出，新进程恢复出的订单是 Ambiguous、没有交易所订单号与成交量；重启后按客户端订单号查询，把状态、累计成交与交易所订单号持久补全，成交只计一次；部分成交的订单保持占槽，再重启后从日志恢复出补全过的值并继续对账到终态，持仓不重复累计；提交端口只进入一次。查询端口是本地伪实现；2026-12-31 增加外部强杀测试 OrderSubmitForcedKill：子进程在持久日志上连续下单（本地伪端口，回复即成交），由 ctest 驱动按超时从外部强杀（POSIX 为 SIGKILL，Windows 为 TerminateProcess），杀的时刻不由子进程选；新进程核对每笔进过提交端口的订单都有已落盘的 Prepared、日志状态只会是 Clean 或 Recovered、至多一笔未结订单且经查询落定或保持未知、不重发。强杀不是断电：已写数据仍在操作系统缓存里；还没有 CI 运行记录。
+note: 2026-12-26 增加进程退出类崩溃测试：回复（部分成交 4/10，或全部成交）已到达、结果帧写入之前以 std::_Exit 退出，新进程恢复出的订单是 Ambiguous、没有交易所订单号与成交量；重启后按客户端订单号查询，把状态、累计成交与交易所订单号持久补全，成交只计一次；部分成交的订单保持占槽，再重启后从日志恢复出补全过的值并继续对账到终态，持仓不重复累计；提交端口只进入一次。查询端口是本地伪实现；2026-12-31 增加外部强杀测试 OrderSubmitForcedKill：子进程在持久日志上连续下单（本地伪端口，回复即成交），由父进程到时从外部强杀并等它退出（POSIX 为 SIGKILL，Windows 为 TerminateProcess），杀的时刻不由子进程选；新进程核对每笔进过提交端口的订单都有已落盘的 Prepared、日志状态只会是 Clean 或 Recovered、至多一笔未结订单且经查询落定或保持未知、不重发。强杀不是断电：已写数据仍在操作系统缓存里；还没有 CI 运行记录。
 ```
 
 ```ledger
