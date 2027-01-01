@@ -40,6 +40,7 @@ python tools/closure_ledger_check.py --self-test
 - 2026-12-29（标的编号的跨重启核对）：`--scope-run` 与 `--cancel-only` 的首次刷新按控制面日志记录的 `symbol_id` → 名字核对，改名、缺号或日志自相矛盾即拒绝启动。FI-039 仍为 `PARTIAL`，`result`、`gate_result` 不变，补证据并改写仍缺的部分。
 - 2026-12-31（下单得不到可用回复的端到端测试）：11 个 `SubmitFaultRepliesWire` 用例在本地 TLS 交易所上覆盖 5xx、`-1007`、读超时与连接中断。FI-006、FI-007 仍为 `PARTIAL`，`result`、`gate_result` 不变，补证据。没有对真实端点验证。
 - 2026-12-31（用户数据流回报路径的崩溃注入）：5 个 `OrderStreamCrash*` ctest 场景在回报帧前后以 `std::_Exit` 退出进程，再由新进程恢复。FI-031 仍为 `PARTIAL`，`result`、`gate_result` 不变，补证据。回报事件是本地构造的，没有对真实端点验证。
+- 2026-12-31（闸门判定表触发范围）：FI-041 改判 `IMPLEMENTED`、`PASS`，门禁通过；依据是 PR #440 与主干 CI Python 运行 53098838499。
 - 2026-12-29（等待时长的记录与解除）：没有交易所时间的冻结在一个进程内等满后写入 `FreezeWaitSatisfied`，没有截止时刻的随即写 `FreezeClear{ConservativeWaitCompleted}`；控制面日志在追加与恢复时都拒绝不合法的证据，时间由写入进程的单调时钟量。FI-012、FI-013 仍为 `PARTIAL`，`result`、`gate_result` 不变；FI-012 补证据并改写说明。没有对真实端点验证。
 
 本次只同步合同说明；本表与蓝图状态一致性仍由下列核对工具验证，不能用文档合并关闭未执行的故障用例。
@@ -215,7 +216,7 @@ Code 与 Contract 两段永不可 `NA`。仓库至今没有任何真实或测试
 | **FI-038** | PRE_D3 | L1 | PARTIAL | NOT_RUN | BLOCKED | 6cb56bd |
 | **FI-039** | PRE_D3 | L1 | PARTIAL | NOT_RUN | BLOCKED | 9ed492c |
 | **FI-040** | PRE_D3 | L1 | IMPLEMENTED | PASS | PASS | a0a7eed |
-| **FI-041** | PRE_D3 | L0 | PARTIAL | NOT_RUN | BLOCKED | 6cb56bd |
+| **FI-041** | PRE_D3 | L0 | IMPLEMENTED | PASS | PASS | 6cb56bd |
 | **FI-042** | PRE_D3 | L1 | PARTIAL | NOT_RUN | BLOCKED | 6cb56bd |
 | **FI-043** | PRE_D3 | L1 | PARTIAL | NOT_RUN | BLOCKED | ca6ac64 |
 | **FI-044** | PRE_OWNER_LIVE | L1 | NOT_TESTABLE_YET | NOT_RUN | BLOCKED | 6cb56bd |
@@ -238,11 +239,11 @@ Code 与 Contract 两段永不可 `NA`。仓库至今没有任何真实或测试
 
 | 门禁标签 | 适用用例 | IMPLEMENTED | PARTIAL | NOT_TESTABLE_YET | 门禁结果 |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| PRE_D3 | 38 | 5 | 28 | 5 | BLOCKED |
+| PRE_D3 | 38 | 6 | 27 | 5 | BLOCKED |
 | PRE_OWNER_LIVE | 16 | 0 | 8 | 8 | BLOCKED |
 | CANARY | 6 | 0 | 0 | 6 | BLOCKED |
 
-故障用例计数：NOT_TESTABLE_YET 19，PARTIAL 36，IMPLEMENTED 5，合计 60，其中门禁 PASS 5 条。
+故障用例计数：NOT_TESTABLE_YET 19，PARTIAL 35，IMPLEMENTED 6，合计 60，其中门禁 PASS 6 条。
 <!-- overview:end -->
 
 ## 3 复验发现（与蓝图原文不一致之处）
@@ -257,7 +258,7 @@ Code 与 Contract 两段永不可 `NA`。仓库至今没有任何真实或测试
 8. **Sanitizer 凭据。** run `37258555091`（`CI Native Sanitizers`，定时触发，提交 `d401ed78e`）三个作业全部成功：ASan+UBSan 28.5 分钟（上限 90）；TSan 1.0 分钟（上限 25，只构建十个并发目标，构建 25 秒、并发测试 3 秒，随后两个负控步骤均成功，即 TSan 报出了被注入的竞争）；ARM64 1.4 分钟。同一 workflow 的 run `35556436339`、`34801501343`、`34078573391` 是被取消的，`36810545639` 是失败的（TSan 负控当时依赖调度）；它们不是证据，`--online` 会先用这四个真实 run 证明核对工具拒收它们。
 9. **批 2：45 条故障用例没有一条能通过门禁。** 复验后 `PARTIAL` 20、`NOT_TESTABLE_YET` 25、`IMPLEMENTED` 0；三个门禁标签（`PRE_D3` 28 条、`PRE_OWNER_LIVE` 13 条、`CANARY` 4 条）全部 `BLOCKED`。
 10. **批 2 改判六条（`NOT_TESTABLE_YET` → `PARTIAL`）**，每条都有直接断言其不变量一部分的单测：FI-005（`/dev/full` 真实写入失败被分类为 DiskFull 且接收器栅栏）、FI-008（重复成交事件不重复累计）、FI-010（序号缺口检出并重同步）、FI-016（非 TRADING 标的拒绝新订单；撤单一半不存在）、FI-034（撤单中直接转成交、非法回退被拒）、FI-038（容量耗尽后失败关闭、持续接受的订单不耗尽注册表）。其余 39 条状态不变，但“尚未”的断言都改成了可失败的引用。
-11. **FI-041 不关闭。** 出路已落地并实测（纯文档 PR 都得到四个 gate；探针 #140 证明红色 PR 被平台拒绝合并），缺的是闸门判定表的入库回归测试：PR #137 时的 304 种输入自测只在一次性本地脚本里，仓库里没有对应文件。**2026-12-26 更新**：回归测试已入库（`py_core/tests/test_ci_gate_decision_table.py`），仍不关闭：只改另外三个 workflow 的 PR 不会触发它。
+11. **FI-041 不关闭。** 出路已落地并实测（纯文档 PR 都得到四个 gate；探针 #140 证明红色 PR 被平台拒绝合并），缺的是闸门判定表的入库回归测试：PR #137 时的 304 种输入自测只在一次性本地脚本里，仓库里没有对应文件。**2026-12-26 更新**：回归测试已入库（`py_core/tests/test_ci_gate_decision_table.py`），仍不关闭：只改另外三个 workflow 的 PR 不会触发它。**2026-12-31 再更新**：触发范围已补齐并在主干运行成功，FI-041 改判 `IMPLEMENTED`。
 12. **系统性发现。** 撤单只有单笔、由操作员启动的路径：私有 REST 客户端有 DELETE，`live_submit_preflight_harness --cancel-only` 持 Owner 授权每次运行至多发出一次；交易进程（`--scope-run`）没有自动撤单，也没有批量撤单与看门狗（FI-016、FI-034 的共同缺口）；启动恢复状态机只被预检线束运行（M5b-1 起；临时存储、不含上一次运行的订单，线束自述“不是恢复路径”），没有在持久存储上运行的进程（FI-001、FI-004、FI-022 共同的缺口）；`check_clock_skew` 在复验基线 `6cb56bd` 时零生产调用点（FI-015、FI-040），已于 2026-10-11 随 PR #165 接到 `sync_clock` 的发布路径；“对账屏障”只被预检线束运行（FI-002、FI-003、FI-009、FI-043 共同的缺口；私网流迁移 M3a/M3b 之后，重连屏障与扫描传输以库的形式存在，M5b-1 起预检线束经流水线运行它们，对本地回环服务端证明过，没有对交易所运行过，也没有强杀重启，缺口仍在）。**更正（2026-12-27）：** 上文说启动恢复没有在持久存储上运行过、对账屏障没有对交易所运行过、没有强杀重启，这三点已过时：`--scope-run` 在持久存储上运行启动恢复与屏障；2026-12-21 的 Testnet 人工演练（`docs/drills/2026-12-20-order-side-testnet.md` 第四次运行）用 `taskkill /F` 强制结束后重启同一存储，恢复出 1 笔挂单，sweep 完成，屏障为 `Reconciled`。范围限于这一次人工演练：单账户、单交易对、单笔挂单，重启期间订单状态没有变化；生产环境没有运行过，运行恢复的仍只有这个线束。
 13. **批 3（蓝图 v2.8.0，主干 `58b60d0`）：新增 12 条故障用例同样没有一条能通过门禁。** FI-056、FI-057 判 `PARTIAL`（理由见各自的 note），其余 10 条判 `NOT_TESTABLE_YET`；注册表合计 57 条：`PARTIAL` 24、`NOT_TESTABLE_YET` 29、`IMPLEMENTED` 4，门禁 PASS 仍为 4 条（FI-032、FI-033、FI-037、FI-040）。各条的门禁登记与验证级别依据蓝图 `7.1` 在 v2.8.0 写明的释义（待 R-17 确认）；FI-048、FI-050 偏离输入报告的首个门禁标签，理由见蓝图 `附录 B` 的 B.2。
 14. **补登 FI-058（POST 回复的状态集与成交量不自洽），判 `PARTIAL`（2026-11-11，主干 `1e104d7`）。** 缺口来自 2026-11-09 审计分诊核实时的发现（蓝图附录 D 的 L-54），PR #241 关闭了它的代码一侧：解析器与编排器守卫都有单测，真实日志上一份过期回复之后重开恢复为 `Recovered`；没有强杀注入，也从未对真实交易所观察过这类回复。注册表合计 58 条：`PARTIAL` 25、`NOT_TESTABLE_YET` 29、`IMPLEMENTED` 4，门禁 PASS 仍为 4 条。
@@ -1410,13 +1411,12 @@ gate_tag: PRE_D3
 scope: 全部
 stage: 0
 level: L0
-status: PARTIAL
-result: NOT_RUN
-gate_result: BLOCKED
+status: IMPLEMENTED
+result: PASS
+gate_result: PASS
 baseline: 6cb56bd
-open: absent:.github/workflows/*.yml#test_ci_gate_decision_table
-refs: code:.github/workflows/ci-native.yml#"native: gate" code:.github/workflows/ci-python.yml#"py_core: gate" code:.github/workflows/ci-recorder.yml#"recorder: gate" code:.github/workflows/ci-spec-verification.yml#"spec: gate" pr:137@e75316caf pr:139@37226fe48 doc:docs/REQUIRED_CHECKS_RUNBOOK.md#gate test:py_core/tests/test_ci_gate_decision_table.py#test_the_gate_passes_in_exactly_the_two_situations_it_is_meant_to test:py_core/tests/test_ci_gate_decision_table.py#test_the_gate_reports_on_every_pull_request_and_watches_every_job test:py_core/tests/test_ci_gate_decision_table.py#test_a_change_to_any_gated_workflow_runs_this_file
-note: 出路已落地并实测：纯文档 PR（#139、#141、#142、#150）都得到四个 gate 与五项 CodeQL，被守护作业为 skipped；探针 #140 证明红色 PR 被平台拒绝合并。2026-12-26 闸门的判定表有了入库的回归测试：从四个 workflow 里取出闸门脚本，用 bash 跑遍各作业结果与路径判定的组合，每个闸门恰有两种通过；同时钉住 PR 触发不带路径过滤、闸门总是运行、不在闸门内的作业只有 Owner 决定留在外面的 windows-msvc。2026-12-31 `py_core: changes` 的匹配式与 `push.paths` 加入另外三个带 gate 的 workflow，只改其中任一个的 PR 也会运行这份测试，测试里有一条钉住这一点。未关闭是因为这一改动还没有主干上的成功运行记录。
+refs: code:.github/workflows/ci-native.yml#"native: gate" code:.github/workflows/ci-python.yml#"py_core: gate" code:.github/workflows/ci-recorder.yml#"recorder: gate" code:.github/workflows/ci-spec-verification.yml#"spec: gate" pr:137@e75316caf pr:139@37226fe48 doc:docs/REQUIRED_CHECKS_RUNBOOK.md#gate test:py_core/tests/test_ci_gate_decision_table.py#test_the_gate_passes_in_exactly_the_two_situations_it_is_meant_to test:py_core/tests/test_ci_gate_decision_table.py#test_the_gate_reports_on_every_pull_request_and_watches_every_job test:py_core/tests/test_ci_gate_decision_table.py#test_a_change_to_any_gated_workflow_runs_this_file pr:440@eb2ed85 run:"53098838499@eb2ed8589/ci-python.yml[pytest]"
+note: 出路已落地并实测：纯文档 PR（#139、#141、#142、#150）都得到四个 gate 与五项 CodeQL，被守护作业为 skipped；探针 #140 证明红色 PR 被平台拒绝合并。2026-12-26 闸门的判定表有了入库的回归测试：从四个 workflow 里取出闸门脚本，用 bash 跑遍各作业结果与路径判定的组合，每个闸门恰有两种通过；同时钉住 PR 触发不带路径过滤、闸门总是运行、不在闸门内的作业只有 Owner 决定留在外面的 windows-msvc。2026-12-31 `py_core: changes` 的匹配式与 `push.paths` 覆盖另外三个带 gate 的 workflow（PR #440，合并提交 `eb2ed85`），主干 CI Python 运行成功，四个闸门的判定表在任一闸门改动时都会检查。`native: windows-msvc` 按 Owner 2026-11-28 的决定不在闸门内（见 P2-009）。
 ```
 
 ```ledger
