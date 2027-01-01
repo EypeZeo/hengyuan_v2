@@ -252,7 +252,9 @@ struct Life {
     bool recovery_applied{false};
     std::int64_t clock_ms{1'000};  // the barrier's and the reconcile loop's monotonic clock
 
-    explicit Life(const Files& f) : files(f) {
+    // lock_wait: only for the start after a forced kill. TerminateProcess returns before the dead process's handles are closed (a flush in
+    // flight finishes first), and until then the store cannot be opened: the product refuses to start on it, which is right.
+    explicit Life(const Files& f, std::chrono::milliseconds lock_wait = std::chrono::milliseconds{0}) : files(f) {
         for (std::size_t i = 0; i < kek.size(); ++i) kek[i] = static_cast<std::byte>(0x31u + i);
         keys = std::make_unique<KeyRing>(std::span<const std::byte, kKekSize>(kek.data(), kek.size()));
         std::array<std::byte, 32> plaintext{};
@@ -260,7 +262,13 @@ struct Life {
         WrappedKeyRecord wrapped{};
         REQUIRE(keys->add_key(kKeyId, std::span<const std::byte>(plaintext), wrapped) == KeyRingAddStatus::Ok);
 
+        const auto open_deadline = std::chrono::steady_clock::now() + lock_wait;
         sink = std::make_unique<DurableAuditSink>(files.log().string(), *keys, kKeyId);
+        while (!sink->is_open() && std::chrono::steady_clock::now() < open_deadline) {
+            sink.reset();
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            sink = std::make_unique<DurableAuditSink>(files.log().string(), *keys, kKeyId);
+        }
         REQUIRE(sink->is_open());
         REQUIRE(!sink->fenced());
         audit_port.sink = sink.get();
@@ -480,7 +488,7 @@ int verify_after_kill(const Files& files) {
     const auto done = static_cast<std::uint32_t>(count_lines(files.done()));
     REQUIRE(done <= posts && posts <= done + 1u);
 
-    const auto life = std::make_unique<Life>(files);
+    const auto life = std::make_unique<Life>(files, std::chrono::seconds(30));
     const RecoveryScanStatus status = life->sink->recovery_status();
     REQUIRE(!life->sink->fenced());
     REQUIRE(status == RecoveryScanStatus::Clean || status == RecoveryScanStatus::Recovered);
