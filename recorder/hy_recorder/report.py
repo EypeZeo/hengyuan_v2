@@ -114,7 +114,9 @@ def _event_time_ms(payload: bytes) -> int | None:
     return None
 
 
-def build_report(root: Path, *, sample_every: int = 20) -> dict[str, Any]:
+def build_report(root: Path, *, sample_every: int = 20, stream_days: float | None = None) -> dict[str, Any]:
+    """``stream_days`` limits the one expensive part, decoding records for the per-stream rates and clock
+    offsets, to the segments of the last N days; everything else always covers the whole lake."""
     root = Path(root)
     ledger = Ledger.read_all(root)
     manifest = Manifest(root)
@@ -150,9 +152,13 @@ def build_report(root: Path, *, sample_every: int = 20) -> dict[str, Any]:
     counts: Counter[str] = Counter()
     t_range: dict[str, list[int]] = {}
     offsets: dict[str, list[float]] = defaultdict(list)
+    since = last_t - stream_days * 86400 * US if stream_days is not None and last_t is not None else None
     for name, ev in sorted(live.items()):
         path = root / name
         if not path.exists() or ev.get("cls") in ("snapshot", "ref"):
+            continue
+        seg_last = (ev.get("last") or {}).get("t")
+        if since is not None and isinstance(seg_last, int) and seg_last < since:
             continue
         for line in SegmentReader(path).lines():
             try:
@@ -230,6 +236,7 @@ def build_report(root: Path, *, sample_every: int = 20) -> dict[str, Any]:
             "stopped": disk.get("stopped"),
         },
         "streams": streams,
+        "stream_days": stream_days,
         "connections": {
             "opens_per_connection": dict(per_conn),
             "close_reasons": dict(closes),
@@ -322,7 +329,7 @@ def render_text(rep: dict[str, Any]) -> str:
         ),
         "disk now: free %s GB, runway %s h, stopped=%s"
         % (rep["disk_now"]["free_gb"], rep["disk_now"]["runway_hours"], rep["disk_now"]["stopped"]),
-        "streams:",
+        "streams:" if rep["stream_days"] is None else "streams (last %g days):" % rep["stream_days"],
     ]
     for name, s in rep["streams"].items():
         d = s["recv_minus_event_ms"]

@@ -6,6 +6,7 @@ import copy
 import json
 import os
 import subprocess
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -478,7 +479,7 @@ def test_a_verify_that_passed_is_recorded_even_when_the_run_is_killed_before_it_
     assert state["last_verify_utc"] == NOW.isoformat()
     # the rest of the run did not happen
     assert "last_success_utc" not in state
-    assert not (tmp_path / "logs" / "latest.txt").exists()
+    assert "no result yet" in (tmp_path / "logs" / "latest.txt").read_text()
     assert not (tmp_path / "logs" / "maint.lock").exists()  # and the lock is released
     # the next run, an hour later, does not verify again: it is not due
     fakes2 = Fakes()
@@ -498,6 +499,79 @@ def test_a_verify_that_failed_is_not_recorded_early_and_stays_due(tmp_path):
         run(tmp_path, fakes)
     state_path = tmp_path / "logs" / "state.json"
     assert not state_path.exists() or "last_verify_utc" not in json.loads(state_path.read_text())
+
+
+def _killed_in_the_verify(fakes):
+    def verify(cfg):
+        raise _Killed()
+
+    fakes.verify = verify
+    return fakes
+
+
+def test_a_run_killed_in_its_verify_has_already_written_what_it_knew(tmp_path):
+    # 2026-12-04 to 2026-12-31: every run was killed by the scheduler, latest.txt stayed at 12-04
+    fakes = _killed_in_the_verify(Fakes())
+    fakes.probe_result = with_probe(ledger={"events_24h": {"STREAM_STALL": 2}})
+    with pytest.raises(_Killed):
+        run(tmp_path, fakes)
+    logs = tmp_path / "logs"
+    status = json.loads((logs / "status.json").read_text())
+    assert status["verify_running"] is True and status["level"] == WARN
+    assert [f["code"] for f in status["findings"]] == ["STREAM_STALL"]
+    assert "fetched" in (logs / "latest.txt").read_text()
+    state = json.loads((logs / "state.json").read_text())
+    assert state["last_run_utc"] == state["verify_started_utc"] == NOW.isoformat()
+    assert "last_success_utc" not in state and "last_verify_utc" not in state
+
+    # the next run says so, verifies, and after that the matter is closed
+    fakes = Fakes()
+    _, code = run(tmp_path, fakes, now=NOW + timedelta(days=1))
+    status = json.loads((logs / "status.json").read_text())
+    assert code == 1 and "verify" in fakes.calls and status["verify_running"] is False
+    assert "VERIFY_INTERRUPTED" in [f["code"] for f in status["findings"]]
+    assert "verify_started_utc" not in json.loads((logs / "state.json").read_text())
+    _, code = run(tmp_path, Fakes(), now=NOW + timedelta(days=2))
+    assert code == 0
+
+
+def test_a_failed_verify_stays_critical_while_the_next_one_runs_or_is_killed(tmp_path):
+    fakes = Fakes()
+    fakes.verify_result = {"ok": False, "result": "RESULT: FAIL (FAIL=2 WARN=0 INFO=0)", "text": "bad\n"}
+    run(tmp_path, fakes)
+    with pytest.raises(_Killed):
+        run(tmp_path, _killed_in_the_verify(Fakes()), now=NOW + timedelta(days=1))
+    status = json.loads((tmp_path / "logs" / "status.json").read_text())
+    assert status["level"] == CRIT
+    assert any(f["code"] == "VERIFY_FAIL" and "last finished verify" in f["msg"] for f in status["findings"])
+    run(tmp_path, Fakes(), now=NOW + timedelta(days=2))
+    assert "last_verify_failed" not in json.loads((tmp_path / "logs" / "state.json").read_text())
+
+
+def test_failures_are_counted_once_even_though_the_state_is_written_twice(tmp_path):
+    fakes = Fakes()
+    fakes.pull_exc = RuntimeError("ssh exit 255")
+    run(tmp_path, fakes)
+    state = json.loads((tmp_path / "logs" / "state.json").read_text())
+    assert "verify" in fakes.calls and state["consecutive_pull_failures"] == 1
+
+
+def test_a_live_run_keeps_its_lock_fresh(tmp_path, monkeypatch):
+    monkeypatch.setattr(maint, "LOCK_TOUCH_S", 0.01)
+    fakes = Fakes()
+    lock = tmp_path / "logs" / "maint.lock"
+
+    def long_verify(cfg):
+        os.utime(lock, (0, 0))
+        deadline = time.monotonic() + 10
+        while lock.stat().st_mtime == 0 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert lock.stat().st_mtime > 0
+        return fakes.verify_result
+
+    fakes.verify = long_verify
+    _, code = run(tmp_path, fakes)
+    assert code == 0 and not lock.exists()
 
 
 def test_a_second_run_is_refused_while_the_lock_is_fresh_and_a_stale_lock_is_taken_over(tmp_path):

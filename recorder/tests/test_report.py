@@ -236,3 +236,17 @@ def test_report_on_an_empty_directory_does_not_crash(tmp_path):
     rep = build_report(tmp_path)
     assert rep["streams"] == {} and rep["storage"]["sealed_segments"] == 0 and rep["runs"] == []
     assert isinstance(render_text(rep), str)
+
+
+def test_stream_days_limits_the_decoding_and_nothing_else(tmp_path):
+    b = LakeBuilder(tmp_path)
+    gen = b.open_conn("spot_trade", [SPOT_TRADE])
+    for day in range(5):
+        for i in range(10):
+            b.record("spot", "trade", SPOT_TRADE, trade_with_offset(b, day * 10 + i, 5.0), gen)
+        b.clock.advance(86400)
+    b.stop()
+    full, recent = build_report(tmp_path), build_report(tmp_path, stream_days=1.5)
+    assert full["streams"][SPOT_TRADE]["records"] == 50 and recent["streams"][SPOT_TRADE]["records"] == 20
+    assert recent["storage"] == full["storage"] and recent["connections"] == full["connections"]
+    assert "streams (last 1.5 days):" in render_text(recent) and "streams:" in render_text(full)

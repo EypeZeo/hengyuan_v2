@@ -33,13 +33,23 @@ D:\My_Projects\hengyuan_ops\d0\
 
 1. `pull`：镜像宿主机上已封存的段，逐段校验大小与 SHA-256，**之后**才回执（宿主机凭回执才清理）。
 2. 只读探测宿主机（`hostprobe.py` 经 ssh 标准输入送过去，不写任何东西）：服务状态与重启数、磁盘、保留与驱逐、未回执积压、最近 24 小时账本事件（`latest.txt` 里 `rotations …` 与 `unplanned closes …` 两行是计划轮换与非计划断连的次数和重连空洞范围，只是事实，超过阈值才成告警）、时钟同步、内存、journal、同机服务。
-3. 本地空间检查。
-4. **每 7 天**对整个数据湖做一次完整 `verify`（含哈希）并保存 `report`。`verify` 没通过时不更新“上次验证”时间，所以失败期间**每次**维保都会重跑整湖验证（约 1.5 小时）；已确认的缺口（见下文“已知缺口确认”）让它恢复成每周一次。
+3. 本地空间检查，然后**先写一版** `latest.txt`、`status.json` 与 `state.json`。到期要做整湖验证时，这一版带一行 `verify: started, no result yet`；验证途中被计划任务上限或关机打断，也能看到当天的拉取与宿主机状态，下一次运行会报 `VERIFY_INTERRUPTED`。
+4. **每 7 天**对整个数据湖做一次 `verify` 并保存 `report`。`verify` 没通过时不更新“上次验证”时间，所以失败期间**每次**维保都会再验证；已确认的缺口（见下文“已知缺口确认”）让它恢复成每周一次。耗时见下文“整湖验证的检查点”。`report` 的逐流速率只解码最近 2 天（`maint.json` 的 `report_stream_days`），其余部分仍覆盖整个数据湖。
 5. 写 `logs\latest.txt`（给人看）、`logs\status.json`（给程序看）、当次完整日志；退出码 0 正常、1 WARN、2 CRIT（计划任务的“上次运行结果”就是它）。
 
 日志只保留 60 天，维保不会删除任何数据。
 
 计划任务用 `pythonw.exe`（无控制台）运行。无控制台的进程每启动一个控制台子进程（`ssh.exe`），系统就给它新开一个黑窗口，一次 pull 逐段一个 `ssh` 就是几百个窗口闪现又关闭。所以本机所有 `ssh` 子进程都必须经 `hy_recorder/winproc.py` 的 `run_hidden` / `popen_hidden` 启动（`CREATE_NO_WINDOW`，非 Windows 上无副作用）；新增 `ssh` 调用点不要直接用 `subprocess.run`。
+
+## 整湖验证的检查点
+
+数据湖只增不减，封存的段不再变化，所以每次从头重放全部记录会越来越慢：2026-12 底已超过 8 小时，加上 `report` 超过计划任务的 10 小时上限，运行被强制结束，`latest.txt` 从 12-04 起一直没有更新。
+
+- 重放到“已稳定的日子”为止的状态存在 `logs\verify-checkpoint.bin`，之后只重放最新两天和新到的段。结论与从头重放相同（`tests/test_verify_checkpoint.py` 在一个逐步变大的湖上逐阶段比对）。
+- **哈希不省**：每一段每次都对清单重算 SHA-256。
+- 最近 14 天内缺段号（拉取中断），或文件与清单不符时，检查点停在那一天之前，不会越过去。
+- 换了验证器代码、清单里已覆盖的段变了、检查点文件损坏：自动作废并从头重放。从头重放每 7 天数据存一次进度，被打断后接着做。
+- 删掉 `verify-checkpoint.bin` 随时安全，只是下一次要从头重放。手动跑：`python -m hy_recorder verify --root <数据湖> --checkpoint <logs>\verify-checkpoint.bin`。
 
 ## 告警与处置
 
@@ -70,7 +80,8 @@ D:\My_Projects\hengyuan_ops\d0\
 | `JOURNAL_VOLATILE` / `JOURNAL_BIG` | WARN | journal 又不持久了 / 超过 250 MB（上限 200 MB） | 检查 `/etc/systemd/journald.conf.d/50-hy-persistent.conf` 与 `/var/log/journal` |
 | `COTENANT_DOWN` | WARN | `x-ui`、`xray` 或 `fail2ban` 没在运行 | 不是录制器的服务，但说明宿主机出了问题；别动它们，告诉机主 |
 | `VERIFY_FAIL` | CRIT | 周验证发现完整性或连续性失败 | 看 `verify-*.txt`；先判断是数据损坏还是已知空洞（轮换、重启）未被账本解释；若查明是交易所侧的单次丢包，按下文“已知缺口确认”写一条确认（完整性类失败不能确认，要修数据） |
-| `LOCAL_DISK_LOW` | WARN <40 GB，CRIT <15 GB | 本机放数据湖的盘 | 数据湖每天约 +0.6 GB；腾空间或把整个数据湖搬到更大的盘（改 `maint.json`） |
+| `VERIFY_INTERRUPTED` | WARN | 上一次整湖验证开始后没有结束 | 看计划任务的时间上限和当时是否关机；验证会从检查点的进度继续，连续出现就查为什么这么慢 |
+| `LOCAL_DISK_LOW` | WARN <40 GB，CRIT <15 GB | 本机放数据湖的盘 | 数据湖每天约 +1.4 GB（2026-12 实测，BTC 与 ETH）；腾空间或把整个数据湖搬到更大的盘（改 `maint.json`） |
 | `NO_RECENT_SUCCESS` | CRIT | 48 小时没有成功的运行，且这次也失败 | 计划任务没在跑或一直失败：看任务的“上次运行结果”与 `logs\` |
 
 ## 已知缺口确认（`acks.jsonl`）
