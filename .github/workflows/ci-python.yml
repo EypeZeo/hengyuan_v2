@@ -23,6 +23,10 @@ on:
     paths:
       - 'py_core/**'
       - '.github/workflows/ci-python.yml'
+      # The other three gated workflows (FI-041): py_core/tests runs the decision table of all four `gate` scripts.
+      - '.github/workflows/ci-native.yml'
+      - '.github/workflows/ci-recorder.yml'
+      - '.github/workflows/ci-spec-verification.yml'
   pull_request:
     branches: [master]
     # no `paths:` on purpose: the `changes` job below decides, so the `gate` job always reports
@@ -54,7 +58,7 @@ jobs:
         id: decide
         env:
           EVENT: ${{ github.event_name }}
-          PATTERN: '^(py_core/|\.github/workflows/ci-python\.yml$)'
+          PATTERN: '^(py_core/|\.github/workflows/ci-(native|python|recorder|spec-verification)\.yml$)'
         run: |
           set -euo pipefail
           if [ "$EVENT" != "pull_request" ]; then

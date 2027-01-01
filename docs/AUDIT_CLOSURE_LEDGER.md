@@ -1414,8 +1414,8 @@ result: NOT_RUN
 gate_result: BLOCKED
 baseline: 6cb56bd
 open: absent:.github/workflows/*.yml#test_ci_gate_decision_table
-refs: code:.github/workflows/ci-native.yml#"native: gate" code:.github/workflows/ci-python.yml#"py_core: gate" code:.github/workflows/ci-recorder.yml#"recorder: gate" code:.github/workflows/ci-spec-verification.yml#"spec: gate" pr:137@e75316caf pr:139@37226fe48 doc:docs/REQUIRED_CHECKS_RUNBOOK.md#gate test:py_core/tests/test_ci_gate_decision_table.py#test_the_gate_passes_in_exactly_the_two_situations_it_is_meant_to test:py_core/tests/test_ci_gate_decision_table.py#test_the_gate_reports_on_every_pull_request_and_watches_every_job
-note: 出路已落地并实测：纯文档 PR（#139、#141、#142、#150）都得到四个 gate 与五项 CodeQL，被守护作业为 skipped；探针 #140 证明红色 PR 被平台拒绝合并。2026-12-26 闸门的判定表有了入库的回归测试：从四个 workflow 里取出闸门脚本，用 bash 跑遍各作业结果与路径判定的组合，每个闸门恰有两种通过；同时钉住 PR 触发不带路径过滤、闸门总是运行、不在闸门内的作业只有 Owner 决定留在外面的 windows-msvc。未关闭是因为 CI 只在 `py_core/**` 或 `ci-python.yml` 变化时运行这份测试：只改另外三个 workflow 的 PR 不会触发它，须手动运行；要每个 PR 都运行就得改 workflow。
+refs: code:.github/workflows/ci-native.yml#"native: gate" code:.github/workflows/ci-python.yml#"py_core: gate" code:.github/workflows/ci-recorder.yml#"recorder: gate" code:.github/workflows/ci-spec-verification.yml#"spec: gate" pr:137@e75316caf pr:139@37226fe48 doc:docs/REQUIRED_CHECKS_RUNBOOK.md#gate test:py_core/tests/test_ci_gate_decision_table.py#test_the_gate_passes_in_exactly_the_two_situations_it_is_meant_to test:py_core/tests/test_ci_gate_decision_table.py#test_the_gate_reports_on_every_pull_request_and_watches_every_job test:py_core/tests/test_ci_gate_decision_table.py#test_a_change_to_any_gated_workflow_runs_this_file
+note: 出路已落地并实测：纯文档 PR（#139、#141、#142、#150）都得到四个 gate 与五项 CodeQL，被守护作业为 skipped；探针 #140 证明红色 PR 被平台拒绝合并。2026-12-26 闸门的判定表有了入库的回归测试：从四个 workflow 里取出闸门脚本，用 bash 跑遍各作业结果与路径判定的组合，每个闸门恰有两种通过；同时钉住 PR 触发不带路径过滤、闸门总是运行、不在闸门内的作业只有 Owner 决定留在外面的 windows-msvc。2026-12-31 `py_core: changes` 的匹配式与 `push.paths` 加入另外三个带 gate 的 workflow，只改其中任一个的 PR 也会运行这份测试，测试里有一条钉住这一点。未关闭是因为这一改动还没有主干上的成功运行记录。
 ```
 
 ```ledger

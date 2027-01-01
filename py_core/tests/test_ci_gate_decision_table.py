@@ -7,8 +7,8 @@ decision, a job skipped that had to run) must fail. This file cuts the script ou
 every combination of job results and decisions, so a weakened comparison is caught whatever it looks like. The workflows
 are read as text, like ``test_mypy_gate_config.py`` reads its own; there is no YAML parser in ``requirements.txt``.
 
-CI runs this file only when ``py_core: pytest`` runs, that is for changes under ``py_core/`` or to ``ci-python.yml``. A
-pull request that edits only one of the other three workflows does not run it: run it by hand for those.
+CI runs this file only when ``py_core: pytest`` runs, so ``ci-python.yml`` decides "run" for a change under
+``py_core/`` and for a change to any of the four workflows read here; the last test below holds it to that.
 """
 
 from __future__ import annotations
@@ -143,3 +143,18 @@ def test_the_gate_reports_on_every_pull_request_and_watches_every_job(filename: 
         assert _setting(jobs[job], "if") == "needs.changes.outputs.run == 'true'"
     for job in ("changes", *expected.always):
         assert _setting(jobs[job], "if") is None
+
+
+def test_a_change_to_any_gated_workflow_runs_this_file() -> None:
+    text = _workflow("ci-python.yml")
+    pattern = re.search(r"^          PATTERN: '(.+)'$", _jobs(text)["changes"], flags=re.MULTILINE)
+    push = re.search(r"^  push:\n((?:    .*\n)+)", text, flags=re.MULTILINE)
+    assert pattern and push
+    on_push = set(re.findall(r"^      - '(.+)'$", push.group(1), flags=re.MULTILINE))
+
+    for filename in _GATES:
+        path = f".github/workflows/{filename}"
+        assert re.search(pattern.group(1), path), f"a pull request that edits only {filename} would not run its gate test"
+        assert path in on_push, f"a push that edits only {filename} would not run its gate test"
+    # Not a blanket match: a workflow this file does not read must not start the Python job.
+    assert not re.search(pattern.group(1), ".github/workflows/main-merge-guard.yml")
