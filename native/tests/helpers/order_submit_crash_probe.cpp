@@ -453,14 +453,21 @@ int submit_until_killed(const Files& files) {
     life->run(2);
     REQUIRE(life->may_submit());
     // The fixture's limits are sized for one order; here they must not be what stops the loop.
-    life->rate_limiter.configure(1'000'000'000, 0, 1'000'000'000, 0, 1'000'000'000, 0);
+    // Windows of a day: a reservation that straddles a window boundary is refused, and the 10s ORDERS window would reach one.
+    life->rate_limiter.configure(1'000'000'000, 0, 1'000'000'000, 0, 1'000'000'000, 0, RateLimitBudgetSplit::default_split(),
+                                 std::chrono::steady_clock::now(), 86'400, 86'400, 86'400);
     life->ctx.exposure_limits.single_order_notional_cap = 1'000'000'000'000;
     life->ctx.exposure_limits.total_exposure_notional_cap = 1'000'000'000'000;
     life->submitter.reply = parse_reply("filled");
     for (std::uint32_t sequence = 1; sequence <= 5'000; ++sequence) {
+        // The in-memory diagnostic ring holds 1024 records and refuses orders once full; nothing in this fixture drains it.
+        life->ctx.audit->clear();
         life->ctx.sequence = sequence;
         const OrchestratorResult r = orchestrate_submit(life->ctx);
-        if (r.gate != OrchestratorGate::SubmitFilled) fail("order " + std::to_string(sequence) + " stopped at gate " + std::to_string(static_cast<int>(r.gate)));
+        if (r.gate != OrchestratorGate::SubmitFilled) {
+            fail("order " + std::to_string(sequence) + " stopped at gate " + std::to_string(static_cast<int>(r.gate)) + " reason " + std::to_string(r.final_refusal ? static_cast<int>(*r.final_refusal) : 0) + " closure " + std::to_string(static_cast<int>(r.closure)) +
+                 " frames " + std::to_string(life->sink->frame_count()));
+        }
         append_line(files.done(), coid_of(sequence));
     }
     for (;;) std::this_thread::sleep_for(std::chrono::seconds(1));
