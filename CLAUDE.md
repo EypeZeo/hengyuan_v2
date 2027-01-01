@@ -53,6 +53,10 @@ Applies when: shared state, gate order, lifetime, or a spec/code contradiction c
 ### Both tiers
 
 - One file, one concern per edit. Stay inside the assigned slice.
+- **New native work names what it closes** (owner-approved plan, 2027-01-01): the PR says which FI
+  case it closes or which `hy_trader` assembly segment it connects; otherwise it is not started.
+  Fixing a found defect is exempt. Expanding performance, fuzz or mutation work is paused; what CI
+  already runs keeps running. Paused directions are listed in the roadmap, section 1.5.4.
 - Each client works in its own git worktree: `git status` clean at start, commit per task (message carries the slice name), never touch main or another client's worktree.
 - **`master` only accepts merge commits from a merged PR — treat your local `master` as read-only.** Since 2026-10-07 the platform enforces this too: repository ruleset `master-gate` (owner-managed; no AI session changes it — see `docs/REQUIRED_CHECKS_RUNBOOK.md`) requires a PR (0 approvals, merge commits only), nine required checks (`native: gate`, `spec: gate`, `recorder: gate`, `py_core: gate` plus CodeQL's `Analyze (actions)`, `Analyze (c-cpp)`, `Analyze (javascript-typescript)`, `Analyze (python)` and `CodeQL`), and a branch that is up to date with `master`, with no bypass list. A direct `git push origin HEAD:master` is rejected by the pull-request rule (by design never tested with a real push), and `gh pr merge` refuses a red PR and a stale one (both observed on probe PRs #140 and #141). The routine merge is `gh pr update-branch N`, wait for the checks, then `gh pr merge N --merge --match-head-commit <head sha>`; an emergency bypass is the owner's call alone (set the ruleset to Disabled in Settings, merge, set it back to Active). `main-merge-guard.yml` stays as defense in depth: it checks every push to `master` against GitHub's PR records (`pr.merge_commit_sha === <pushed sha>` and a `SUCCESS` check rollup on the PR head) and, on a mismatch, reverts with a plain `git revert` push under a `revert(main-merge-guard): ...` commit. Under the ruleset that push is expected to be blocked (no bypass list; inferred from the rule semantics, not exercised), so a red guard is an alarm to answer with a revert PR, not a self-healing mechanism. Do the actual work in your worktree or a named branch, and land it on `master` only through a merged PR — never a direct `git push origin HEAD:master`.
 - Report `file:symbol` only. No code dumps, no tutorials, no "可以考虑"-style advice.
@@ -283,14 +287,12 @@ against real code, plus this repo's MSVC/WSL2/sanitizer discipline — not a v1-
 ceremony. Much of L4 §10's ABI surface is already ported into
 `native/include/hengyuan/durable_control_plane.hpp` (tracked in `docs/SPEC_INVARIANTS.md`).
 
-Current operating state (2026-11-15, through PR #256): native orchestrator harnesses still
-use a mock submit port. The preflight harness assembles the real adapter without invoking it.
-The 2026-11-07 Testnet run covered reads, the signed private stream and reconciliation.
-On 2026-11-15 the operator completed the R6 synthetic-Prepared resolution drill. A separate
-visibility sampler submitted one Testnet LIMIT_MAKER order; this does not validate the
-native SubmitPort order path. No production credentials or production funds were used.
-S5/S6 final authorization and NeverSent callers are implemented. Scope approval, persistent
-kill state, cancellation, minimum accounting and production integration remain unfinished.
+Current operating state: `docs/STATUS.md` is the single source — what works, what does not, the
+one current goal and the blockers, each with its evidence. Read it before relying on any status
+written elsewhere, and update it in the same PR when a change moves an item. Three facts that are
+easy to get wrong: `live_submit_preflight_harness --scope-run` has submitted real orders on Testnet
+inside an Owner-signed scope (the default mode still uses a mock submit port); no strategy signal
+has ever triggered an order; nothing has run in production and no real funds were used.
 See docs/NATIVE_EXIT_SAFETY_RUNBOOK.md for the recorded scope and remaining checks.
 
 **What remains true regardless of any file in this repo:** nobody but the account owner can

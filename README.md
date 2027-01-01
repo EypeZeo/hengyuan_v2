@@ -8,9 +8,8 @@ without v1's task-packet/ADR process. See `CLAUDE.md` for why and for the engine
 - `native/` — C++20/23 low-latency execution kernel: market data parsing, order book, risk gates,
   kill switch, a durable key-rotating audit trail (`DurableControlPlaneSink`), order lifecycle +
   reconciliation, a signed private REST client (`binance_private_rest.hpp`, L4/L5 adapters
-  implemented and unit-tested), and the live-submit orchestrator (native harnesses still use a mock `SubmitPort`;
-  real read-only Testnet integration has run,
-  and operator recovery has been exercised, see below). See
+  implemented and unit-tested), and the live-submit orchestrator (`--scope-run` has submitted real
+  Testnet orders inside an Owner-signed scope; nothing has run in production, see `docs/STATUS.md`). See
   `docs/NATIVE_ARCHITECTURE.md` for the module map and gate-level status.
 - `py_core/` — Python research/backtest utilities: vectorized backtest engine, risk-sizing
   simulator, a pluggable strategy framework (`py_core/strategies/`), and a read-only public-REST
@@ -27,6 +26,8 @@ without v1's task-packet/ADR process. See `CLAUDE.md` for why and for the engine
   (`tools/doc_site/`), `closure_ledger_check.py`, which checks the audit closure ledger, and
   `concurrency_targets_check.py`, which checks that every `concurrency`-labelled test is built by the
   sanitizer jobs (it runs first in `wsl_verify.sh thread`; it is not wired into CI).
+- `docs/STATUS.md` — one page: what works, what does not, the current goal and the blockers. The
+  single source of project status.
 - `docs/adr/` — architecture decision records, carried over as engineering reference.
 - `docs/NATIVE_ARCHITECTURE.md`, `docs/NATIVE_EXIT_SAFETY_RUNBOOK.md` — consolidated native
   reference and the operator manual-takeover runbook.
@@ -39,8 +40,8 @@ without v1's task-packet/ADR process. See `CLAUDE.md` for why and for the engine
 - `docs/BINANCE_PRIVATE_REST_L4_SPEC.md` + `docs/SUBMITPORT_REAL_IMPLEMENTATION_SPEC.md` —
   implementation-blueprint specs for signed private REST (L4, rev 72) and real order
   submission (L5, rev 73 — depends on L4). Both adapters are implemented in
-  `binance_private_rest.hpp`; next milestone is wiring them into a real running process with
-  real credentials, not implementing the adapters themselves.
+  `binance_private_rest.hpp`; the next milestone is a Testnet process driven by
+  strategy signals, not more adapter work.
 - `.github/workflows/` — CI: `ci-native.yml` (GCC-14 build + tests), `ci-native-sanitizers.yml`
   (ASan+UBSan, TSan and ARM64 weak-memory checks on relevant pushes to `master`, on
   a weekly schedule, and on manual dispatch), `ci-python.yml` (`py_core`),
@@ -53,7 +54,7 @@ without v1's task-packet/ADR process. See `CLAUDE.md` for why and for the engine
 
 ## Current development plan
 
-The roadmap is v2.11.0. [Research and execution planning](docs/RESEARCH_EXECUTION_PLAN.md)
+The roadmap is v2.12.0; current status is in [docs/STATUS.md](docs/STATUS.md). [Research and execution planning](docs/RESEARCH_EXECUTION_PLAN.md)
 defines CNY accounting, initial spot strategies, statistical validation and phased rollout.
 Research proceeds in parallel with reliable execution. Hardware scope approval belongs to
 task 1A.9; remote write management remains deferred. Business behavior is unchanged.
@@ -94,14 +95,8 @@ POST adapter (`docs/SUBMITPORT_REAL_IMPLEMENTATION_SPEC.md`, rev 73) are both im
 specs are accepted as implementation blueprints; implementation-level acceptance is their
 fault-injection matrices passing against real code.
 
-Execution status reviewed through PR #324 (2026-11-29). Testnet verification covered
-authenticated reads, the private stream, reconciliation, the R6 synthetic-Prepared
-resolution drill, and a separate LIMIT_MAKER submission by the Python visibility sampler.
-The native preflight harness uses a mock submit port for its submit checks.
-The native code includes durable cancellation, a persistent kill switch, signed trade
-scopes, and account-period limits. Target-host recovery and production operation remain
-unverified. See [the exit safety runbook](docs/NATIVE_EXIT_SAFETY_RUNBOOK.md) and [the audit ledger](docs/AUDIT_CLOSURE_LEDGER.md)
-for the scope of each completed check and what remains open.
+Current execution status, with the evidence for each item, is in [docs/STATUS.md](docs/STATUS.md).
+See also [the exit safety runbook](docs/NATIVE_EXIT_SAFETY_RUNBOOK.md) and [the audit ledger](docs/AUDIT_CLOSURE_LEDGER.md).
 
 Creating real API keys, configuring IP allowlists, and the go/no-go for the first live order
 remain the account owner's own actions. See `CLAUDE.md`'s "Live-trading direction & boundary"

@@ -50,22 +50,7 @@
 
 ### 2.2 本次核对的代码状态
 
-当前状态核对至本地 origin/master 的 PR #256（2026-11-15）。未刷新远端。S5/S6、R6 与各研究模块的实现状态依据该版本源码及仓库运行说明分别记录。
-
-[主路书](HengYuan_v2_全自动量化实盘系统实施指南与TODOLIST.md) 为 v2.11.0；本文件负责研究方法和实施细节。
-
-| 领域 | 当前可见实现 | 下一项需要完成的工作 |
-| --- | --- | --- |
-| 策略验证 | walk-forward、CPCV、CSCV/PBO、DSR 与参数扫描 | HAC、共同区块抽样、完整实验登记及统计方法校准 |
-| 数据时间信息 | OHLCV 事件时间、导入级元数据、SAFE-05 前缀检查 | 逐条可用时间、修订版本、完整逐步执行检查与独立保留数据 |
-| 资金模拟 | 单资产 OHLCV 回测、按仓位变化计算固定手续费及滑点 | 真实数量、收费资产、充值提款、汇率、固定费用和三个账本 |
-| 仓位 | 权益乘固定 risk_fraction，并应用额度限制 | 明确区分固定配置比例、波动率目标和止损风险预算 |
-| 市场状态 | 尚未发现拟议五态模块或配对区块实现 | 先完成风险维度分离，再实现候选市场过滤器 |
-| 订单持久化 | Intent 与 Prepared 分别持久确认；结果持久化后更新状态 | 扩展故障验证与生产装配；专用异步 WAL 通道尚未实现 |
-| 最终提交授权 | SubmitReadyToken、最终条件复查、同一原子 epoch 的 claim/revoke | 接入未来的范围批准、预算和运行激活身份 |
-| 未发送关闭与恢复 | OrderNeverSent、Intent 孤儿、Submitting 恢复为 Ambiguous | NeverSent 写入默认关闭，启用需符合对应装配及验证条件 |
-| 硬件授权 | 已有范围批准设计；当前使用进程内 OrderConfirmation | 设备接口原型、签署对象、授权存储、预算与撤销实现 |
-| 部署与通知 | 未发现执行核心 CPU 亲和性部署配置；通知服务待开发 | 目标主机测量、独立故障通知、人工恢复演练 |
+当前状态只写在 [STATUS.md](STATUS.md)，[主路书](HengYuan_v2_全自动量化实盘系统实施指南与TODOLIST.md) 第 6.6 节逐项说明研究任务已有什么、还缺什么。本文件负责研究方法和实施细节，不再另存一份状态表。下文各节中“尚未实现”一类的说法写于 2026-11，与 STATUS.md 冲突时以后者为准。
 
 源码入口：
 
@@ -75,7 +60,7 @@
 - [Prepared 后的最终检查](../native/include/hengyuan/live_submit_orchestrator.hpp)、[提交权竞争](../native/include/hengyuan/submit_authority.hpp)、[提交令牌核对](../native/include/hengyuan/submit_readiness.hpp)。
 - [同步日志持久化](../native/include/hengyuan/durable_log_store.hpp)、[启动恢复](../native/include/hengyuan/startup_recovery.hpp)、[范围批准设计](SCOPE_APPROVAL_DESIGN.md)。
 
-[运行状态](../CLAUDE.md) 区分三类结果：2026-11-07 预检进程使用模拟提交口完成 Testnet 读取和私有流联调；2026-11-15 R6 操作员解析演练完成，独立可见性采样提交过一笔 Testnet LIMIT_MAKER 订单；native SubmitPort 的真实下单流程与生产资金运行仍未验证。具体观察范围见 [退出与恢复说明](NATIVE_EXIT_SAFETY_RUNBOOK.md)。
+具体观察范围见 [退出与恢复说明](NATIVE_EXIT_SAFETY_RUNBOOK.md)。
 
 ### 2.3 已知条件与待确定条件
 
@@ -87,7 +72,7 @@
 | 运行预算 | VPS 上限 100 USD/月；实际可承担费用由经济检验决定 |
 | 身份验证 | 已有 FIDO2/YubiKey；具体型号、固件与接口能力待原型核实 |
 | 远程操作 | 延续 R-24：暂不建设远程写入管理功能 |
-| 通知 | 延续现有规划：飞书主要通知、Telegram 备用；短信与语音留作可选扩展 |
+| 通知 | 飞书主要通知、Telegram 备用、邮件留底，其余平台改配置启用；短信与语音不开（主路书任务 6.4） |
 | 损失承受度 | 30% 与 50% 作为两组研究情景；实盘损失金额、回撤、恢复权限分别确定 |
 | 账户条件 | 可用产品、账户费率、收费资产、折扣和交易规则需在实盘准备时读取核实 |
 
