@@ -171,6 +171,21 @@ TEST_F(SpotLedgerFeederTest, RegistrationRetainsAnImmediatelyFilledOrderAfterItL
     EXPECT_EQ(store_->projection().balance_of("USDT"), -100 * kOne);
 }
 
+// The feeder keeps its own copy of an order's context, and asks the exchange about the order from it: the lifetime has to survive
+// the copy, or the answer about an IOC order would never match.
+TEST_F(SpotLedgerFeederTest, TheRetainedContextAsksWithTheLifetimeTheOrderWasSentWith) {
+    live_.set_track_tap(feeder_->track_tap());
+    ASSERT_TRUE(live_.track(coid(2).view(), 0, hy::OrderSide::Buy, 2, 3, 4, 1000, "BTCUSDT", 10'000));
+    ASSERT_TRUE(live_.track(coid(3).view(), 0, hy::OrderSide::Buy, 2, 3, 4, 1000, "BTCUSDT", 10'000, hy::OrderType::LimitIoc));
+
+    hy::OrderExpectation expectation{};
+    std::int64_t exchange_order_id = 0;
+    ASSERT_TRUE(feeder_->expectation_for(coid(2).view(), expectation, exchange_order_id));
+    EXPECT_EQ(expectation.order_type, hy::OrderType::Limit);
+    ASSERT_TRUE(feeder_->expectation_for(coid(3).view(), expectation, exchange_order_id));
+    EXPECT_EQ(expectation.order_type, hy::OrderType::LimitIoc);
+}
+
 TEST_F(SpotLedgerFeederTest, ARetainedOrderIsNotADropButAFullTableIsCountedAndNotClean) {
     live_.set_track_tap(feeder_->track_tap());
     for (std::uint32_t seq = 100; seq < 100 + hy::kMaxInFlight; ++seq) {

@@ -158,7 +158,8 @@ public:
         const auto* balance = sink_.trade_scope_balance(serial);
         const bool accepted = result.gate == OrchestratorGate::SubmitAccepted ||
                               result.gate == OrchestratorGate::SubmitFilled ||
-                              result.gate == OrchestratorGate::SubmitPartialFill;
+                              result.gate == OrchestratorGate::SubmitPartialFill ||
+                              result.gate == OrchestratorGate::SubmitExpired;
         std::string reply = std::string(accepted ? "accepted gate=" : "order_result gate=") +
                                   std::to_string(static_cast<unsigned>(result.gate)) +
                                   " state=" + std::to_string(static_cast<unsigned>(result.order.state)) +

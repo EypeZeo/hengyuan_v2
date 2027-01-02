@@ -208,6 +208,7 @@ const char* gate_name(OrchestratorGate g) noexcept {
         case OrchestratorGate::AuditWriteNotAcked: return "AuditWriteNotAcked";
         case OrchestratorGate::SubmitPartialFill: return "SubmitPartialFill";
         case OrchestratorGate::SubmitFilled: return "SubmitFilled";
+        case OrchestratorGate::SubmitExpired: return "SubmitExpired";
         case OrchestratorGate::NotReady: return "NotReady";
         case OrchestratorGate::FinalAuthorizationRefused: return "FinalAuthorizationRefused";
         case OrchestratorGate::TradeScopeNotAuthorized: return "TradeScopeNotAuthorized";

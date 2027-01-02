@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <optional>
 #include <string_view>
 
 namespace hy::test_helpers::never_sent {
@@ -42,6 +43,7 @@ struct FakeAudit {
     bool intent_should_fail{false};
     bool prepared_should_fail{false};
     bool other_should_fail{false};
+    std::optional<AuditEventType> failing_event{};  // one later record of an order's life that cannot be written
     bool is_fenced{false};
     std::uint64_t next_sequence{0};
     std::array<TraceEntry, kMaxTraceEntries> trace{};
@@ -60,7 +62,8 @@ struct FakeAudit {
         const bool is_intent = rec.event_type == AuditEventType::OrderIntentCreated;
         const bool is_prepared = rec.event_type == AuditEventType::OrderSubmitPrepared;
         const bool fail = (is_intent && self.intent_should_fail) || (is_prepared && self.prepared_should_fail) ||
-                          (!is_intent && !is_prepared && self.other_should_fail);
+                          (!is_intent && !is_prepared && self.other_should_fail) ||
+                          self.failing_event == rec.event_type;
 
         AuditAppendResult result{};
         result.status = fail ? AuditAppendResult::Status::Failed : AuditAppendResult::Status::Acked;
