@@ -63,6 +63,8 @@ struct OrderFillContextEntry {
     // The limit price the order was sent with, in `price_scale`; 0 = unknown. LEDGER-01's order side needs it to ask the exchange about an order the
     // reconcile table does not hold (one whose submit response was already FILLED): the REST answer is accepted only if it matches the price sent.
     std::int64_t intended_price_ticks{0};
+    // The lifetime the order was sent with: the same answer check needs it.
+    OrderType order_type{OrderType::Limit};
 };
 
 // Optional observer of the registration point, before an immediate fill can make the order leave
@@ -97,7 +99,7 @@ public:
     bool track(std::string_view coid, std::uint32_t symbol_id, OrderSide side,
                std::uint8_t price_scale, std::uint8_t qty_scale, std::uint8_t quote_scale,
                std::int64_t intended_qty_ticks = 0, std::string_view cancel_symbol = {},
-               std::int64_t intended_price_ticks = 0) noexcept {
+               std::int64_t intended_price_ticks = 0, OrderType order_type = OrderType::Limit) noexcept {
         if (coid.empty() || coid.size() > kClientOrderIdLen) return false;
         if (find_slot(coid)) return false;  // already tracked -- defensive, should be unreachable
         if (count_ >= slots_.size()) return false;
@@ -114,6 +116,7 @@ public:
         s.ctx.shadow = DurableShadow{};
         s.ctx.intended_qty_ticks = intended_qty_ticks;
         s.ctx.intended_price_ticks = intended_price_ticks;
+        s.ctx.order_type = order_type;
         if (!cancel_symbol.empty() && cancel_symbol.size() < sizeof(s.ctx.cancel_symbol) &&
             cancel_symbol.find('\0') == std::string_view::npos) {
             std::memcpy(s.ctx.cancel_symbol, cancel_symbol.data(), cancel_symbol.size());

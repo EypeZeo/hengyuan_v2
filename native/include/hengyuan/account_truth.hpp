@@ -433,11 +433,25 @@ enum class OrderSide : std::uint8_t {
     Sell = 1,
 };
 
-// First live path supports exactly one frozen order type (spec 6.8 / ADR-019 D7 M7).
-// The enum has a single member on purpose — adding another requires an ADR change.
+// A limit order, in one of two lifetimes (spec 6.8 / ADR-019 D7 M7, amended for IOC). Adding a member requires an ADR change, and
+// every gate names the members it lets through, so a new one is refused until a gate is widened on purpose.
 enum class OrderType : std::uint8_t {
-    Limit = 0,
+    Limit = 0,     // timeInForce=GTC: rests until filled or cancelled
+    LimitIoc = 1,  // timeInForce=IOC: what does not match at once is expired, so it never rests
 };
+
+// The wire value, and what every answer about the order must repeat.
+inline constexpr const char* order_time_in_force(OrderType type) noexcept {
+    return type == OrderType::LimitIoc ? "IOC" : "GTC";
+}
+
+// How the OrderIntentCreated record names the type, in its detail_code (unused there before IOC, so older records read as Limit).
+// A value this build does not know reads as Limit too: asking the exchange about such an order then fails the timeInForce match, and
+// it stays unresolved instead of being guessed at.
+inline constexpr std::int64_t order_type_intent_code(OrderType type) noexcept { return type == OrderType::LimitIoc ? 1 : 0; }
+inline constexpr OrderType order_type_from_intent_code(std::int64_t code) noexcept {
+    return code == 1 ? OrderType::LimitIoc : OrderType::Limit;
+}
 
 inline const char* order_side_name(OrderSide s) noexcept {
     return s == OrderSide::Buy ? "BUY" : "SELL";

@@ -1336,6 +1336,7 @@ private:
         bool intent_created{false};
         bool established{false};
         OrderState state{OrderState::Intent};
+        OrderType order_type{OrderType::Limit};
         std::int64_t intended_price_ticks{0};
         std::int64_t intended_qty_ticks{0};
         std::int64_t filled_qty_ticks{0};
@@ -1693,6 +1694,8 @@ private:
                 if (frame.record.resulting_state != OrderState::Intent) return RecoveryScanStatus::Corrupt;
                 rs.established = true;
                 rs.intent_created = frame.record.event_type == AuditEventType::OrderIntentCreated;
+                // Only the Intent record names the type; later records use detail_code for other things.
+                if (rs.intent_created) rs.order_type = order_type_from_intent_code(frame.record.detail_code);
                 rs.state = OrderState::Intent;
                 rs.intended_price_ticks = frame.record.price_ticks;
                 rs.intended_qty_ticks = frame.record.qty_ticks;
@@ -1871,6 +1874,7 @@ private:
             cp.exchange_order_id = rs.exchange_order_id;
             cp.exchange_order_id_conflict = rs.exchange_order_id_conflict;
             cp.side = rs.side;
+            cp.order_type = rs.order_type;
             // D5 / R3-0: two facts the scan already holds and used to drop (OrderRecoveryCheckpoint's own comment says why
             // the offline operator tool needs them). submitting_utc_ms is the first Submitting frame's time, kept only
             // when it was a ServerCorrectedUtc reading -- the same value for a genuine Ambiguous order and for the
@@ -2400,6 +2404,7 @@ inline OrderRecord checkpoint_to_order_record(const OrderRecoveryCheckpoint& cp,
     // regardless of the real side -- a minimal PositionTruth folding recovered
     // orders (seed_position_truth(), below) needs the real direction.
     rec.side = cp.side;
+    rec.order_type = cp.order_type;
     rec.pending_cancel = cp.pending_cancel;
     if (cp.pending_cancel.present()) cp.pending_cancel.apply_rules(rec.rules_snapshot_at_submit);
     if (cp.resulting_state == OrderState::Ambiguous) {

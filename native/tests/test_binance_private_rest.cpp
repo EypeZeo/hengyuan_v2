@@ -1775,6 +1775,57 @@ TEST(ParseSubmitOrderResponse, AReplysStatusAndExecutedQuantityMustAgreeWithEach
     }
 }
 
+// An IOC order never rests: its reply is FILLED or EXPIRED, and every answer has to repeat the lifetime it was sent with.
+TEST(ParseSubmitOrderResponse, AnIocReplyIsFilledOrExpiredAndNamesIoc) {
+    const SymbolRules rules = make_btcusdt_expectation("ioc-coid").rules_snapshot_at_submit;
+    struct Case {
+        const char* status;
+        const char* executed;
+        const char* quote;
+        const char* lifetime;
+        OrderType sent;
+        bool usable;
+    };
+    static constexpr Case kCases[] = {
+        {"FILLED", "0.100000", "5000.01200000", "IOC", OrderType::LimitIoc, true},
+        {"EXPIRED", "0.000000", "0.00000000", "IOC", OrderType::LimitIoc, true},
+        {"EXPIRED", "0.050000", "2500.00000000", "IOC", OrderType::LimitIoc, true},
+        {"EXPIRED_IN_MATCH", "0.000000", "0.00000000", "IOC", OrderType::LimitIoc, true},
+        {"EXPIRED", "0.100000", "5000.01200000", "IOC", OrderType::LimitIoc, false},
+        {"FILLED", "0.050000", "2500.00000000", "IOC", OrderType::LimitIoc, false},
+        {"NEW", "0.000000", "0.00000000", "IOC", OrderType::LimitIoc, false},
+        {"PARTIALLY_FILLED", "0.050000", "2500.00000000", "IOC", OrderType::LimitIoc, false},
+        {"CANCELED", "0.000000", "0.00000000", "IOC", OrderType::LimitIoc, false},
+        {"FILLED", "0.100000", "5000.01200000", "GTC", OrderType::LimitIoc, false},
+        {"FILLED", "0.100000", "5000.01200000", "IOC", OrderType::Limit, false},
+        {"EXPIRED", "0.000000", "0.00000000", "GTC", OrderType::Limit, false},
+    };
+    for (const Case& c : kCases) {
+        const std::string label = std::string(c.status) + " " + c.executed + " " + c.lifetime;
+        const std::string body =
+            std::string(R"({"symbol":"BTCUSDT","orderId":900,"clientOrderId":"ioc-coid",)") +
+            R"("transactTime":1700000000000,"price":"50000.12","origQty":"0.100000","executedQty":")" + c.executed +
+            R"(","cummulativeQuoteQty":")" + c.quote + R"(","status":")" + c.status +
+            R"(","side":"BUY","type":"LIMIT","timeInForce":")" + c.lifetime + R"("})";
+        const auto resp = parse_submit_order_response(body, "ioc-coid", rules, OrderSide::Buy, c.sent, 5'000'012, 100'000);
+        EXPECT_EQ(resp.outcome, c.usable ? SubmitOutcome::Accepted : SubmitOutcome::NetworkError) << label;
+    }
+}
+
+TEST(ParseOrderQueryResponse, TheAnswerMustRepeatTheLifetimeTheOrderWasSentWith) {
+    OrderExpectation expected = make_btcusdt_expectation("ioc-coid");
+    const auto body = [](std::string_view lifetime) {
+        return std::string(R"({"symbol":"BTCUSDT","orderId":900,"clientOrderId":"ioc-coid","price":"50000.12",)") +
+               R"("origQty":"0.100000","executedQty":"0.000000","cummulativeQuoteQty":"0.00000000","status":"EXPIRED",)" +
+               R"("side":"BUY","type":"LIMIT","timeInForce":")" + std::string(lifetime) + R"("})";
+    };
+    EXPECT_EQ(parse_order_query_response(body("GTC"), expected).outcome, QueryOutcome::Found);
+    EXPECT_NE(parse_order_query_response(body("IOC"), expected).outcome, QueryOutcome::Found);
+    expected.order_type = OrderType::LimitIoc;
+    EXPECT_EQ(parse_order_query_response(body("IOC"), expected).outcome, QueryOutcome::Found);
+    EXPECT_NE(parse_order_query_response(body("GTC"), expected).outcome, QueryOutcome::Found);
+}
+
 // --- build_exchange_info_target() -- L4 §5's `symbols` filter query construction ---
 
 TEST(BuildExchangeInfoTarget, EmptyFilterReturnsUnfilteredPath) {

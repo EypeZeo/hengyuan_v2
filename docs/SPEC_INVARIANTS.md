@@ -45,6 +45,10 @@ python tools/spec_xref_check.py is_exchange_final AuditAppendResult
 
 ### 状态机 / 分类函数
 
+- `OrderType` — `{Limit, LimitIoc}`，都是交易所的 `type=LIMIT`，时效分别为 GTC、IOC（`order_time_in_force()`）。回包与查询必须
+  回同一个值。`OrderIntentCreated` 记录的 `detail_code` 记类型（`1` = IOC，其余按 GTC），恢复时读回；后续记录的 `detail_code`
+  另有用途。IOC 过期回包按 `Submitting → Accepted`/`PartialFill` `→ Expired` 两帧落盘。放行 IOC 的闸门只有签名范围
+  `authorizes()`；人工确认门、撤单、`authorizes_exit()` 只认 `Limit`。| 首次确立 2027-01-02（ADR-019 D7 修订）
 - `is_exchange_final` — 权威返回集合仅为 `{Filled, Cancelled, Rejected, Expired}`。**不包括**
   `Reconciled`（round 24 曾被错误纳入，与 §6.5 的权威定义矛盾，round 24 修复移除）；**不包括**
   `EscalatedToOperator`（这是它和 `is_terminal()` 的关键区别，round 9 引入这个区分，为了不让 compaction

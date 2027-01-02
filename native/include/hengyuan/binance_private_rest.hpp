@@ -843,10 +843,10 @@ inline QueryResult parse_spot_order_observation(std::string_view body, const Ord
     // OrderType is frozen to exactly one member (Limit, ADR-019 D7 M7) -- no parser needed,
     // a literal comparison is the whole check.
     if (type_sv != "LIMIT") return {};
-    // This codebase only ever sends GTC (L5 §1) -- any other value is not evidence of *this*
-    // order, exactly like a mismatched symbol/side (fixes the gap §6.1.2 itself calls out:
-    // the field's presence was always required, but no earlier revision checked its value).
-    if (time_in_force_sv != "GTC") return {};
+    // The answer must repeat the lifetime the order was sent with (L5 §1) -- any other value is not
+    // evidence of *this* order, exactly like a mismatched symbol/side (fixes the gap §6.1.2 itself calls
+    // out: the field's presence was always required, but no earlier revision checked its value).
+    if (time_in_force_sv != order_time_in_force(expected.order_type)) return {};
 
     std::int64_t price_ticks = 0, orig_qty_ticks = 0;
     if (!parse_decimal_to_ticks_with_scale(price_sv, expected.rules_snapshot_at_submit.price_scale,
@@ -1012,16 +1012,11 @@ inline SubmitResponse parse_submit_order_response(std::string_view body,
     if (side_sv != std::string_view(order_side_name(expected_side))) {
         return {SubmitOutcome::NetworkError, 0, -1};
     }
-    // OrderType is frozen to exactly one member (Limit, ADR-019 D7 M7) -- the parameter is
-    // taken for ABI/future-extensibility symmetry with the rest of this submission's call
-    // signature, but the actual check is a literal comparison, matching
-    // parse_order_query_response()'s identical reasoning. expected_type is intentionally
-    // unused beyond this comment for that same reason.
-    (void)expected_type;
+    // Both members of OrderType are LIMIT orders; they differ in timeInForce.
     if (type_sv != "LIMIT") {
         return {SubmitOutcome::NetworkError, 0, -1};
     }
-    if (time_in_force_sv != "GTC") {
+    if (time_in_force_sv != order_time_in_force(expected_type)) {
         return {SubmitOutcome::NetworkError, 0, -1};
     }
 
@@ -1066,11 +1061,16 @@ inline SubmitResponse parse_submit_order_response(std::string_view body,
     // Submitting -> Expired frame that the recovery scan calls Corrupt for the whole log). They all
     // collapse to NetworkError like every other disagreement: unknown result, Ambiguous, and the
     // reconcile loop asks the exchange, whose answer takes the legal edges (Ambiguous -> Expired ...).
-    const bool reply_is_possible =
-        (exchange_status == OrderState::Accepted && executed_qty_ticks == 0) ||
-        (exchange_status == OrderState::PartialFill && executed_qty_ticks > 0 &&
-         executed_qty_ticks < expected_qty_ticks) ||
-        (exchange_status == OrderState::Filled && executed_qty_ticks == expected_qty_ticks);
+    //
+    // An IOC order never rests, so its reply says one of two other things: FILLED, or EXPIRED / EXPIRED_IN_MATCH with less than
+    // the sent quantity executed (possibly none). The orchestrator records that one through Accepted or PartialFill.
+    const bool filled = exchange_status == OrderState::Filled && executed_qty_ticks == expected_qty_ticks;
+    const bool resting = (exchange_status == OrderState::Accepted && executed_qty_ticks == 0) ||
+                         (exchange_status == OrderState::PartialFill && executed_qty_ticks > 0 &&
+                          executed_qty_ticks < expected_qty_ticks);
+    const bool expired = exchange_status == OrderState::Expired && executed_qty_ticks >= 0 &&
+                         executed_qty_ticks < expected_qty_ticks;
+    const bool reply_is_possible = filled || (expected_type == OrderType::LimitIoc ? expired : resting);
     if (!reply_is_possible) {
         return {SubmitOutcome::NetworkError, 0, -1};
     }
@@ -2439,7 +2439,7 @@ public:
                 {"symbol", rules_snapshot.symbol_name()},
                 {"side", std::string_view(order_side_name(side))},
                 {"type", "LIMIT"},
-                {"timeInForce", "GTC"},
+                {"timeInForce", order_time_in_force(type)},
                 {"quantity", std::string_view(qty_buf, qty_len)},
                 {"price", std::string_view(price_buf, price_len)},
                 {"newClientOrderId", client_order_id},

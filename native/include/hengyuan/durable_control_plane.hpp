@@ -1922,7 +1922,7 @@ struct OrderRecoveryCheckpoint {
     // carries both, and OrderRecord needs both restored for correctness (order
     // book/exposure accounting needs symbol_id; a resolved order's exchange
     // identity needs exchange_order_id), not just diagnostics. Deliberately NOT
-    // chasing the spec text's other proposed fields (order_type, a
+    // chasing the spec text's other proposed fields (a
     // rules_snapshot-at-submit SymbolRules join, an escalated-ledger array) --
     // those pull in symbol-registry-snapshot recovery, out of scope for the
     // minimal durable-log slice this struct currently serves.
@@ -1933,9 +1933,13 @@ struct OrderRecoveryCheckpoint {
     // "Deliberately NOT chasing" note above -- a minimal PositionTruth folding
     // recovered orders (durable_audit_sink.hpp's checkpoint_to_order_record())
     // needs to tell a buy fill from a sell fill, and nothing needed side before
-    // now. order_type/the SymbolRules join/escalated-ledger array remain out of
+    // now. The SymbolRules join/escalated-ledger array remain out of
     // scope, unchanged.
     OrderSide side{OrderSide::Buy};
+
+    // Restored from the Intent record (order_type_from_intent_code()): a recovered order is asked about with the lifetime it was
+    // sent with.
+    OrderType order_type{OrderType::Limit};
 
     // R-10 / limitation L-30: when this order FIRST became uncertain, as the MAC-verified
     // recorded_utc_ms of the durable frame that made it so -- the frame that took it to Ambiguous,

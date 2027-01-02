@@ -1310,6 +1310,11 @@ TEST_F(TradeScopeExecutionTest, SignedScopeAuthorizesOnlyPermittedOrderAndGrantE
                                         10'000, 1, 10'000, exposure()));
     EXPECT_FALSE(execution_->authorizes(60, rules, hy::OrderSide::Sell, hy::OrderType::Limit,
                                         10'000, 1, 10'000, exposure()));
+    // An IOC limit order is covered, under the same limits.
+    EXPECT_TRUE(execution_->authorizes(60, rules, hy::OrderSide::Buy, hy::OrderType::LimitIoc,
+                                       10'000, 1, 10'000, exposure()));
+    EXPECT_FALSE(execution_->authorizes(60, rules, hy::OrderSide::Buy, hy::OrderType::LimitIoc,
+                                        10'001, 1, 10'001, exposure()));
     EXPECT_FALSE(execution_->authorizes(60, rules, hy::OrderSide::Buy, static_cast<hy::OrderType>(255),
                                         10'000, 1, 10'000, exposure()));
     EXPECT_FALSE(execution_->authorizes(60, rules, hy::OrderSide::Buy, hy::OrderType::Limit,

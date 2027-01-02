@@ -546,11 +546,13 @@ codebase), percent-encoded, signed-bytes==sent-bytes:
 Header: X-MBX-APIKEY: {api_key}
 ```
 
+Amendment (2027-01-02, ADR-019 D7): `timeInForce` is `IOC` for `OrderType::LimitIoc` and `GTC` for `OrderType::Limit`; everything else in the request is unchanged. A reply or query answer must repeat the value the order was sent with, wherever this spec says "always `GTC`". A `FULL` reply to an IOC order is `FILLED`, or `EXPIRED` / `EXPIRED_IN_MATCH` with `executedQty < origQty`; any other status is schema-invalid. An expired reply is recorded as `Submitting -> Accepted` (or `PartialFill`) `-> Expired`, two records, and releases the slot. The order type is named by `detail_code` of the `OrderIntentCreated` record (`1` = IOC, anything else = GTC).
+
 Changes from revision 1:
 
 - `quantity`/`price` are now decimal strings produced by L4 §5's lossless tick→decimal formatting against the `SymbolRegistryEntry` for this `symbol_id`, not raw ticks (Binance's wire format never sees a tick count).
 - `newOrderRespType=FULL` is now a fixed, non-optional parameter (§3 below explains why).
-- `OrderType` remains frozen to `Limit` (spec 6.8 / ADR-019 D7 M7) — `type=LIMIT` is the only value this ever emits.
+- `OrderType` remains frozen to `Limit` (spec 6.8 / ADR-019 D7 M7) — `type=LIMIT` is the only value this ever emits. (Amended above: two lifetimes, still `type=LIMIT`.)
 
 ## 2. New component: `binance_private_rest.hpp` (not yet written)
 

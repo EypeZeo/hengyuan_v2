@@ -275,6 +275,7 @@ enum class OrchestratorGate : std::uint8_t {
     // for "any terminal state reached from this branch."
     SubmitPartialFill = 18,
     SubmitFilled = 19,
+    // = 31, appended below: SubmitExpired.
     // = 20 (SubmitRateLimited) remains deliberately unclaimed -- matches
     // SubmitOutcome::RateLimited's own still-unclaimed status (see above): a 429/418
     // answer to an order that was sent is a SubmitNetworkError (Ambiguous) like any
@@ -302,6 +303,8 @@ enum class OrchestratorGate : std::uint8_t {
     TradeScopeBudgetExhausted = 28,
     AccountPeriodNotAuthorized = 29,
     RestrictedExitNotAuthorized = 30,
+    // An IOC order the exchange expired at once, with some of it filled or none. It is closed: nothing rests.
+    SubmitExpired = 31,
 };
 
 struct OrchestratorResult {
@@ -827,6 +830,7 @@ inline OrchestratorResult orchestrate_submit(OrchestratorContext& ctx) noexcept 
         ar.qty_ticks = ctx.qty_ticks;
         ar.set_client_order_id(coid.view());
         ar.resulting_state = result.order.state;
+        ar.detail_code = order_type_intent_code(result.order.order_type);
         // The first durable frame ever written for this coid (resulting_state
         // == Intent) -- run_recovery_scan_impl() reads .side from exactly this
         // frame on a fresh COID's first appearance (durable_audit_sink.hpp),
@@ -1007,7 +1011,7 @@ inline OrchestratorResult orchestrate_submit(OrchestratorContext& ctx) noexcept 
                                        ctx.mode == ExecutionMode::Live &&
                                                ctx.pre_trade_rules_snapshot.symbol[kSymbolNameLen - 1] == '\0'
                                            ? ctx.pre_trade_rules_snapshot.symbol_name() : std::string_view{},
-                                       ctx.price_ticks);
+                                       ctx.price_ticks, ctx.order_type);
     }
 
     // Gate 12d (spec §3/§6.2): real durable Ack for OrderSubmitPrepared, before
@@ -1138,12 +1142,16 @@ inline OrchestratorResult orchestrate_submit(OrchestratorContext& ctx) noexcept 
     static_assert(validate_transition(OrderState::Submitting, OrderState::Accepted) == TransitionResult::Ok);
     static_assert(validate_transition(OrderState::Submitting, OrderState::PartialFill) == TransitionResult::Ok);
     static_assert(validate_transition(OrderState::Submitting, OrderState::Filled) == TransitionResult::Ok);
+    static_assert(validate_transition(OrderState::Accepted, OrderState::Expired) == TransitionResult::Ok);
+    static_assert(validate_transition(OrderState::PartialFill, OrderState::Expired) == TransitionResult::Ok);
     const char* reply_problem = nullptr;
     if (resp.outcome == SubmitOutcome::Accepted) {
         if (resp.exchange_order_id <= 0) {
             reply_problem = "POST reply has a nonpositive order ID - ambiguous";
-        } else if (target_state != OrderState::Accepted && target_state != OrderState::PartialFill &&
-                   target_state != OrderState::Filled) {
+        } else if (target_state != OrderState::Filled &&
+                   (result.order.order_type == OrderType::LimitIoc
+                        ? target_state != OrderState::Expired
+                        : target_state != OrderState::Accepted && target_state != OrderState::PartialFill)) {
             reply_problem = "POST reply named a state no new order can be in - ambiguous";
         }
         if (reply_problem) {
@@ -1162,17 +1170,23 @@ inline OrchestratorResult orchestrate_submit(OrchestratorContext& ctx) noexcept 
 #endif
     switch (resp.outcome) {
         case SubmitOutcome::Accepted: {
+            // An expired IOC order is recorded along the edges the state machine has: taken by the exchange with whatever it
+            // filled, then expired. A crash between the two records leaves a working order that recovery asks about.
+            const bool expired = target_state == OrderState::Expired;
+            const OrderState taken_state = !expired ? target_state
+                                           : resp.filled_qty_ticks > 0 ? OrderState::PartialFill
+                                                                       : OrderState::Accepted;
             AuditRecord ar{};
             ar.timestamp_ms = ctx.now_ms;
-            ar.event_type = (target_state == OrderState::Filled)     ? AuditEventType::OrderFilled
-                             : (target_state == OrderState::PartialFill)
+            ar.event_type = (taken_state == OrderState::Filled)     ? AuditEventType::OrderFilled
+                             : (taken_state == OrderState::PartialFill)
                                  ? AuditEventType::OrderPartialFill
                                  : AuditEventType::OrderAccepted;
             ar.mode = intent_frame.mode;
             ar.symbol_id = result.order.symbol_id;
             ar.exchange_order_id = resp.exchange_order_id;
             ar.set_client_order_id(coid.view());
-            ar.resulting_state = target_state;
+            ar.resulting_state = taken_state;
             ar.filled_qty_ticks = resp.filled_qty_ticks;
             ar.avg_fill_price_ticks = resp.avg_fill_price_ticks;
             ar.side = result.order.side;
@@ -1185,12 +1199,12 @@ inline OrchestratorResult orchestrate_submit(OrchestratorContext& ctx) noexcept 
             result.order.exchange_order_id = resp.exchange_order_id;
             result.order.filled_qty_ticks = resp.filled_qty_ticks;
             result.order.avg_fill_price_ticks = resp.avg_fill_price_ticks;
-            result.order.transition_to(target_state);
+            result.order.transition_to(taken_state);
             // Gate value chosen by which state was actually reached, not by finality alone
             // -- an audit log entry should say what happened, not just whether the order is
             // now trackable via reconciliation or not.
-            result.gate = (target_state == OrderState::Filled)     ? OrchestratorGate::SubmitFilled
-                           : (target_state == OrderState::PartialFill)
+            result.gate = (taken_state == OrderState::Filled)     ? OrchestratorGate::SubmitFilled
+                           : (taken_state == OrderState::PartialFill)
                                ? OrchestratorGate::SubmitPartialFill
                                : OrchestratorGate::SubmitAccepted;
             ctx.audit->append(ar);
@@ -1215,8 +1229,21 @@ inline OrchestratorResult orchestrate_submit(OrchestratorContext& ctx) noexcept 
                 ctx.position_truth->apply_fill(result.order.symbol_id, result.order.side, safe_fill_delta_ticks);
             }
 
-            if (is_exchange_final(target_state)) {
-                // Filled: nothing left to discover. Release the in-flight slot now, same as
+            if (expired) {
+                AuditRecord closed = ar;
+                closed.event_type = AuditEventType::OrderExpired;
+                closed.resulting_state = OrderState::Expired;
+                if (!detail::append_order_frame(ctx, closed)) {
+                    result.gate = OrchestratorGate::AuditWriteNotAcked;
+                    return result;
+                }
+                result.order.transition_to(OrderState::Expired);
+                result.gate = OrchestratorGate::SubmitExpired;
+                ctx.audit->append(closed);
+            }
+
+            if (is_exchange_final(result.order.state)) {
+                // Filled or expired: nothing left to discover. Release the in-flight slot now, same as
                 // the Rejected branch below -- no reconcile push, is_exchange_final() already
                 // true, drain_reconcile_events() would never have had anything to do with it.
                 // ctx.in_flight is already guaranteed non-null here (Gate

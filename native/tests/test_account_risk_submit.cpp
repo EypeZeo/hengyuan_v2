@@ -295,6 +295,16 @@ TEST_F(AccountRiskSubmitTest, FilledReplyWithoutExchangeOrderIdStaysAmbiguousAnd
     EXPECT_EQ(sink_->account_risk().base_reserved(), 10);
 }
 
+TEST_F(AccountRiskSubmitTest, RestrictedExitStaysARestingLimitOrder) {
+    ctx_.order_type = OrderType::LimitIoc;
+    bind_confirmation();
+
+    const OrchestratorResult result = hy::orchestrate_submit(ctx_);
+
+    EXPECT_EQ(result.gate, OrchestratorGate::RestrictedExitNotAuthorized);
+    EXPECT_EQ(submit_calls_, 0u);
+}
+
 TEST_F(AccountRiskSubmitTest, RestrictedExitRefusesInsufficientSignedBaseAmount) {
     ASSERT_TRUE(install_policy(2, 5, 100000));
     bind_execution(2);

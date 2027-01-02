@@ -159,6 +159,7 @@ ADR-018 D3-LIVE 七项与 `preflight_gate.hpp` native preflight 七项是**两�
 - **价格 / 数量步长**：验证 price 与 quantity 符合 Binance `exchangeInfo` 中的 `tickSize` / `stepSize` / `LOT_SIZE` / `PRICE_FILTER`。
 - **最小名义金额**：验证订单名义金额 ≥ `MIN_NOTIONAL` filter。
 - **订单类型冻结**：首条路径**只支持一个明确冻结的订单类型**（如 LIMIT），不得在首条路径中支持 MARKET / STOP / OCO 等多类型。
+- **修订（2027-01-02，Owner 决定）**：仍只有 LIMIT 一种类型，时效分 GTC（`OrderType::Limit`）和 IOC（`OrderType::LimitIoc`）两种。IOC 不挂单，给自动交易进程用。签名范围对两者按同一套价格、方向、金额上限放行；人工确认、撤单、账户预留退出仍只认 GTC。MARKET / STOP / OCO 仍不支持。
 - **余额 freshness**：下单前 account truth 必须在定义的 freshness 窗口内（如最近 N 秒），过期 → 重拉或 fail-closed。
 - **单笔敞口上限**：单笔订单名义金额不得超过预设硬上限。
 - **总敞口上限**：当前持仓 + 待成交订单 + 本次意图的总名义敞口不得超过预设硬上限。

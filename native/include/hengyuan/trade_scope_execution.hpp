@@ -117,7 +117,9 @@ public:
     [[nodiscard]] bool authorizes(std::uint64_t serial, const SymbolRules& rules, OrderSide side, OrderType type,
                                   std::int64_t price, std::int64_t qty, std::int64_t reference_price,
                                   const ExposureLimits& exposure) const noexcept {
-        if (!permits_claim(serial) || type != OrderType::Limit ||
+        // A signed scope covers both lifetimes of a limit order: an IOC one cannot rest, and the price, side and amount limits are
+        // the same. The account's reserved exit above stays a resting limit order only.
+        if (!permits_claim(serial) || (type != OrderType::Limit && type != OrderType::LimitIoc) ||
             rules.symbol[kSymbolNameLen - 1] != '\0' || rules.symbol_name() != std::string_view(active_->symbol.data()) ||
             !trade_scope_audit::permits_side(active_->sides, side) || price <= 0 || reference_price <= 0 ||
             exposure.total_exposure_notional_cap <= 0) return false;

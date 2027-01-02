@@ -178,6 +178,7 @@ public:
         std::memcpy(expectation.client_order_id.id, coid.data(), coid.size());
         expectation.symbol_id = entry->symbol_id;
         expectation.side = entry->side;
+        expectation.order_type = entry->order_type;
         expectation.intended_price_ticks = entry->intended_price_ticks;
         expectation.intended_qty_ticks = entry->intended_qty_ticks;
         std::memcpy(expectation.rules_snapshot_at_submit.symbol, identity->symbol, sizeof(identity->symbol));
@@ -285,7 +286,7 @@ private:
         // clean() false; an order already retained is not a drop.
         const bool kept = cache_.track(coid, order.symbol_id, order.side, order.price_scale, order.qty_scale,
                                        order.quote_scale, order.intended_qty_ticks, std::string_view(order.cancel_symbol),
-                                       order.intended_price_ticks);
+                                       order.intended_price_ticks, order.order_type);
         if (!kept && cache_.find(coid) == nullptr) {
             ++stats_.context_dropped;
         } else if (kept && meta_count_ < meta_.size()) {

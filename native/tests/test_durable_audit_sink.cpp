@@ -475,6 +475,43 @@ TEST_F(DurableAuditSinkTest, AcceptedButUnresolvedRecoversAsAccepted) {
     EXPECT_EQ(cps[0].exchange_order_id, 555);
 }
 
+// The order type is named by the Intent record only (order_type_from_intent_code); a crash between the two records of an expired
+// IOC order leaves a working order that has to be asked about as IOC.
+TEST_F(DurableAuditSinkTest, TheOrderTypeNamedByTheIntentRecordIsRecovered) {
+    struct Case {
+        const char* coid;
+        std::int64_t code;
+        hy::OrderType expected;
+    };
+    const std::array<Case, 3> cases{{{"HY-GTC", 0, hy::OrderType::Limit},
+                                     {"HY-IOC", 1, hy::OrderType::LimitIoc},
+                                     {"HY-UNKNOWN", 7, hy::OrderType::Limit}}};
+    {
+        DurableAuditSink sink(base_path_, *key_ring_, 1);
+        for (const Case& c : cases) {
+            AuditRecord intent = make_intent(c.coid, 100, 10, 1);
+            intent.detail_code = c.code;
+            ASSERT_TRUE(sink.append_durable(intent, 1000).acked());
+            ASSERT_TRUE(sink.append_durable(make_submitted(c.coid, 100, 10, 1), 1001).acked());
+            ASSERT_TRUE(sink.append_durable(make_accepted(c.coid, 1, 555), 1002).acked());
+        }
+    }
+    DurableAuditSink restarted(base_path_, *key_ring_, 1);
+    ASSERT_EQ(restarted.recovery_status(), RecoveryScanStatus::Recovered);
+    const auto cps = restarted.recovered_checkpoints();
+    ASSERT_EQ(cps.size(), cases.size());
+    for (const Case& c : cases) {
+        bool found = false;
+        for (const auto& cp : cps) {
+            if (cp.client_order_id.view() != c.coid) continue;
+            found = true;
+            EXPECT_EQ(cp.order_type, c.expected) << c.coid;
+            EXPECT_EQ(hy::checkpoint_to_order_record(cp).order_type, c.expected) << c.coid;
+        }
+        EXPECT_TRUE(found) << c.coid;
+    }
+}
+
 TEST_F(DurableAuditSinkTest, CancelPreparedPersistsMetadataAcrossRestartAndClosesDurably) {
     const ClientOrderId alias = make_cancel_alias("CANCEL-ALIAS");
     const SymbolRules rules = make_cancel_rules("BTCUSDT", 8, 6, 4);

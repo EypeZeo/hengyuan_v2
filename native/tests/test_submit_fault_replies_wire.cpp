@@ -210,4 +210,112 @@ HY_FAULT_CASE(ACutBodyIsSettledByQuery, 9)
 HY_FAULT_CASE(BytesThatAreNotHttpAreSettledByQuery, 10)
 #undef HY_FAULT_CASE
 
+// --- IOC: the reply normally says EXPIRED, and the order is closed by it -------------------------------------------
+
+class IocRepliesWire : public SubmitFaultRepliesWire {
+protected:
+    void SetUp() override {
+        SubmitFaultRepliesWire::SetUp();
+        ctx_.order_type = hy::OrderType::LimitIoc;
+        ctx_.qty_ticks = 20;
+        bind_confirmation();
+    }
+
+    std::string ioc_order(std::string_view status, std::string_view executed, std::string_view quote,
+                          std::string_view lifetime = "IOC") const {
+        const std::string coid(expected_coid().view());
+        return R"({"symbol":"BTCUSDT","orderId":)" + std::to_string(kExchangeOrderId) + R"(,"transactTime":1700000000000,"clientOrderId":")" +
+               coid + R"(","price":"1000.00000000","origQty":"0.00000020","executedQty":")" + std::string(executed) +
+               R"(","cummulativeQuoteQty":")" + std::string(quote) + R"(","status":")" + std::string(status) +
+               R"(","side":"BUY","type":"LIMIT","timeInForce":")" + std::string(lifetime) + R"("})";
+    }
+
+    // The POST answers EXPIRED with `executed`: closed at once, through `taken_state`.
+    void expect_closed_by_the_reply(std::string_view executed, std::string_view quote, std::int64_t filled,
+                                    hy::OrderState taken_state) {
+        std::string body;
+        connect([&](const Request&) { return Reply::answer(200, body); });
+        body = ioc_order("EXPIRED", executed, quote);
+
+        const hy::OrchestratorResult result = hy::orchestrate_submit(ctx_);
+
+        EXPECT_EQ(result.gate, hy::OrchestratorGate::SubmitExpired);
+        EXPECT_EQ(result.order.state, hy::OrderState::Expired);
+        EXPECT_EQ(result.order.filled_qty_ticks, filled);
+        EXPECT_EQ(in_flight_.count(), 0u);
+        EXPECT_EQ(fill_context_.count(), 0u);
+        EXPECT_EQ(truth_.net_qty_ticks(ctx_.symbol_id), filled);
+        EXPECT_EQ(sent("POST"), 1u);
+        EXPECT_EQ(sent("GET"), 0u);
+        ASSERT_EQ(server_->requests().size(), 1u);
+        EXPECT_NE(server_->requests()[0].target.find("timeInForce=IOC"), std::string::npos);
+
+        // Intent (which names the type), Prepared, taken, expired.
+        ASSERT_EQ(fake_audit_.trace_count, 4u);
+        EXPECT_EQ(fake_audit_.trace[0].record.detail_code, 1);
+        EXPECT_EQ(fake_audit_.trace[2].record.resulting_state, taken_state);
+        EXPECT_EQ(fake_audit_.trace[2].record.filled_qty_ticks, filled);
+        EXPECT_EQ(fake_audit_.trace[3].record.event_type, hy::AuditEventType::OrderExpired);
+        EXPECT_EQ(fake_audit_.trace[3].record.resulting_state, hy::OrderState::Expired);
+        EXPECT_EQ(fake_audit_.trace[3].record.filled_qty_ticks, filled);
+        EXPECT_EQ(fake_audit_.trace[3].record.exchange_order_id, kExchangeOrderId);
+    }
+};
+
+TEST_F(IocRepliesWire, APartlyFilledOrderIsRecordedAsPartialThenExpired) {
+    expect_closed_by_the_reply("0.00000010", "0.00010000", 10, hy::OrderState::PartialFill);
+}
+
+TEST_F(IocRepliesWire, AnUnfilledOrderIsRecordedAsAcceptedThenExpired) {
+    expect_closed_by_the_reply("0.00000000", "0.00000000", 0, hy::OrderState::Accepted);
+}
+
+TEST_F(IocRepliesWire, AnExpiryThatCannotBeWrittenKeepsTheSlot) {
+    std::string body;
+    connect([&](const Request&) { return Reply::answer(200, body); });
+    body = ioc_order("EXPIRED", "0.00000000", "0.00000000");
+    fake_audit_.failing_event = hy::AuditEventType::OrderExpired;
+
+    const hy::OrchestratorResult result = hy::orchestrate_submit(ctx_);
+
+    EXPECT_EQ(result.gate, hy::OrchestratorGate::AuditWriteNotAcked);
+    EXPECT_EQ(result.order.state, hy::OrderState::Accepted) << "the last state that reached the log";
+    EXPECT_EQ(in_flight_.count(), 1u);
+    EXPECT_EQ(fill_context_.count(), 1u);
+}
+
+TEST_F(IocRepliesWire, ALostReplyIsSettledByAQueryThatExpectsIoc) {
+    std::string gtc_answer;
+    std::string ioc_answer;
+    int queries = 0;
+    connect([&](const Request& request) {
+        if (request.method == "POST") return Reply::answer(504, std::string(kTimeoutCode));
+        return Reply::answer(200, ++queries == 1 ? gtc_answer : ioc_answer);
+    });
+    gtc_answer = ioc_order("EXPIRED", "0.00000000", "0.00000000", "GTC");
+    ioc_answer = ioc_order("EXPIRED", "0.00000000", "0.00000000");
+
+    const hy::OrchestratorResult first = hy::orchestrate_submit(ctx_);
+    ASSERT_EQ(first.order.state, hy::OrderState::Ambiguous);
+    reconcile_for(2'000);
+
+    EXPECT_EQ(queries, 2) << "an answer naming the other lifetime is not about this order";
+    EXPECT_EQ(in_flight_.count(), 0u);
+    EXPECT_EQ(fill_context_.count(), 0u);
+    ASSERT_EQ(fake_audit_.trace_count, 4u);
+    EXPECT_EQ(fake_audit_.trace[3].record.resulting_state, hy::OrderState::Expired);
+}
+
+TEST_F(IocRepliesWire, AReplyThatSaysTheOrderRestsIsNotBelieved) {
+    std::string body;
+    connect([&](const Request&) { return Reply::answer(200, body); });
+    body = ioc_order("NEW", "0.00000000", "0.00000000");
+
+    const hy::OrchestratorResult result = hy::orchestrate_submit(ctx_);
+
+    EXPECT_EQ(result.gate, hy::OrchestratorGate::SubmitNetworkError);
+    EXPECT_EQ(result.order.state, hy::OrderState::Ambiguous);
+    EXPECT_EQ(in_flight_.count(), 1u);
+}
+
 }  // namespace
