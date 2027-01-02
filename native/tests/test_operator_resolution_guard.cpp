@@ -1163,10 +1163,16 @@ TEST(OperatorResolutionGuard, TheToolReadsABindingAndNothingOfItEverWritesOne) {
 TEST(OperatorResolutionGuard, TheAccountAssetScopeIsDeclaredByTheTradingSideOnlyAndNeverByTheTool) {
     // A scope narrows what a fetch KEEPS of the account (account_truth.hpp::AccountAssetScope, L4 spec 4.3, the first Testnet joint run): the process that
     // reads balances for its pre-trade check declares the assets it trades, once, before its first account read. That is a decision about risk data, so
-    // who makes it is pinned: today the preflight harness alone. The operator tool never builds a snapshot at all (fetch_account_raw -> summarize_account:
+    // who makes it is pinned: the preflight harness and the trading program (hy_trader). The operator tool never builds a snapshot at all (fetch_account_raw -> summarize_account:
     // the uid and the order, as the exchange answers them), so it has no use for a scope and must not grow one.
     expect_named_only_in("set_account_scope", {{kClient, 1, "the definition"},
-                                               {kPreflightHarness, 1, "the harness's one declaration, before its first account read (the uid read)"}});
+                                               {kPreflightHarness, 1, "the harness's one declaration, before its first account read (the uid read)"},
+                                               {"src/hy_trader.cpp", 1, "the trading program's one declaration, before its first account read"}});
+    // the trading program keeps the two assets its rule reads, and nothing else
+    const SourceFile* trader = find_source("src/hy_trader.cpp");
+    ASSERT_NE(trader, nullptr);
+    EXPECT_EQ(call_args(trader->code, "set_account_scope"), (std::vector<std::vector<std::string>>{{"scope"}}));
+    EXPECT_EQ(call_args(trader->code, "scope.add"), (std::vector<std::vector<std::string>>{{"kBaseAsset"}, {"kQuoteAsset"}}));
     for (const char* f : kOperatorFiles) {
         const SourceFile* src = find_source(f);
         ASSERT_NE(src, nullptr) << f;

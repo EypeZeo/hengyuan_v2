@@ -234,6 +234,21 @@ if(HY_BUILD_DEMO)
     hengyuan_set_warnings(live_submit_preflight_harness)
     hengyuan_allow_third_party_tsan_fences(live_submit_preflight_harness)
 
+    # Roadmap stage B: the resident Testnet trading program. This step only logs -- public klines and the signed account read.
+    add_executable(hy_trader src/hy_trader.cpp)
+    target_link_libraries(hy_trader PRIVATE
+        hengyuan_dataplane
+        Boost::system
+        OpenSSL::SSL OpenSSL::Crypto ${HY_OPENSSL_WIN32_LIBS}
+        Threads::Threads
+    )
+    target_include_directories(hy_trader SYSTEM PRIVATE
+        ${Boost_INCLUDE_DIRS}
+        ${OPENSSL_INCLUDE_DIR}
+    )
+    hengyuan_set_warnings(hy_trader)
+    hengyuan_allow_third_party_tsan_fences(hy_trader)
+
     # D5 slice R3b-2 (docs/OPERATOR_RESOLUTION_DESIGN.md 6): the offline operator tool that closes an order the log cannot close, after
     # read-only signed GETs and the operator's typed confirmation. NOT a production code path: it needs Boost/OpenSSL for the
     # authenticated REST client, so like the demos it is built with HY_BUILD_DEMO, and the trading process includes none of it
@@ -1129,6 +1144,13 @@ if(HY_BUILD_TESTS)
     target_link_libraries(test_constant_value_target PRIVATE hengyuan_core GTest::gtest_main)
     hengyuan_set_warnings(test_constant_value_target)
     gtest_discover_tests(test_constant_value_target)
+
+    # hy_trader's single decision step, plus the guard that the log-only program builds no order path.
+    add_executable(test_trader_decision tests/test_trader_decision.cpp)
+    target_link_libraries(test_trader_decision PRIVATE hengyuan_core GTest::gtest_main)
+    target_compile_definitions(test_trader_decision PRIVATE HY_NATIVE_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+    hengyuan_set_warnings(test_trader_decision)
+    gtest_discover_tests(test_trader_decision)
 
     # 批次 6 6b-0a: feed validity gate -- pure logic (header needs only <cstdint>), no Boost.
     add_executable(test_feed_validity_gate tests/test_feed_validity_gate.cpp)

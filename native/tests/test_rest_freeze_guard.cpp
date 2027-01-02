@@ -441,6 +441,7 @@ TEST(RestFreezeGuardRateLimitFreeze, EachProcessCreatesExactlyOneFreeze) {
             if (next == std::string::npos || (f.code[next] != '&' && f.code[next] != ':')) ++objects;
         }
         const bool owns_one = f.rel == "src/live_submit_preflight_harness.cpp" ||                  // the harness's one client
+                              f.rel == "src/hy_trader.cpp" ||                                        // the trading program's one client
                               f.rel == "include/hengyuan/operator_resolution_real_exchange.hpp";  // the operator tool's one client
         EXPECT_EQ(objects, owns_one ? 1u : 0u) << f.rel << ": a client takes the process's freeze, it does not bring one";
     }
